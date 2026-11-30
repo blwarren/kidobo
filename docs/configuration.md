@@ -1,9 +1,11 @@
 # Configuration
 
-Kidobo reads `/etc/kidobo/config.toml` by default. `kidobo init` creates a
-starter file only when one does not already exist. Edit it, then run
-`sudo kidobo doctor` to check the configuration and host prerequisites before
-running `sudo kidobo sync` to apply it. Unknown tables and keys are errors.
+Kidobo reads `/etc/kidobo/config.toml` by default. For a first installation,
+run `sudo kidobo setup` in a terminal to review settings and choose when to
+apply them. For automation, put the intended configuration in place before
+running `sudo kidobo init`. At default host paths, `init` creates missing
+files and immediately enables and starts the sync timer. See
+[first setup](operations.md#first-setup) and [applying later changes](operations.md#apply-routine-changes).
 
 ```toml
 [ipset]
@@ -20,8 +22,8 @@ urls = []
 banned = []
 ```
 
-Only `[ipset]` and its `set_name` are required. The other tables and their
-keys are optional. The defaults below apply when a key is omitted.
+Only `[ipset]` and its `set_name` are required. The defaults below apply
+when an optional key is omitted. Unknown tables and keys are errors.
 
 ## Managed sets and firewall action
 

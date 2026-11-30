@@ -40,8 +40,8 @@ The compatibility-sensitive surface includes:
 
 ## Read-only inspection commands
 
-Human output favors compact results; interpretation and detailed evidence are
-described in [Operations](operations.md#human-readable-output-and-pipes).
+See [live inspection](operations.md#inspect-live-state-and-saved-bans) for
+examples and guidance on interpreting verdicts.
 
 Running `kidobo` without a subcommand is compatible with `kidobo status` and
 opens the read-only status view. `status` and `check` use versioned JSON when
@@ -64,8 +64,7 @@ requests, subject to the host's other firewall rules. Incoming traffic on
 client-initiated connections remains subject to bans, including existing sessions.
 Legacy source-only wiring or an established-traffic exemption without the reply
 direction restriction reports `unknown` with sync guidance until the next
-successful sync installs the current policy. Verdict names, JSON schemas, and
-exit codes are unchanged.
+successful sync installs the current policy.
 
 `bans` is a read-only inventory of locally saved operator-managed entries. Its
 default display limit is 50; `--limit N` and `--all` adjust that bound.
@@ -103,8 +102,7 @@ creating the file.
 terminal, it prints guidance and exits with usage status without writing setup
 files. Confirming the final review saves the selected changes and preserves unrelated
 settings. The initial sync requires a separate confirmation after
-provisioning and a successful `doctor` run. `init` remains available for the
-existing provisioning interface. At default paths, setup asks separately
+provisioning and a successful `doctor` run. At default paths, setup asks separately
 whether to enable the scheduled timer after the initial-sync choice; under
 `KIDOBO_ROOT`, unit files are kept under that root and no host timer is
 activated. Existing active timers remain active during setup and may apply
@@ -166,9 +164,12 @@ cache metadata. Public URLs and other printable text retain their spelling.
 
 ## Published artifact
 
-The supported archive remains named `kidobo-vX.Y.Z-linux-x86_64.tar.gz`. It
-contains a static `x86_64-unknown-linux-musl` executable tested on Debian 11 and
-Alpine 3.22. Static linking does not remove operational dependencies: the
-installer requires Bash and its documented command-line tools, firewall
+The release archive `kidobo-vX.Y.Z-linux-x86_64.tar.gz` contains a static
+`x86_64-unknown-linux-musl` executable. The compatibility check runs
+`--version`, `--help`, and an offline lookup on Debian 11 and Alpine 3.22.
+See [lifecycle coverage](e2e.md#coverage-and-outcomes) for distributions used
+to test firewall enforcement, systemd, upgrades, and uninstall.
+
+The installer requires Bash and its documented command-line tools. Firewall
 operations require `ipset` and `iptables`/`ip6tables`, ASN refresh requires
-`bgpq4`, and generated periodic execution requires systemd.
+`bgpq4`, and the supplied timer requires systemd.

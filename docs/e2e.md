@@ -26,20 +26,19 @@ targets, or change required/advisory policy. No background monitoring service is
 The publisher's explicit `--skip-e2e` flag excludes all E2E-specific validation: compilation,
 formatting, linting, documentation, harness and launcher tests, E2E integration fixtures, image
 operations, and VM execution. It requires no E2E-only tools and performs no E2E cleanup.
-Application checks and publication safeguards remain mandatory, including the existing coverage
-thresholds. See [publication validation](../scripts/README.md#publication) for retained application
-gates and the internal selection recipes.
+For the gates that run with this option, see [publication validation](../scripts/README.md#publication).
 
 Keep future E2E-specific packages and targets outside that skip path. The harness lives in
 `kidobo-e2e`, and root-package E2E integration targets must be named `e2e_*`. Dedicated E2E
 helpers must not be included by non-E2E fixtures or traversed by their formatter inputs; only
 neutral fixture utilities may be shared. Package and target selection must exclude E2E from
-compilation, not merely filter test names or coverage reports. Default publishing retains its
-full scope. `just test` excludes E2E-system tests unless explicitly requested with
+compilation, not merely filter test names or coverage reports. Maintain the package and target
+selection in `scripts/release-validation.sh` and its inventory tests when adding either.
+`just test` excludes E2E-system tests unless explicitly requested with
 `just test --include-e2e`, which runs the full workspace suite without launching the VM matrix.
 
 The harness is not a general VM/image manager, distro-image or bootloader repair tool,
-historical-result reuse system, or duplicate of the exhaustive application unit tests. Do not
+or duplicate of the exhaustive application unit tests. Do not
 add orchestration platforms, background services, automatic repair, or fallback systems to
 make an environment failure disappear. Report environment failures separately from application
 failures; neither justifies weakening assertions.
@@ -82,11 +81,17 @@ host's live firewall or systemd. Mutation-test execution also remains the user's
 
 The required release targets are Debian 12/13 and Ubuntu 24.04/26.04. Publication and
 `just e2e-artifact` select those four targets. `just e2e` selects all eight configured targets,
-including advisory Fedora 44/45 and AlmaLinux 9/10. Advisory environment or application failures
-remain visible but do not fail the required release gate. Full matrix qualification
-requires every selected target to pass. A filtered run does not qualify publication.
-Acceptance applies to the recorded environment; it does not establish compatibility with every
-kernel available for that distribution.
+including advisory Fedora 44/45 and AlmaLinux 9/10. Results apply to the recorded environment
+and running kernel.
+
+Wait for the runner to finish successfully, then read the run's `results.json`. For a detached
+run, check the saved `exit-status` described in [Run the matrix](#run-the-matrix).
+
+- To verify every distro you selected, require `status` to be `passed` and
+  `all_selected_targets_passed` to be `true`. An advisory-only run can exit zero with status
+  `passed` even when its only guest fails. The failed target appears in the results and warnings.
+- For required release coverage, `release_gate_passed` must be `true`. This requires every
+  configured required distro to pass. A single-distro run cannot satisfy that gate.
 
 The [matrix configuration](../config/e2e.toml) records package prerequisites and target security
 requirements. `required` defaults to `true`; advisory targets explicitly set it to `false`.
@@ -265,17 +270,13 @@ just e2e-artifact "${RELEASE_ARCHIVE:?set RELEASE_ARCHIVE}" "${RELEASE_TAG:?set 
 Candidate testing normally builds the static release binary and packages it with the publication
 packager in a unique directory under `target/e2e-candidate/<tag>/`. Supplying `--archive ARCHIVE`
 (or `--archive=ARCHIVE`) and `--tag TAG` avoids rebuilding but still runs every selected target
-from scratch. `just e2e-artifact ARCHIVE TAG` accepts exactly those two arguments and selects
-all required targets. No prior success substitutes for a check in the current run.
+from scratch. `just e2e-artifact ARCHIVE TAG` selects all required targets. For both commands,
+keep `kidobo-<tag>-linux-x86_64.tar.gz` and `SHA256SUMS` in the same directory. Use the full
+tag including its leading `v`. The checksum file must contain exactly one entry for that filename.
 
 Each candidate guest serves the frozen archive through a local HTTP fixture and uses the real installer,
 including checksum verification, extraction, and replacement. `KIDOBO_RELEASE_BASE_URL` selects
-this fixture directory and requires an explicit installer `--version`; ordinary installation
-continues to use GitHub. The publisher tests its packaged archive without rebuilding it and
-verifies source/artifact identity before publication. Every publisher attempt reruns its gates.
-The explicit `--skip-e2e` override skips all E2E-specific validation as defined in the
-[scope contract](#scope-and-non-goals), including local harness checks and image operations.
-It retains application validation, shared dependency checks, and publication safeguards.
+this fixture directory and requires an explicit installer `--version`. Ordinary installation uses GitHub.
 
 The candidate lane covers initialization, configuration preservation, offline inspection,
 IPv4/IPv6 blocked and allowed traffic, safelists, source edits, systemd/timers, reboot recovery,
@@ -342,8 +343,7 @@ tar -xOf "$run_dir/evidence.tar.gz" ./inputs/SHA256.json
 ```
 
 Working evidence stays in `.evidence/` until archive creation succeeds. On failure or abrupt
-termination, preserve that directory for diagnosis. Historical reports are left untouched and
-provide historical evidence only; they do not qualify the current artifact or harness.
+termination, preserve that directory for diagnosis.
 
 VMs are deleted by default. `--keep-failed` retains failed guests and stops them so they do not
 consume a running-VM slot. SIGINT, SIGTERM, and SIGHUP request cancellation and cleanup; one
@@ -364,9 +364,8 @@ run identity; never remove the shared project, bridge, or pool to clean one run.
 
 ### Retained vendor source images
 
-Completed vendor imports are intentionally retained. There are no prepared-image generations,
-automatic pruning, or historical-result reuse. To reclaim an unused source image, inspect its
-exact fingerprint and all suite instances:
+Incus retains completed vendor imports. Before reclaiming an unused source image, inspect its
+exact fingerprint and all suite instances.
 
 ```bash
 incus --project kidobo-e2e image list
@@ -439,5 +438,4 @@ Real VM acceptance requires a separate, explicit user request. It should cover f
 of the selected targets, configured SELinux modes and observed backends, application assertions,
 retained logs, interruption/cleanup, and independent required/all-selected outcomes. Record actual
 wall time without summing overlapping target durations; build/packaging time is outside runner time.
-Prepared-image and result reuse are outside scope. The separate Debian 11/Alpine gate checks static
-binary startup and offline lookup, not full firewall/systemd behavior on those platforms.
+The separate Debian 11/Alpine gate checks static binary startup and offline lookup.

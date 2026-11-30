@@ -8,8 +8,10 @@ with the systemd timer.
 
 ## Requirements
 
-- The published binary runs on x86_64 Linux and is tested on Debian 11 and
-  Alpine 3.22. Other architectures require a source build and are untested.
+- The published binary runs on x86_64 Linux. Release checks run `--version`,
+  `--help`, and an offline lookup on Debian 11 and Alpine 3.22. The
+  [distro lifecycle tests](docs/e2e.md#coverage-and-outcomes) exercise firewall
+  enforcement and systemd. Other architectures require a source build and are untested.
 - The installer uses Bash, `curl`, `tar`, `sha256sum`, and standard file
   installation tools. Custom-root uninstall also requires GNU `realpath`.
 - Host checks and enforcement use `sudo`, `ipset`, and `iptables`.
@@ -24,6 +26,9 @@ Install the latest release on the intended host.
 ```bash
 curl -fsSL https://raw.githubusercontent.com/blwarren/kidobo/main/scripts/install.sh | sudo bash
 ```
+
+For documentation matching an installed binary, run `kidobo --version` and
+open the corresponding `vX.Y.Z` in the [repository tags](https://github.com/blwarren/kidobo/tags).
 
 For a controlled deployment, download and review a tag-pinned installer before
 running it with elevated privileges. See [installation options](#installation-options).

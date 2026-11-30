@@ -41,7 +41,7 @@ and pinned validation tools. Use `just --list` to list recipes.
   `kidobo-e2e`; attach with `tmux attach -t kidobo-e2e` to watch progress; the session closes
   automatically and saves output and exit status under `target/e2e/launcher-*/`)
 - `just e2e --required-only` (build and test only required targets in the detached session)
-- `just e2e --archive ARCHIVE --tag TAG` (run fresh VMs against an existing archive without rebuilding it)
+- `just e2e --archive ARCHIVE --tag TAG` (run fresh VMs with an [existing archive and its checksum manifest](../docs/e2e.md#run-the-matrix))
 - `just e2e-artifact ARCHIVE TAG` (select every required target against an existing archive)
 - `just e2e-published [tag]` (test a published release; default latest)
 - `just e2e-clean RUN_ID` (clean recorded VMs for one run)
@@ -50,7 +50,7 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just udeps` (manual nightly-toolchain dependency-usage audit)
 - `just release-notes-check` (required after repository changes and during release validation)
 - `just publish-release X.Y.Z` (complete local preparation, validation, required Incus coverage, upload, verification, and publication)
-- `just publish-release X.Y.Z --skip-e2e` (skip all E2E-specific validation and execution; application checks, shared dependency checks, and publication safeguards remain enabled)
+- `just publish-release X.Y.Z --skip-e2e` (publish with the [non-E2E gates](#publication))
 - `just mutants`
 - `just mutants --shard 1/4`
 
@@ -111,34 +111,20 @@ must pass against the exact packaged archive before refs are pushed or assets up
 [host preparation](../docs/e2e.md#host-preparation) for all VM prerequisites and
 [coverage and outcomes](../docs/e2e.md#coverage-and-outcomes) for required versus advisory targets.
 
-`just publish-release X.Y.Z --skip-e2e` excludes the E2E validation and tools defined in the
-[E2E scope contract](../docs/e2e.md#scope-and-non-goals). Application CI, non-E2E coverage with
-the same 90% region/function/line thresholds, and strict application rustdoc still run through
-private recipes backed by `scripts/release-validation.sh`.
-Shared dependency audits and license/policy checks remain enabled; reading shared Cargo manifests
-and lockfile metadata is allowed. Release-note validation, static builds, the release-binary
-exercise, compatibility, packaging, confirmation, source/artifact mutation detection, upload
-verification, and recovery remain unchanged.
-
-The publisher reports `E2E validation skipped` before validation and at final confirmation,
-covering both infrastructure checks and VM execution. Default publication and standalone
-`just ci`, `just coverage`, and `just rustdoc` retain their existing scope. Standalone `just test`
-requires `--include-e2e` to include E2E-system tests.
-This override does not reuse or imply evidence from an earlier matrix run.
-
-The private `_release-ci-without-e2e`, `_release-coverage-without-e2e`, and
-`_release-rustdoc-without-e2e` recipes share a selection covering the four application packages
-and root integration targets other than `e2e_*`. New packages and targets must be accounted for
-by that selection and its inventory regressions; maintain the exclusions in the
-[E2E scope contract](../docs/e2e.md#scope-and-non-goals).
+With `--skip-e2e`, the publisher runs application CI, shared dependency audits and policy
+checks, strict application rustdoc, and a 90% minimum for region, function, and line coverage
+on non-E2E code. It also validates release notes, builds and exercises the static binary, checks
+compatibility, packages the archive, requests confirmation, and verifies the source and release
+assets. It reports `E2E validation skipped` before validation and at final confirmation.
+The [E2E scope contract](../docs/e2e.md#scope-and-non-goals) defines the excluded tools and checks.
 
 Packaging reads the validated candidate binary from `CARGO_TARGET_DIR` when
 set, or `target` otherwise. Relative target directories resolve inside the
 candidate worktree; recovery artifacts retain the location below.
 
 Every publication attempt reruns its validation gates and builds/packages the candidate. The
-publisher checks the validated source tree and artifact hashes again before publishing; it does
-not reuse prior gates or E2E results. A failure or cancellation before the push is attempted removes
+publisher checks the validated source tree and artifact hashes again before publishing.
+A failure or cancellation before the push is attempted removes
 newly created release artifacts but preserves E2E logs and frozen evidence. Retry with the normal
 publication command after addressing the failure.
 
@@ -155,42 +141,40 @@ refs were already pushed, use the recovery workflow below instead of retrying pu
 
 The publisher retains the archive, checksum, and release notes under
 `target/release-artifacts/<tag>/` whenever Git refs have been pushed but the GitHub release was
-not confirmed published. Use the repository and tag printed by the publisher. From the checkout
-root, set `RELEASE_TAG` and run these blocks in the same Bash session.
+not confirmed published. From the checkout root, set `RELEASE_REPO` to the exact `OWNER/REPO`
+and `RELEASE_TAG` to the pushed tag from the publisher's `gh release view` command. Run these
+blocks in the same Bash session.
 
 ```bash
-release_tag="${RELEASE_TAG:?set RELEASE_TAG to the pushed tag}"
-release_repo="${RELEASE_REPO:-blwarren/kidobo}"
-release_artifacts="target/release-artifacts/${release_tag}"
-release_root="kidobo-${release_tag}-linux-x86_64"
-release_archive="${release_root}.tar.gz"
+release_artifacts="target/release-artifacts/${RELEASE_TAG:?set RELEASE_TAG to the pushed tag}"
+release_archive="kidobo-${RELEASE_TAG}-linux-x86_64.tar.gz"
 create_flags=()
 publish_flags=()
-if [[ "${release_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+if [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     publish_flags+=(--latest)
 else
     create_flags+=(--prerelease)
 fi
-gh release view "${release_tag}" --repo "${release_repo}" --json url,isDraft
+gh release view "${RELEASE_TAG:?}" --repo "${RELEASE_REPO:?set RELEASE_REPO to the printed OWNER/REPO}" --json url,isDraft
 ```
 
 If the release is already published, recovery is complete. If GitHub confirms that the release
 is absent, create the draft. Resolve authentication or network errors before proceeding.
 
 ```bash
-gh release create "${release_tag}" \
+gh release create "${RELEASE_TAG:?}" \
     "${release_artifacts}/${release_archive}" "${release_artifacts}/SHA256SUMS" \
-    --repo "${release_repo}" --draft --verify-tag --title "${release_tag}" \
+    --repo "${RELEASE_REPO:?}" --draft --verify-tag --title "${RELEASE_TAG}" \
     --notes-file "${release_artifacts}/release-notes.md" "${create_flags[@]}"
 ```
 
 If a draft already exists, replace its assets.
 
 ```bash
-if [[ "$(gh release view "${release_tag}" --repo "${release_repo}" --json isDraft --jq .isDraft)" == true ]]; then
-    gh release upload "${release_tag}" \
+if [[ "$(gh release view "${RELEASE_TAG:?}" --repo "${RELEASE_REPO:?}" --json isDraft --jq .isDraft)" == true ]]; then
+    gh release upload "${RELEASE_TAG}" \
         "${release_artifacts}/${release_archive}" "${release_artifacts}/SHA256SUMS" \
-        --repo "${release_repo}" --clobber
+        --repo "${RELEASE_REPO}" --clobber
 fi
 ```
 
@@ -200,11 +184,11 @@ the draft assets into a fresh directory under the retained artifacts and stops o
 ```bash
 (
     set -euo pipefail
-    [[ "$(gh release view "${release_tag}" --repo "${release_repo}" --json isDraft --jq .isDraft)" == true ]]
+    [[ "$(gh release view "${RELEASE_TAG:?}" --repo "${RELEASE_REPO:?}" --json isDraft --jq .isDraft)" == true ]]
     release_downloads="$(mktemp -d "${release_artifacts}/downloaded-XXXXXXXX")"
-    gh release download "${release_tag}" --repo "${release_repo}" --dir "${release_downloads}" \
+    gh release download "${RELEASE_TAG}" --repo "${RELEASE_REPO}" --dir "${release_downloads}" \
         --pattern "${release_archive}" --pattern SHA256SUMS
-    ./scripts/verify-release-assets.sh "${release_tag}" "${release_artifacts}/SHA256SUMS" "${release_downloads}"
-    gh release edit "${release_tag}" --repo "${release_repo}" --draft=false "${publish_flags[@]}"
+    ./scripts/verify-release-assets.sh "${RELEASE_TAG}" "${release_artifacts}/SHA256SUMS" "${release_downloads}"
+    gh release edit "${RELEASE_TAG}" --repo "${RELEASE_REPO}" --draft=false "${publish_flags[@]}"
 )
 ```

@@ -39,17 +39,17 @@ running, so it may apply settings while setup is in progress. Under
 
 ### Noninteractive provisioning
 
-`setup` requires terminal input and output; otherwise it exits with usage
-status without creating files. For automation, use:
+`setup` requires terminal input and output. Without both it exits with usage
+status before creating files. For automation at default host paths, prepare
+the intended configuration first. The following command
+immediately enables and starts `kidobo-sync.timer`.
 
 ```bash
 sudo kidobo init
 ```
 
 `init` creates missing configuration, data, cache, and systemd unit files
-without replacing existing files. At default paths it immediately reloads
-systemd and enables and starts `kidobo-sync.timer`. Prepare your intended
-configuration before activating scheduling. See [scheduling](#scheduling) for
+and preserves existing files. See [scheduling](#scheduling) for
 how to pause automatic runs while making changes. With `KIDOBO_ROOT`, new
 unit files refer to the executable running `init` and stay under that root.
 
@@ -63,9 +63,11 @@ Check the configuration and prerequisites:
 sudo kidobo doctor
 ```
 
-`doctor` checks that the local blocklist exists and can be parsed within the same size limit
-as sync. A `FAIL` exits with status `1`. A cache-access `SKIP` means the read-only probe
-could not establish effective writability. See
+A `FAIL` exits with status `1`. A cache-access `SKIP` means the read-only probe
+could not establish effective writability. The v0.15.5 release checks only that
+the local blocklist exists. Use a [sync preview](#preview-a-sync) on that release
+to validate the file before applying changes. The development build also checks
+blocklist syntax and size in `doctor`. See
 [output formats](#logs-and-output-formats) for human and JSON reports.
 
 After reviewing the report and resolving failures, apply the changes:
@@ -188,22 +190,17 @@ identify conditions encountered by that run, such as unreadable state, stale-cac
 fallback, or incomplete enforcement. Read-only listings do not suggest applying
 changes simply because saved data exists.
 
-`check IP` prints the verdict, a compact live-set summary, and matching saved or
-cached sources. Use `--format json` for the complete live probe evidence. Its
-verdict covers Kidobo's managed incoming `INPUT` blocking path, rather than every
-firewall, routing, or application policy on the host. Offline source matches can
-be stale and never determine the live verdict. Safelists can exempt addresses;
-other sources can continue blocking them after a local unban.
+For `check` verdicts and the JSON evidence behind them, see
+[live inspection](#inspect-live-state-and-saved-bans).
 
 `lookup` prints labeled, streaming records and a totals line for file input. Its human
 layout wraps to the detected terminal width, with an 80-column fallback, and
 disables color when stdout is redirected, `TERM=dumb`, or `NO_COLOR` is set.
-Use `kidobo lookup ... --format tsv` for scripts; TSV records and file-mode
-summary remain stable when piped.
+Use `--format tsv` for scripts that consume lookup records and file-mode totals.
 
 `doctor` selects grouped human output when stdout is an interactive terminal
-outside systemd, and the existing JSON report when stdout is redirected or the
-command runs under systemd. `--format human` and `--format json` override that
+outside systemd, and JSON when stdout is redirected or the command runs
+under systemd. `--format human` and `--format json` override that
 choice. The JSON report remains on stdout; diagnostics and configured logs stay
 on stderr. Explicit human output remains plain text when redirected.
 
@@ -226,27 +223,26 @@ report. Its `schema_version` is `1`; nullable observations distinguish missing
 state from state that could not be verified. Retry with appropriate privileges
 when live fields are unknown.
 
-`sudo kidobo check 203.0.113.7` verifies one address against the corresponding
-managed set and the effective Kidobo jump from `INPUT`. A verified match prints
-`BLOCKED BY KIDOBO`; verified nonmembership prints `NOT BLOCKED BY KIDOBO`.
-Blocked means incoming traffic from that address is blocked except tracked
-established and related replies to server-initiated traffic. Exempt replies
-follow the remaining host firewall policy; existing client-initiated sessions
-remain subject to bans. These verdicts
-describe Kidobo's managed incoming blocking path, not every firewall, routing,
-or application policy on the host. Insufficient, conflicting, or
-disabled-family evidence reports `UNKNOWN`. Known verdicts exit `0`; unknown
-exits `1`; malformed input, including a CIDR, exits `2`. Use `lookup` to inspect
-CIDR or saved/cached source overlaps.
+`sudo kidobo check 203.0.113.7` reports a verdict, live-set observations, and
+matching sources for one address. The verdict covers Kidobo's managed
+incoming `INPUT` rules. Other host rules can also block traffic.
 
-The check report lists offline saved/cache overlaps in a separate
-`offline_matches` field. They may be stale and never change the live verdict.
-This separation is useful when saved entries have not yet been applied by
-`sync`, or when another source still blocks an address after a local unban.
-Use `kidobo check IP --format json` for the versioned `schema_version: 1`
-report.
+- `BLOCKED BY KIDOBO` means the address is in the live set and the blocking rule
+  is active. Tracked replies to server-initiated traffic still follow the host's
+  remaining firewall rules.
+- `NOT BLOCKED BY KIDOBO` means the probe verified that the address is absent
+  from the live set or that the family has no managed blocking wiring. The
+  latter also applies when IPv6 is disabled.
+- `UNKNOWN` means the evidence is incomplete or inconsistent. For example, if
+  IPv6 is disabled but its managed blocking rule is still active, inspect the
+  reported wiring and run `sudo kidobo sync` to reconcile it.
 
-`kidobo bans` lists only operator-managed local IP/CIDR and ASN entries. It
+Use `sudo kidobo check IP --format json` for the full probe evidence. The
+`offline_matches` field lists saved or cached overlaps, which can be stale or
+pending sync. See the [compatibility contract](compatibility.md#read-only-inspection-commands)
+for exit codes and JSON fields.
+
+`sudo kidobo bans` lists only operator-managed local IP/CIDR and ASN entries. It
 does not inspect imported feeds or the live firewall. Temporary records include
 expired entries awaiting cleanup; expiry is shown in UTC and a saved expiry
 does not prove that `sync` has removed the kernel entry. The default display is
@@ -257,11 +253,16 @@ enforcement.
 
 ## Find offline source matches
 
-`kidobo lookup 203.0.113.7` and `kidobo lookup --file targets.txt` inspect
-local, active temporary, and compatible cached sources without network access,
-ASN resolution, or firewall changes. Lookup reports raw source overlaps,
-including safelist exemptions; it does not read the live ipset or calculate
-the final enforced set. An invalid or missing configuration limits lookup to
+`sudo kidobo lookup 203.0.113.7` and `sudo kidobo lookup --file targets.txt`
+inspect local, active temporary, and compatible cached sources without network
+access, ASN resolution, or firewall changes. On the default installation,
+`bans` and `lookup` need access to root-owned state. With a custom `KIDOBO_ROOT`,
+the account that owns the files can run both commands directly.
+
+Lookup reports raw source overlaps, including safelist exemptions. A removed
+feed can still appear while its cache exists. Use
+[live inspection](#inspect-live-state-and-saved-bans) to check enforcement for
+one address. An invalid or missing configuration limits lookup to
 the local blocklist, active temporary entries, and cached remote sources and
 produces warnings for unavailable coverage. A malformed local blocklist line
 stops lookup before it prints results and reports the line number.
@@ -298,8 +299,8 @@ successfully. With piped or redirected output, the default is save-only and no
 prompt is shown. `--no-apply` explicitly saves without offering to run sync.
 `--apply` requests sync after saving and also runs it when the requested source
 already matches the saved state, so it can repair enforcement. If that sync
-fails, the command exits nonzero with `Source change saved; live firewall
-update failed`; the saved source remains in place. Inspect the failure and run
+fails, the command exits nonzero and the saved source remains in place.
+Inspect the failure and run
 `sudo kidobo sync` again. A failed sync can leave one address family updated
 because IPv4 and IPv6 set replacements are separate. If a permanent source
 edit reports a directory-sync failure, retry the same ban or unban command.

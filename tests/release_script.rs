@@ -481,6 +481,36 @@ fn publisher_packages_the_validated_candidate_from_each_target_directory() {
 }
 
 #[test]
+fn published_archive_readme_links_to_the_releasing_repository_and_tag() {
+    let fixture = ReleaseFixture::new();
+    assert_success(&fixture.run_publisher("y\n"), "publish fixture release");
+
+    let root = format!("kidobo-{RELEASE_TAG}-linux-x86_64");
+    let readme = Command::new("tar")
+        .current_dir(fixture.artifact_root(RELEASE_TAG))
+        .args([
+            "-xOzf",
+            &format!("{root}.tar.gz"),
+            &format!("{root}/README.md"),
+        ])
+        .output()
+        .expect("read archived README");
+    assert_success(&readme, "read archived README");
+    let release_docs = format!(
+        "https://github.com/{}/blob/{RELEASE_TAG}",
+        release_fixture::GITHUB_REPOSITORY
+    );
+    assert_eq!(
+        String::from_utf8(readme.stdout).expect("UTF-8 README"),
+        format!(
+            "install --version {RELEASE_TAG}\n\
+             [Guide]({release_docs}/docs/operations.md#scheduling) and [changes]({release_docs}/CHANGELOG.md)\n\
+             [Install](#install) [License](LICENSE) [External](https://example.org/guide.md)\n"
+        )
+    );
+}
+
+#[test]
 fn publisher_atomically_pushes_then_verifies_and_publishes_local_artifacts() {
     let fixture = ReleaseFixture::new();
     let original_head = fixture.head();

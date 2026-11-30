@@ -178,10 +178,11 @@ live firewall or systemd mutations.
 
 The CLI signal handler supplies the application cancellation port. Workflows check it between operations,
 source workers stop taking new work and join active requests, and prompt input polls for cancellation.
-Sync checks cancellation before promotions and immediately before entering enforcement. The enforcement
-section has no cancellation checkpoints: family replacements, activation, and disabled-family cleanup
-retain their existing failure ordering. Full flush likewise completes every scoped cleanup attempt after
-starting. The CLI preserves operational diagnostics and returns 130 when SIGINT accompanies a failure.
+Sync checks cancellation before promotions and immediately before entering enforcement. Once enforcement
+starts, SIGINT does not interrupt family replacements, activation, or disabled-family cleanup. Full
+flush also continues independent cleanup after SIGINT. If firewall cleanup fails for one family, flush
+preserves that family's set and still attempts cleanup for the other family and the remote cache.
+The CLI preserves operational diagnostics and returns 130 when SIGINT accompanies a failure.
 Subprocess supervision covers both child exit and pipe EOF under one deadline, including pipes inherited
 by descendants after their parent exits; output limits apply independently to stdout and stderr.
 

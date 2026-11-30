@@ -315,7 +315,7 @@ if [[ "$(git write-tree)" != "${validated_tree}" ]] || ! git diff --quiet || [[ 
 fi
 
 echo "[release] packaging locally built artifacts"
-./scripts/package-release.sh "${candidate_binary}" "${release_tag}" "${artifact_root}"
+./scripts/package-release.sh "${candidate_binary}" "${release_tag}" "${artifact_root}" "${github_repo}"
 install -m 0644 "${release_notes_path}" "${release_notes_copy}"
 
 # Keep the packaged archive and checksum manifest unchanged through validation.

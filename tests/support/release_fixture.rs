@@ -9,8 +9,8 @@ use tempfile::TempDir;
 pub(crate) const CURRENT_VERSION: &str = "0.11.1";
 pub(crate) const RELEASE_VERSION: &str = "0.12.0";
 pub(crate) const RELEASE_TAG: &str = "v0.12.0";
-pub(crate) const GITHUB_REPOSITORY: &str = "blwarren/kidobo";
-pub(crate) const GITHUB_REMOTE_URL: &str = "https://github.com/blwarren/kidobo.git";
+pub(crate) const GITHUB_REPOSITORY: &str = "fixture-owner/kidobo-fork";
+pub(crate) const GITHUB_REMOTE_URL: &str = "https://github.com/fixture-owner/kidobo-fork.git";
 pub(crate) const FIXTURE_LOG_READ_LIMIT: usize = 1024 * 1024;
 pub(crate) const REPOSITORY_LOCAL_GIT_ENV_VARS: [&str; 9] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -186,7 +186,11 @@ impl ReleaseFixture {
         fs::write(repo.join("Cargo.lock"), "# fixture lockfile\n").expect("write lockfile");
         fs::write(
             repo.join("README.md"),
-            format!("install --version v{CURRENT_VERSION}\n"),
+            format!(
+                "install --version v{CURRENT_VERSION}\n\
+                 [Guide](docs/operations.md#scheduling) and [changes](CHANGELOG.md)\n\
+                 [Install](#install) [License](LICENSE) [External](https://example.org/guide.md)\n"
+            ),
         )
         .expect("write README");
         fs::write(repo.join("LICENSE"), "fixture license\n").expect("write license");
