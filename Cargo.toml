@@ -14,7 +14,7 @@ rust-version = "1.97.1"
 
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
-clap_complete = "=4.6.11"
+clap_complete = "=4.6.12"
 criterion = "0.8"
 ctrlc = "3.4"
 env_logger = "0.11"
