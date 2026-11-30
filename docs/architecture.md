@@ -95,9 +95,11 @@ is checked between target batches, and output errors stop further processing.
 | GitHub metadata | External safelist, best effort with admission checks | Compatible cache only |
 | ASN bans | Deduplicated permanent and active temporary ASNs, required with stale fallback | Configured and active temporary ASN caches only |
 
-To add a built-in source, implement the appropriate provider trait, assign a stable unique ID, register it
-in the relevant adapter registry builder, and add role, policy, ordering, fallback, and offline-boundary
-tests. Registries are internal Rust extension points, not plugin ABIs or user configuration.
+The registries are internal Rust extension points. To add a sync source, define its stable ID,
+role, failure policy, and position in the adapters' `builtin_sources`
+module. Wire the source to both its sync provider and its read-only preview loader. If lookup should
+expose the source, register its offline provider separately. Test the registry order, fallback behavior,
+and read-only boundaries.
 
 ## Determinism and failure policy
 

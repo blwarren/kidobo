@@ -204,19 +204,7 @@ the draft assets into a fresh directory under the retained artifacts and stops o
     release_downloads="$(mktemp -d "${release_artifacts}/downloaded-XXXXXXXX")"
     gh release download "${release_tag}" --repo "${release_repo}" --dir "${release_downloads}" \
         --pattern "${release_archive}" --pattern SHA256SUMS
-    cmp "${release_artifacts}/SHA256SUMS" "${release_downloads}/SHA256SUMS"
-    cd "${release_downloads}"
-    sha256sum --check SHA256SUMS
-    printf '%s\n' "${release_root}/" "${release_root}/LICENSE" \
-        "${release_root}/README.md" "${release_root}/kidobo" | LC_ALL=C sort > expected-listing
-    tar -tzf "${release_archive}" | LC_ALL=C sort > actual-listing
-    diff -u expected-listing actual-listing
-    tar -xzf "${release_archive}"
-    actual_version="$("./${release_root}/kidobo" --version)"
-    if [[ "${actual_version}" != "kidobo ${release_tag#v}" ]]; then
-        echo "Unexpected binary version: ${actual_version}" >&2
-        exit 1
-    fi
+    ./scripts/verify-release-assets.sh "${release_tag}" "${release_artifacts}/SHA256SUMS" "${release_downloads}"
     gh release edit "${release_tag}" --repo "${release_repo}" --draft=false "${publish_flags[@]}"
 )
 ```

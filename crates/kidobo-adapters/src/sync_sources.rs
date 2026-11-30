@@ -10,13 +10,14 @@ use std::time::Duration;
 
 use kidobo_app::AppError;
 use kidobo_app::source::{
-    FailurePolicy, Notice, PendingCachePromotion, SourceObservation, SourceProvenance, SourceRole,
-    SyncSourceBatch, SyncSourceContext, SyncSourceDescriptor, SyncSourceLoad, SyncSourceProvider,
+    Notice, PendingCachePromotion, SourceObservation, SourceProvenance, SyncSourceBatch,
+    SyncSourceContext, SyncSourceDescriptor, SyncSourceLoad, SyncSourceProvider,
     SyncSourceRegistry,
 };
 
 use crate::asn::{AsnPrefixResolver, Bgpq4AsnPrefixResolver, load_asn_prefixes_with_cache};
 use crate::blocklist_file::load_blocklist_networks;
+use crate::builtin_sources::BuiltinSource;
 use crate::cache_generation::StagedGeneration;
 use crate::github_meta::{GithubMetaSource, prepare_github_meta_safelist};
 use crate::http_cache::{CacheSource, prepare_iplist_with_cache};
@@ -67,11 +68,7 @@ pub struct LocalBlocklistSyncProvider;
 
 impl SyncSourceProvider for LocalBlocklistSyncProvider {
     fn descriptor(&self) -> SyncSourceDescriptor {
-        SyncSourceDescriptor {
-            id: "local-blocklist",
-            role: SourceRole::Candidate,
-            failure_policy: FailurePolicy::Required,
-        }
+        BuiltinSource::Local.descriptor()
     }
 
     fn load(&self, context: &SyncSourceContext<'_>) -> Result<SyncSourceLoad, AppError> {
@@ -89,11 +86,7 @@ pub struct TemporaryBlocklistSyncProvider;
 
 impl SyncSourceProvider for TemporaryBlocklistSyncProvider {
     fn descriptor(&self) -> SyncSourceDescriptor {
-        SyncSourceDescriptor {
-            id: "temporary-blocklist",
-            role: SourceRole::Candidate,
-            failure_policy: FailurePolicy::Required,
-        }
+        BuiltinSource::Temporary.descriptor()
     }
 
     fn load(&self, context: &SyncSourceContext<'_>) -> Result<SyncSourceLoad, AppError> {
@@ -122,11 +115,7 @@ impl RemoteFeedsSyncProvider {
 
 impl SyncSourceProvider for RemoteFeedsSyncProvider {
     fn descriptor(&self) -> SyncSourceDescriptor {
-        SyncSourceDescriptor {
-            id: "remote-feeds",
-            role: SourceRole::Candidate,
-            failure_policy: FailurePolicy::BestEffort,
-        }
+        BuiltinSource::Remote.descriptor()
     }
 
     fn load(&self, context: &SyncSourceContext<'_>) -> Result<SyncSourceLoad, AppError> {
@@ -149,11 +138,7 @@ pub struct ConfigSafelistSyncProvider;
 
 impl SyncSourceProvider for ConfigSafelistSyncProvider {
     fn descriptor(&self) -> SyncSourceDescriptor {
-        SyncSourceDescriptor {
-            id: "config-safelist",
-            role: SourceRole::Safelist,
-            failure_policy: FailurePolicy::Required,
-        }
+        BuiltinSource::Safelist.descriptor()
     }
 
     fn load(&self, context: &SyncSourceContext<'_>) -> Result<SyncSourceLoad, AppError> {
@@ -182,18 +167,15 @@ impl GithubMetadataSyncProvider {
 
 impl SyncSourceProvider for GithubMetadataSyncProvider {
     fn descriptor(&self) -> SyncSourceDescriptor {
-        SyncSourceDescriptor {
-            id: "github-metadata",
-            role: SourceRole::ExternalSafelist,
-            failure_policy: FailurePolicy::BestEffort,
-        }
+        BuiltinSource::Github.descriptor()
     }
 
     fn load(&self, context: &SyncSourceContext<'_>) -> Result<SyncSourceLoad, AppError> {
+        let source_id = self.descriptor().id;
         if !context.config.safe.include_github_meta {
             return Ok(SyncSourceLoad {
                 observations: vec![SourceObservation {
-                    label: "github-metadata".to_string(),
+                    label: source_id.to_string(),
                     provenance: SourceProvenance::Disabled,
                 }],
                 ..SyncSourceLoad::default()
@@ -212,7 +194,7 @@ impl SyncSourceProvider for GithubMetadataSyncProvider {
             context.env,
         )
         .map_err(|error| AppError::CacheStaging {
-            provider: "github-metadata",
+            provider: source_id,
             source: Box::new(error),
         })?;
         let fallback = loaded
@@ -232,11 +214,11 @@ impl SyncSourceProvider for GithubMetadataSyncProvider {
             .collect();
         Ok(SyncSourceLoad {
             observations: vec![SourceObservation {
-                label: "github-metadata".to_string(),
+                label: source_id.to_string(),
                 provenance: github_provenance(loaded.primary.source),
             }],
             fallback_failure: loaded.staging_failure.map(|error| AppError::CacheStaging {
-                provider: "github-metadata",
+                provider: source_id,
                 source: Box::new(error),
             }),
             primary: SyncSourceBatch {
@@ -255,11 +237,7 @@ pub struct AsnBansSyncProvider;
 
 impl SyncSourceProvider for AsnBansSyncProvider {
     fn descriptor(&self) -> SyncSourceDescriptor {
-        SyncSourceDescriptor {
-            id: "asn-bans",
-            role: SourceRole::Candidate,
-            failure_policy: FailurePolicy::Required,
-        }
+        BuiltinSource::Asn.descriptor()
     }
 
     fn load(&self, context: &SyncSourceContext<'_>) -> Result<SyncSourceLoad, AppError> {
@@ -288,7 +266,7 @@ fn load_asn_bans(
     let mut observations = Vec::new();
     if asns.is_empty() {
         observations.push(SourceObservation {
-            label: "asn-bans".to_string(),
+            label: BuiltinSource::Asn.descriptor().id.to_string(),
             provenance: SourceProvenance::Disabled,
         });
     }
@@ -344,12 +322,18 @@ fn remote_provenance(source: CacheSource) -> SourceProvenance {
 pub fn build_sync_source_registry(product_version: &str) -> Result<SyncSourceRegistry, AppError> {
     let user_agent = format!("kidobo/{product_version}");
     let mut registry = SyncSourceRegistry::new();
-    registry.register(LocalBlocklistSyncProvider)?;
-    registry.register(TemporaryBlocklistSyncProvider)?;
-    registry.register(RemoteFeedsSyncProvider::new(&user_agent))?;
-    registry.register(ConfigSafelistSyncProvider)?;
-    registry.register(GithubMetadataSyncProvider::new(user_agent))?;
-    registry.register(AsnBansSyncProvider)?;
+    for source in BuiltinSource::ORDERED {
+        match source {
+            BuiltinSource::Local => registry.register(LocalBlocklistSyncProvider),
+            BuiltinSource::Temporary => registry.register(TemporaryBlocklistSyncProvider),
+            BuiltinSource::Remote => registry.register(RemoteFeedsSyncProvider::new(&user_agent)),
+            BuiltinSource::Safelist => registry.register(ConfigSafelistSyncProvider),
+            BuiltinSource::Github => {
+                registry.register(GithubMetadataSyncProvider::new(&user_agent))
+            }
+            BuiltinSource::Asn => registry.register(AsnBansSyncProvider),
+        }?;
+    }
     Ok(registry)
 }
 
@@ -365,6 +349,7 @@ where
     S: AsRef<str> + Sync,
     C: HttpClient + Sync,
 {
+    let source_id = BuiltinSource::Remote.descriptor().id;
     let http_client = CancellableHttpClient {
         inner: http_client,
         cancellation,
@@ -381,7 +366,7 @@ where
     let mut observations = Vec::new();
     if unique_urls.is_empty() {
         observations.push(SourceObservation {
-            label: "remote-feeds".to_string(),
+            label: source_id.to_string(),
             provenance: SourceProvenance::Disabled,
         });
     }
@@ -406,7 +391,7 @@ where
                         let result =
                             prepare_iplist_with_cache(&http_client, url, cache_dir, env, maxelem)
                                 .map_err(|error| AppError::CacheStaging {
-                                    provider: "remote-feeds",
+                                    provider: source_id,
                                     source: Box::new(RemoteFeedError {
                                         url: kidobo_core::url_redaction::redact_http_url(url),
                                         source: error,

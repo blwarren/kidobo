@@ -137,24 +137,20 @@ print_recovery() {
     echo "If a draft already exists, replace its assets with:" >&2
     printf '  gh release upload %q %q %q --repo %q --clobber\n' \
         "${release_tag}" "${archive_path}" "${checksums_path}" "${github_repo}" >&2
-    recovery_dir="${artifact_root}/downloaded"
-    echo "Then download and verify the draft assets:" >&2
-    printf '  mkdir -p %q\n' "${recovery_dir}" >&2
-    printf '  gh release download %q --repo %q --dir %q --clobber --pattern %q --pattern %q\n' \
-        "${release_tag}" "${github_repo}" "${recovery_dir}" "${archive_name}" "SHA256SUMS" >&2
-    printf '  cmp %q %q\n' "${checksums_path}" "${recovery_dir}/SHA256SUMS" >&2
-    printf '  (cd %q && sha256sum --check SHA256SUMS)\n' "${recovery_dir}" >&2
-    printf '  tar -tzf %q\n' "${recovery_dir}/${archive_name}" >&2
-    recovery_extract="${recovery_dir}/extracted"
-    printf '  mkdir -p %q\n' "${recovery_extract}" >&2
-    printf '  tar -C %q -xzf %q\n' "${recovery_extract}" "${recovery_dir}/${archive_name}" >&2
-    printf '  %q --version\n' "${recovery_extract}/${archive_root}/kidobo" >&2
-    echo "After verification, publish the draft with:" >&2
-    printf '  gh release edit %q --repo %q --draft=false' "${release_tag}" "${github_repo}" >&2
+    echo "Then run this block to verify and publish the draft:" >&2
+    printf '  (\n    set -euo pipefail\n' >&2
+    printf '    [[ "$(gh release view %q --repo %q --json isDraft --jq .isDraft)" == true ]]\n' \
+        "${release_tag}" "${github_repo}" >&2
+    printf '    recovery_dir="$(mktemp -d %q)"\n' "${artifact_root}/downloaded-XXXXXXXX" >&2
+    printf '    gh release download %q --repo %q --dir "$recovery_dir" --pattern %q --pattern %q\n' \
+        "${release_tag}" "${github_repo}" "${archive_name}" "SHA256SUMS" >&2
+    printf '    %q %q %q "$recovery_dir"\n' \
+        "${repo_root}/scripts/verify-release-assets.sh" "${release_tag}" "${checksums_path}" >&2
+    printf '    gh release edit %q --repo %q --draft=false' "${release_tag}" "${github_repo}" >&2
     if [[ "${is_prerelease}" == false ]]; then
         printf ' --latest' >&2
     fi
-    printf '\n' >&2
+    printf '\n  )\n' >&2
 }
 
 cleanup() {
@@ -254,6 +250,10 @@ release_worktree="${temporary_root}/worktree"
 echo "[release] preparing ${release_tag} in a temporary worktree"
 git worktree add --quiet --detach "${release_worktree}" "${base_commit}"
 cd "${release_worktree}"
+if [[ ! -x ./scripts/verify-release-assets.sh ]]; then
+    echo 'local main must contain the executable release asset verifier before publishing' >&2
+    exit 1
+fi
 candidate_binary="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/kidobo"
 
 sed -i "0,/^version = \"${current_version}\"$/s//version = \"${release_version}\"/" Cargo.toml
@@ -431,39 +431,7 @@ gh release download "${release_tag}" \
     --dir "${verification_root}" \
     --pattern "${archive_name}" \
     --pattern SHA256SUMS
-cmp "${checksums_path}" "${verification_root}/SHA256SUMS"
-(
-    cd "${verification_root}"
-    sha256sum --check SHA256SUMS
-)
-
-expected_listing="${temporary_root}/expected-archive-listing"
-actual_listing="${temporary_root}/actual-archive-listing"
-printf '%s\n' \
-    "${archive_root}/" \
-    "${archive_root}/LICENSE" \
-    "${archive_root}/README.md" \
-    "${archive_root}/kidobo" \
-    | LC_ALL=C sort > "${expected_listing}"
-tar -tzf "${verification_root}/${archive_name}" | LC_ALL=C sort > "${actual_listing}"
-if ! cmp "${expected_listing}" "${actual_listing}"; then
-    echo "downloaded release archive has unexpected contents" >&2
-    exit 1
-fi
-
-extracted_root="${verification_root}/extracted"
-mkdir -p "${extracted_root}"
-tar -C "${extracted_root}" -xzf "${verification_root}/${archive_name}"
-downloaded_binary="${extracted_root}/${archive_root}/kidobo"
-if [[ ! -x "${downloaded_binary}" ]]; then
-    echo "downloaded release binary is not executable" >&2
-    exit 1
-fi
-downloaded_version="$("${downloaded_binary}" --version)"
-if [[ "${downloaded_version}" != "kidobo ${release_version}" ]]; then
-    echo "downloaded release binary reported unexpected version: ${downloaded_version}" >&2
-    exit 1
-fi
+./scripts/verify-release-assets.sh "${release_tag}" "${checksums_path}" "${verification_root}"
 
 echo "[release] publishing verified GitHub release"
 release_edit_args=(release edit "${release_tag}" --repo "${github_repo}" --draft=false)

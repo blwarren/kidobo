@@ -1,6 +1,7 @@
 //! Deterministic parsing and mutation planning for the local blocklist.
 
 use std::collections::HashSet;
+use std::hash::BuildHasher;
 
 use thiserror::Error;
 
@@ -222,13 +223,12 @@ impl UnbanTargetIndex {
 /// Returns sorted zero-based indexes exactly matching any requested target.
 pub fn exact_match_indexes(
     entries: impl IntoIterator<Item = CanonicalCidr>,
-    targets: &[CanonicalCidr],
+    targets: &HashSet<CanonicalCidr, impl BuildHasher>,
 ) -> Vec<usize> {
-    let target_set = targets.iter().copied().collect::<HashSet<_>>();
     let mut indexes = Vec::new();
 
     for (idx, entry) in entries.into_iter().enumerate() {
-        if target_set.contains(&entry) {
+        if targets.contains(&entry) {
             indexes.push(idx);
         }
     }
@@ -262,6 +262,8 @@ pub fn parse_blocklist_entry(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use crate::network::{CanonicalCidr, parse_ip_cidr_non_strict};
 
     use super::{
@@ -442,7 +444,7 @@ mod tests {
             Some(parse_ip_cidr_non_strict("203.0.113.7").expect("host")),
             None,
         ];
-        let targets = vec![parse_ip_cidr_non_strict("203.0.113.0/24").expect("target")];
+        let targets = HashSet::from([parse_ip_cidr_non_strict("203.0.113.0/24").expect("target")]);
 
         assert_eq!(
             exact_match_indexes(entries.into_iter().flatten(), &targets),

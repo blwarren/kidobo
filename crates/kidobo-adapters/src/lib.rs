@@ -35,6 +35,7 @@ pub mod asn;
 pub mod bans;
 pub mod blocklist_file;
 pub mod blocklist_operations;
+mod builtin_sources;
 mod cache_generation;
 pub mod cached_fetch;
 pub mod cached_sources;

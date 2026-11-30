@@ -187,7 +187,7 @@ pub fn execute_ban_asn(
         .map(|_| dependencies.temporary_bans.load(&temporary_path))
         .transpose()?;
     let cache_dir = paths.cache_dir.join("asn");
-    let mut resolved_prefixes = Vec::new();
+    let mut duplicate_targets = HashSet::new();
     let mut notices = Vec::new();
     for asn in &requested_asns {
         dependencies.cancellation.check()?;
@@ -199,10 +199,10 @@ pub fn execute_ban_asn(
                 "ASN cache stale fallback used for AS{asn}"
             )));
         }
-        resolved_prefixes.extend(loaded.prefixes);
+        if request.duration.is_none() {
+            duplicate_targets.extend(loaded.prefixes);
+        }
     }
-    resolved_prefixes.sort_unstable();
-    resolved_prefixes.dedup();
     dependencies.cancellation.check()?;
     if let Some(duration) = request.duration
         && let Some(temporary) = temporary.as_mut()
@@ -240,7 +240,7 @@ pub fn execute_ban_asn(
             .update_config(&paths.config_file, &requested_asns, &[])?;
     let removed_duplicate_entries = match remove_exact_duplicates(
         &paths.blocklist_file,
-        &resolved_prefixes,
+        &duplicate_targets,
         dependencies.repository,
     ) {
         Ok(removed) => removed,
@@ -338,7 +338,7 @@ pub fn execute_unban_asn(
 
 fn remove_exact_duplicates(
     path: &Path,
-    duplicates: &[CanonicalCidr],
+    duplicates: &HashSet<CanonicalCidr>,
     repository: &dyn BlocklistRepository,
 ) -> Result<usize, AppError> {
     if duplicates.is_empty() {

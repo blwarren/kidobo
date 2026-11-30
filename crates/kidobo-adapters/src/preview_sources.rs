@@ -10,13 +10,13 @@ use kidobo_app::preview::{
     PreviewSourceContext, PreviewSourceLoad, PreviewSourceProvider, PreviewSourceRegistry,
 };
 use kidobo_app::source::{
-    FailurePolicy, Notice, SourceObservation, SourceProvenance, SourceRole, SyncSourceBatch,
-    SyncSourceDescriptor,
+    Notice, SourceObservation, SourceProvenance, SyncSourceBatch, SyncSourceDescriptor,
 };
 use kidobo_core::url_redaction::redact_http_url;
 
 use crate::asn::{AsnPrefixResolver, Bgpq4AsnPrefixResolver, read_asn_for_preview};
 use crate::blocklist_file::load_blocklist_networks;
+use crate::builtin_sources::BuiltinSource;
 use crate::github_meta::read_github_meta_for_preview;
 use crate::http_cache::{ReadOnlyIplist, ReadOnlyIplistError, read_iplist_for_preview};
 use crate::http_client::{
@@ -24,73 +24,31 @@ use crate::http_client::{
 };
 use crate::sync_sources::{MAX_REMOTE_FETCH_WORKERS, remote_aggregate_limit};
 
-#[derive(Clone, Copy)]
-enum Kind {
-    Local,
-    Temporary,
-    Remote,
-    Safelist,
-    Github,
-    Asn,
-}
-
 struct Provider {
-    kind: Kind,
+    source: BuiltinSource,
     user_agent: String,
 }
 
 impl PreviewSourceProvider for Provider {
     fn descriptor(&self) -> SyncSourceDescriptor {
-        let (id, role, failure_policy) = match self.kind {
-            Kind::Local => (
-                "local-blocklist",
-                SourceRole::Candidate,
-                FailurePolicy::Required,
-            ),
-            Kind::Temporary => (
-                "temporary-blocklist",
-                SourceRole::Candidate,
-                FailurePolicy::Required,
-            ),
-            Kind::Remote => (
-                "remote-feeds",
-                SourceRole::Candidate,
-                FailurePolicy::BestEffort,
-            ),
-            Kind::Safelist => (
-                "config-safelist",
-                SourceRole::Safelist,
-                FailurePolicy::Required,
-            ),
-            Kind::Github => (
-                "github-metadata",
-                SourceRole::ExternalSafelist,
-                FailurePolicy::BestEffort,
-            ),
-            Kind::Asn => ("asn-bans", SourceRole::Candidate, FailurePolicy::Required),
-        };
-        SyncSourceDescriptor {
-            id,
-            role,
-            failure_policy,
-        }
+        self.source.descriptor()
     }
 
     fn load(&self, context: &PreviewSourceContext<'_>) -> Result<PreviewSourceLoad, AppError> {
         context.sync.cancellation.check()?;
-        match self.kind {
-            Kind::Local => local(context),
-            Kind::Temporary => Ok(PreviewSourceLoad::ready(SyncSourceBatch {
+        match self.source {
+            BuiltinSource::Local => local(context),
+            BuiltinSource::Temporary => Ok(PreviewSourceLoad::ready(SyncSourceBatch {
                 networks: context.sync.temporary_bans.active_ips(context.sync.cutoff),
                 notices: Vec::new(),
             })),
-            Kind::Safelist => Ok(PreviewSourceLoad::ready(SyncSourceBatch {
+            BuiltinSource::Safelist => Ok(PreviewSourceLoad::ready(SyncSourceBatch {
                 networks: context.sync.config.safe.ips.clone(),
                 notices: Vec::new(),
             })),
-            Kind::Remote => remote(context, &self.user_agent),
-            Kind::Github => github(context, &self.user_agent),
-            Kind::Asn => asns(context),
+            BuiltinSource::Remote => remote(context, &self.user_agent),
+            BuiltinSource::Github => github(context, &self.user_agent),
+            BuiltinSource::Asn => asns(context),
         }
     }
 }
@@ -104,16 +62,9 @@ pub fn build_preview_source_registry(
     product_version: &str,
 ) -> Result<PreviewSourceRegistry, AppError> {
     let mut registry = PreviewSourceRegistry::new();
-    for kind in [
-        Kind::Local,
-        Kind::Temporary,
-        Kind::Remote,
-        Kind::Safelist,
-        Kind::Github,
-        Kind::Asn,
-    ] {
+    for source in BuiltinSource::ORDERED {
         registry.register(Provider {
-            kind,
+            source,
             user_agent: format!("kidobo/{product_version}"),
         })?;
     }
@@ -166,6 +117,7 @@ fn remote(
     context: &PreviewSourceContext<'_>,
     user_agent: &str,
 ) -> Result<PreviewSourceLoad, AppError> {
+    let source_id = BuiltinSource::Remote.descriptor().id;
     let mut urls = context
         .sync
         .config
@@ -177,7 +129,7 @@ fn remote(
     urls.sort_unstable();
     urls.dedup();
     if urls.is_empty() {
-        return Ok(disabled("remote-feeds"));
+        return Ok(disabled(source_id));
     }
     let client = client(context, user_agent);
     let limit = remote_aggregate_limit(context.sync.config.ipset.maxelem.get());
@@ -204,7 +156,7 @@ fn remote(
                 }
                 Err(ReadOnlyIplistError::NormalizedLimit { bytes, limit }) => {
                     return Err(AppError::PreviewSourceBudget {
-                        provider: "remote-feeds",
+                        provider: source_id,
                         reason: format!(
                             "normalized source {} has {bytes} bytes; limit={limit}",
                             redact_http_url(url)
@@ -304,8 +256,9 @@ fn github(
     context: &PreviewSourceContext<'_>,
     user_agent: &str,
 ) -> Result<PreviewSourceLoad, AppError> {
+    let source_id = BuiltinSource::Github.descriptor().id;
     if !context.sync.config.safe.include_github_meta {
-        return Ok(disabled("github-metadata"));
+        return Ok(disabled(source_id));
     }
     let client = client(context, user_agent);
     let cancellable = client.as_ref().map(|inner| CancellableClient {
@@ -336,20 +289,21 @@ fn github(
             })
             .collect(),
         observations: vec![SourceObservation {
-            label: "github-metadata".to_string(),
+            label: source_id.to_string(),
             provenance: loaded.primary.provenance,
         }],
     })
 }
 
 fn asns(context: &PreviewSourceContext<'_>) -> Result<PreviewSourceLoad, AppError> {
+    let source_id = BuiltinSource::Asn.descriptor().id;
     let config = context.sync.config;
     let mut asns = config.asn.banned.clone();
     asns.extend(context.sync.temporary_bans.active_asns(context.sync.cutoff));
     asns.sort_unstable();
     asns.dedup();
     if asns.is_empty() {
-        return Ok(disabled("asn-bans"));
+        return Ok(disabled(source_id));
     }
     let resolver = context
         .allow_network
@@ -369,7 +323,7 @@ fn asns(context: &PreviewSourceContext<'_>) -> Result<PreviewSourceLoad, AppErro
             resolver,
         )
         .map_err(|source| AppError::Source {
-            provider: "asn-bans",
+            provider: source_id,
             source: Box::new(source),
         })?;
         observations.push(SourceObservation {

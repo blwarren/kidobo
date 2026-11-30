@@ -3422,9 +3422,10 @@ fn temporary_file_ban_uses_one_deadline_and_invalid_batch_writes_nothing() {
 
 #[test]
 fn temporary_asn_ban_uses_stale_cache_without_downgrading_permanent_asn() {
+    let local_blocklist = "# keep\n203.0.113.0/24\n2001:db8::/48";
     let root = create_root(
         "[ipset]\nset_name='kidobo'\n[safe]\ninclude_github_meta=false\n[asn]\nbanned=[64496]\ncache_stale_after_secs=1\n",
-        "",
+        local_blocklist,
     );
     let fake_bgpq4 = write_fake_bgpq4_script(&root);
     fs::write(&fake_bgpq4, "#!/usr/bin/env bash\nexit 1\n").expect("make resolver fail");
@@ -3461,6 +3462,14 @@ fn temporary_asn_ban_uses_stale_cache_without_downgrading_permanent_asn() {
     let config_text = read_to_string_with_limit(&root.path().join("config/config.toml"), 65_536)
         .expect("configuration unchanged");
     assert!(config_text.contains("banned=[64496]"));
+    assert_eq!(
+        read_to_string_with_limit(
+            &root.path().join("data/blocklist.txt"),
+            BLOCKLIST_READ_LIMIT
+        )
+        .expect("permanent blocklist"),
+        local_blocklist
+    );
 
     let unban = run_kidobo_with_root(root.path(), &["unban", "--asn", "AS64496", "64497"]);
     assert_eq!(unban.status.code(), Some(0), "ASN unban failed");

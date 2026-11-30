@@ -200,11 +200,16 @@ impl ReleaseFixture {
         fs::write(repo.join(".gitignore"), "/target\n").expect("write gitignore");
         fs::copy(publisher_path(), repo.join("publish-release.sh")).expect("copy publisher");
         fs::create_dir_all(repo.join("scripts")).expect("mkdir scripts");
-        fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/package-release.sh"),
-            repo.join("scripts/package-release.sh"),
-        )
-        .expect("copy packager");
+        for script in [
+            "scripts/package-release.sh",
+            "scripts/verify-release-assets.sh",
+        ] {
+            fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(script),
+                repo.join(script),
+            )
+            .expect("copy release helper");
+        }
 
         assert_success(&run_git_at(&repo, &["add", "."]), "stage fixture");
         assert_success(
@@ -293,6 +298,17 @@ if [[ "$1" == "repo" && "$2" == "view" ]]; then
   exit 0
 fi
 if [[ "$1" == "release" && "$2" == "view" ]]; then
+  if [[ "$*" == *'--jq .isDraft' ]]; then
+    if [[ -e "${KIDOBO_TEST_GH_RELEASE_DIR}/draft" ]]; then
+      printf 'true\n'
+      exit 0
+    fi
+    if [[ -e "${KIDOBO_TEST_GH_RELEASE_DIR}/published" ]]; then
+      printf 'false\n'
+      exit 0
+    fi
+    exit 1
+  fi
   if [[ "${KIDOBO_TEST_EXISTING_RELEASE:-0}" == "1" \
       || -e "${KIDOBO_TEST_GH_RELEASE_DIR}/draft" \
       || -e "${KIDOBO_TEST_GH_RELEASE_DIR}/published" ]]; then

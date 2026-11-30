@@ -41,7 +41,7 @@ fn asn_fixture(banned: &[u32], blocklist: &str) -> Fixture {
 fn asn_cleanup_only_prompts_and_preserves_overlapping_local_bans() {
     let fixture = asn_fixture(
         &[398_324],
-        "# keep\n203.0.113.0/24\n203.0.113.7\n2001:db8:1::/48\n2001:db8::/32\n198.51.100.0/24\n",
+        "# keep\n203.0.113.0/24\n203.0.113.7\n203.0.113.0/24\n2001:db8:1::/48\n2001:db8::/32\n198.51.100.0/24\n",
     );
     let config_path = fixture.root().join("config/config.toml");
     let original = read_to_string_with_limit(&config_path, 65536).expect("original config");
@@ -65,7 +65,7 @@ fn asn_cleanup_only_prompts_and_preserves_overlapping_local_bans() {
     assert!(
         output
             .stdout
-            .contains("Removed 2 local entries matching ASN prefixes."),
+            .contains("Removed 3 local entries matching ASN prefixes."),
         "{output:?}"
     );
     assert_eq!(output.stdout.matches(APPLY_PROMPT).count(), 1);
