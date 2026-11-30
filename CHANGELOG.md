@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Report a failed output write after a source change is saved, including the pending sync command.
 - Restore the timer's prior active and enabled state when host uninstall fails or is interrupted
   before it starts removing files.
 - Confirm that a saved ASN ban or unban is durable before a retry cleans up duplicate blocklist

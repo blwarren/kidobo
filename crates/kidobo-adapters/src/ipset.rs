@@ -445,28 +445,15 @@ fn write_restore_entry_lines<T: Ord + Display>(
     temp_set_name: &str,
     entries: &[T],
 ) -> Result<(), std::io::Error> {
-    for entry in sorted_unique_entries(entries) {
-        writeln!(writer, "add {temp_set_name} {entry}")?;
+    let write_entry = |entry: &T| writeln!(writer, "add {temp_set_name} {entry}");
+    if entries.is_sorted_by(|left, right| left < right) {
+        return entries.iter().try_for_each(write_entry);
     }
-    Ok(())
-}
 
-fn is_sorted_and_unique<T: Ord>(entries: &[T]) -> bool {
-    entries.windows(2).all(|window| {
-        window
-            .first()
-            .zip(window.get(1))
-            .is_some_and(|(left, right)| left < right)
-    })
-}
-
-fn sorted_unique_entries<T: Ord>(entries: &[T]) -> Vec<&T> {
     let mut sorted_entries = entries.iter().collect::<Vec<_>>();
-    if !is_sorted_and_unique(entries) {
-        sorted_entries.sort_unstable();
-        sorted_entries.dedup();
-    }
-    sorted_entries
+    sorted_entries.sort_unstable();
+    sorted_entries.dedup();
+    sorted_entries.into_iter().try_for_each(write_entry)
 }
 
 pub(crate) fn is_missing_set_result(result: &CommandResult) -> bool {
@@ -676,48 +663,26 @@ mod tests {
 
     #[test]
     fn restore_script_is_deterministic_and_sorted() {
-        let spec = IpsetSetSpec {
-            set_name: "kidobo".to_string(),
-            set_type: "hash:net".to_string(),
-            family: IpsetFamily::Inet,
-            hashsize: 65536,
-            maxelem: 500_000,
-            timeout: 0,
-        };
-
-        let mut script = Vec::new();
-        write_restore_script(
-            &mut script,
-            &spec,
-            "kidobo-temp",
-            &[
-                "203.0.113.0/24".to_string(),
-                "10.0.0.0/24".to_string(),
-                "203.0.113.0/24".to_string(),
-            ],
-        )
-        .expect("write restore script");
-        let script = String::from_utf8(script).expect("restore script is utf8");
-
-        assert_eq!(
-            script,
-            "create kidobo-temp hash:net family inet hashsize 65536 maxelem 500000 timeout 0\nadd kidobo-temp 10.0.0.0/24\nadd kidobo-temp 203.0.113.0/24\nswap kidobo-temp kidobo\n"
-        );
-    }
-
-    #[test]
-    fn restore_script_deduplicates_sorted_entries() {
-        let mut script = Vec::new();
-        write_restore_script(
-            &mut script,
-            &test_spec(IpsetFamily::Inet),
-            "kidobo-temp",
-            &["10.0.0.0/24", "10.0.0.0/24"],
-        )
-        .expect("write restore script");
-        let script = String::from_utf8(script).expect("restore script is utf8");
-
-        assert_eq!(script.matches("add kidobo-temp 10.0.0.0/24").count(), 1);
+        let first = "10.0.0.0/24";
+        let second = "203.0.113.0/24";
+        for entries in [
+            &[first, second][..],
+            &[first, first, second],
+            &[second, first, second],
+        ] {
+            let mut script = Vec::new();
+            write_restore_script(
+                &mut script,
+                &test_spec(IpsetFamily::Inet),
+                "kidobo-temp",
+                entries,
+            )
+            .expect("write restore script");
+            assert_eq!(
+                String::from_utf8(script).expect("restore script is utf8"),
+                "create kidobo-temp hash:net family inet hashsize 65536 maxelem 500000 timeout 0\nadd kidobo-temp 10.0.0.0/24\nadd kidobo-temp 203.0.113.0/24\nswap kidobo-temp kidobo\n"
+            );
+        }
     }
 
     #[test]

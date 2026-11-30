@@ -11,6 +11,7 @@ const RUN_ID: &str = "run-123-456";
 struct Fixture {
     temp: TestDir,
     runner: Runner,
+    signal_received: Arc<AtomicBool>,
     config: Config,
     admitted_parallelism: NonZeroUsize,
 }
@@ -383,6 +384,7 @@ else:
         Self {
             temp,
             runner,
+            signal_received: Arc::new(AtomicBool::new(false)),
             config,
             admitted_parallelism: NonZeroUsize::MIN,
         }
@@ -434,6 +436,7 @@ else:
     fn interrupt_during_preparation(&mut self) -> Result<()> {
         let state = self.temp.path().join("state");
         let cancelled = Arc::clone(&self.runner.cancelled);
+        let signal = Arc::clone(&self.signal_received);
         let finished = Arc::new(AtomicBool::new(false));
         let notifier_finished = Arc::clone(&finished);
         let notifier = thread::spawn(move || {
@@ -448,7 +451,8 @@ else:
                 );
                 thread::sleep(Duration::from_millis(10));
             }
-            cancelled.store(true, Ordering::Relaxed);
+            signal.store(true, Ordering::Relaxed);
+            cancelled.store(true, Ordering::Release);
             fs::write(state.join("interruption-ack"), "ack").expect("acknowledge interruption");
             true
         });
@@ -1080,10 +1084,20 @@ fn retained_failed_guests_are_stopped_before_releasing_worker_slots() {
 fn deletion_and_stop_failure_cancel_before_another_target_is_created() {
     let mut fixture = Fixture::new("cleanup-and-stop-failure", false);
     fixture.config.distros.swap(0, 1);
+    fixture.runner.stage("running matrix").expect("start stage");
+    let outcome = fixture.execute();
     fixture
-        .execute()
-        .expect_err("occupied VM slot must block admission");
+        .runner
+        .finish_execution(&outcome, &fixture.signal_received)
+        .expect("save final status");
+    outcome.expect_err("occupied VM slot must block admission");
     assert!(fixture.runner.cancelled.load(Ordering::Relaxed));
+    assert_eq!(fixture.runner.report.document["status"], "failed");
+    assert_eq!(
+        fixture.runner.report.document["stages"][0]["status"],
+        "failed"
+    );
+    assert_eq!(fixture.runner.report.document["release_gate_passed"], false);
     let events = fixture.events();
     assert!(events.contains(&format!("stop-failure {RUN_ID}-secondary")));
     assert!(events.contains(&format!("start {RUN_ID}-secondary")));
@@ -1104,11 +1118,21 @@ fn deletion_and_stop_failure_cancel_before_another_target_is_created() {
 fn concurrent_interruption_stays_sticky_through_both_workers_cleanup() {
     let mut fixture = Fixture::new("interrupt-both", true);
     fixture.parallelism(2);
+    fixture.runner.stage("running matrix").expect("start stage");
+    let outcome = fixture.interrupt_during_preparation();
     fixture
-        .interrupt_during_preparation()
-        .expect_err("interrupted concurrent preparation cannot pass");
+        .runner
+        .finish_execution(&outcome, &fixture.signal_received)
+        .expect("save final status");
+    outcome.expect_err("interrupted concurrent preparation cannot pass");
 
     assert!(fixture.runner.cancelled.load(Ordering::Relaxed));
+    assert_eq!(fixture.runner.report.document["status"], "interrupted");
+    assert_eq!(
+        fixture.runner.report.document["stages"][0]["status"],
+        "interrupted"
+    );
+    assert_eq!(fixture.runner.report.document["release_gate_passed"], false);
     let events = fixture.events();
     assert!(events.contains(&"running-count 2".to_owned()));
     assert!(!events.iter().any(|event| event.starts_with("start ")));

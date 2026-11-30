@@ -958,6 +958,7 @@ dependencies = [
  "log",
  "nix",
  "reqwest",
+ "rustls",
  "serde_json",
  "sha2",
  "tempfile",

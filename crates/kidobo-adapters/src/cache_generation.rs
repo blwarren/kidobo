@@ -68,7 +68,6 @@ pub(crate) struct StagedGeneration {
     generation_id: String,
     previous: Option<String>,
     remove_on_drop: bool,
-    promoted: bool,
     repair: Option<GenerationRepair>,
 }
 
@@ -148,7 +147,6 @@ impl StagedGeneration {
             self.remove_on_drop = false;
             // An earlier rename can be visible even if its directory sync failed.
             sync_directory(&self.store_root)?;
-            self.promoted = true;
             return Ok(());
         }
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
@@ -164,7 +162,6 @@ impl StagedGeneration {
                 return Err(error);
             }
         }
-        self.promoted = true;
         self.remove_on_drop = false;
         hook(CommitStage::ManifestCommitted)?;
         prune_generations(&self.store_root, &manifest);
@@ -177,7 +174,7 @@ impl Drop for StagedGeneration {
         if let Some(repair) = &self.repair {
             let _remove_result = fs::remove_dir_all(&repair.staging_directory);
         }
-        if !self.promoted && self.remove_on_drop {
+        if self.remove_on_drop {
             let directory = self
                 .store_root
                 .join(GENERATIONS_DIRECTORY)
@@ -502,7 +499,6 @@ where
             generation_id: generation_id.clone(),
             previous,
             remove_on_drop,
-            promoted: false,
             repair,
         };
         hook(CommitStage::Published)?;

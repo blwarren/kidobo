@@ -158,7 +158,7 @@ pub fn subtract_safelist_ipv4(candidates: &[Ipv4Cidr], safelist: &[Ipv4Cidr]) ->
             .collect::<Vec<_>>(),
     );
 
-    let carved = subtract_intervals_u32_merged(&candidate_intervals, &safe_intervals);
+    let carved = subtract_intervals_u32_merged(candidate_intervals, &safe_intervals);
     intervals_to_ipv4_cidrs_from_merged(&carved)
 }
 
@@ -180,7 +180,7 @@ pub fn subtract_safelist_ipv6(candidates: &[Ipv6Cidr], safelist: &[Ipv6Cidr]) ->
             .collect::<Vec<_>>(),
     );
 
-    let carved = subtract_intervals_u128_merged(&candidate_intervals, &safe_intervals);
+    let carved = subtract_intervals_u128_merged(candidate_intervals, &safe_intervals);
     intervals_to_ipv6_cidrs_from_merged(&carved)
 }
 
@@ -390,18 +390,18 @@ pub(crate) fn merge_intervals_u128_owned(mut intervals: Vec<IntervalU128>) -> Ve
     merged
 }
 
-fn subtract_intervals_u32_merged(base: &[IntervalU32], carve: &[IntervalU32]) -> Vec<IntervalU32> {
-    if base.is_empty() {
-        return Vec::new();
-    }
-    if carve.is_empty() {
-        return base.to_vec();
+fn subtract_intervals_u32_merged(
+    base: Vec<IntervalU32>,
+    carve: &[IntervalU32],
+) -> Vec<IntervalU32> {
+    if base.is_empty() || carve.is_empty() {
+        return base;
     }
 
     let mut result = Vec::with_capacity(base.len());
     let mut carve_idx = 0_usize;
 
-    for base_interval in base.iter().copied() {
+    for base_interval in base {
         while carve
             .get(carve_idx)
             .is_some_and(|interval| interval.end < base_interval.start)
@@ -453,20 +453,17 @@ fn subtract_intervals_u32_merged(base: &[IntervalU32], carve: &[IntervalU32]) ->
 }
 
 fn subtract_intervals_u128_merged(
-    base: &[IntervalU128],
+    base: Vec<IntervalU128>,
     carve: &[IntervalU128],
 ) -> Vec<IntervalU128> {
-    if base.is_empty() {
-        return Vec::new();
-    }
-    if carve.is_empty() {
-        return base.to_vec();
+    if base.is_empty() || carve.is_empty() {
+        return base;
     }
 
     let mut result = Vec::with_capacity(base.len());
     let mut carve_idx = 0_usize;
 
-    for base_interval in base.iter().copied() {
+    for base_interval in base {
         while carve
             .get(carve_idx)
             .is_some_and(|interval| interval.end < base_interval.start)

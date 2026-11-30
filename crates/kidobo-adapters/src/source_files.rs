@@ -62,16 +62,15 @@ pub fn collect_remote_cache_files(
 ///
 /// # Errors
 ///
-/// Returns an I/O error when the payload or metadata cannot be read within its bound, or when a
-/// recorded payload hash does not match.
+/// Returns an I/O error when the payload cannot be read within its bound or its recorded hash
+/// does not match.
 pub fn read_remote_cache_iplist_text(
     iplist_path: &Path,
     read_limit: usize,
     meta_read_limit: usize,
 ) -> io::Result<String> {
-    let contents = read_to_string_with_limit(iplist_path, read_limit)?;
-    validate_remote_cache_iplist_hash(iplist_path, &contents, meta_read_limit)?;
-    Ok(contents)
+    read_validated_remote_cache(iplist_path, read_limit, meta_read_limit)
+        .map(|(contents, _)| contents)
 }
 
 #[must_use]
@@ -89,70 +88,62 @@ pub fn parse_cidr_source_line(line: &str) -> Option<(CanonicalCidr, &str)> {
 #[must_use]
 /// Returns the metadata URL for a legacy iplist, or a stable filename-based label.
 pub fn resolve_remote_source_label(iplist_path: &Path, meta_read_limit: usize) -> String {
-    let Some(meta_path) = remote_meta_path_for_iplist(iplist_path) else {
-        return fallback_remote_source_label(iplist_path);
-    };
-
-    let Ok(contents) = read_to_string_with_limit(&meta_path, meta_read_limit) else {
-        return fallback_remote_source_label(iplist_path);
-    };
-
-    let Ok(metadata) = serde_json::from_str::<RemoteSourceMetadata>(&contents) else {
-        return fallback_remote_source_label(iplist_path);
-    };
-
-    let normalized_url = metadata.url.trim();
-    if normalized_url.is_empty() {
-        return fallback_remote_source_label(iplist_path);
-    }
-
-    normalized_url.to_string()
+    let metadata = read_legacy_metadata(iplist_path, meta_read_limit);
+    remote_source_label(iplist_path, metadata.as_deref())
 }
 
-#[derive(Debug, Deserialize)]
-struct RemoteSourceMetadata {
-    url: String,
-}
-
-fn validate_remote_cache_iplist_hash(
+pub(crate) fn read_labeled_remote_cache(
     iplist_path: &Path,
-    contents: &str,
+    read_limit: usize,
     meta_read_limit: usize,
-) -> io::Result<()> {
-    let Some(meta_path) = remote_meta_path_for_iplist(iplist_path) else {
-        return Ok(());
-    };
+) -> io::Result<(String, String)> {
+    let (contents, metadata) =
+        read_validated_remote_cache(iplist_path, read_limit, meta_read_limit)?;
+    let label = remote_source_label(iplist_path, metadata.as_deref());
+    Ok((label, contents))
+}
 
-    let metadata_contents = match read_to_string_with_limit(&meta_path, meta_read_limit) {
-        Ok(contents) => contents,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Ok(()),
-    };
+fn read_validated_remote_cache(
+    iplist_path: &Path,
+    read_limit: usize,
+    meta_read_limit: usize,
+) -> io::Result<(String, Option<String>)> {
+    let contents = read_to_string_with_limit(iplist_path, read_limit)?;
+    let metadata = read_legacy_metadata(iplist_path, meta_read_limit);
+    if let Some(record) = metadata
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<RemoteCacheMetadata>(text).ok())
+        && sha256_hex(contents.as_bytes()) != record.sha256_iplist
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "remote cache iplist hash mismatch for {}",
+                iplist_path.display()
+            ),
+        ));
+    }
+    Ok((contents, metadata))
+}
 
-    let Ok(metadata) = serde_json::from_str::<RemoteCacheMetadata>(&metadata_contents) else {
-        return Ok(());
-    };
+fn read_legacy_metadata(iplist_path: &Path, limit: usize) -> Option<String> {
+    let stem = iplist_path.file_stem()?.to_str()?;
+    let path = iplist_path.with_file_name(format!("{stem}.meta.json"));
+    read_to_string_with_limit(&path, limit).ok()
+}
 
-    let actual_hash = sha256_hex(contents.as_bytes());
-    if actual_hash == metadata.sha256_iplist {
-        return Ok(());
+fn remote_source_label(iplist_path: &Path, metadata: Option<&str>) -> String {
+    #[derive(Deserialize)]
+    struct UrlOnly {
+        url: String,
     }
 
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-            "remote cache iplist hash mismatch for {}",
-            iplist_path.display()
-        ),
-    ))
-}
-
-fn remote_meta_path_for_iplist(iplist_path: &Path) -> Option<PathBuf> {
-    let stem = iplist_path.file_stem()?.to_str()?;
-    Some(iplist_path.with_file_name(format!("{stem}.meta.json")))
-}
-
-fn fallback_remote_source_label(iplist_path: &Path) -> String {
+    if let Some(metadata) = metadata.and_then(|text| serde_json::from_str::<UrlOnly>(text).ok()) {
+        let url = metadata.url.trim();
+        if !url.is_empty() {
+            return url.to_string();
+        }
+    }
     let file_name = iplist_path
         .file_name()
         .and_then(OsStr::to_str)

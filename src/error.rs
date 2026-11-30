@@ -150,6 +150,14 @@ pub enum KidoboError {
 }
 
 impl KidoboError {
+    pub(crate) fn source_output_before_sync(source_state: &'static str, source: Self) -> Self {
+        Self::SourceOutputFailed {
+            source_state,
+            apply_state: "live firewall update was not started; retry: sudo kidobo sync",
+            source: Box::new(source),
+        }
+    }
+
     #[must_use]
     /// Returns exit 130 for interruption and exit 1 for every other runtime failure.
     pub fn exit_code(&self) -> u8 {

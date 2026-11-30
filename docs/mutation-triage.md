@@ -28,19 +28,16 @@ It matches helpers in both [`ipset.rs`](../crates/kidobo-adapters/src/ipset.rs) 
 are decided separately. Reassess this pattern if exact diagnostic text becomes a supported
 contract or another function with this name is added; the regex does not restrict its module.
 
-### Equivalent sorting and UTF-8 boundary checks
+### UTF-8 boundary checks
 
 In [`ipset.rs`](../crates/kidobo-adapters/src/ipset.rs):
 
-- Replacing `is_sorted_and_unique` with `false` forces sorting and deduplication even when the input
-  already has those properties. The output remains the same; the extra work is the difference.
 - Replacing `>` with `>=` in `truncate_to_max_bytes` permits a boundary check at byte index zero.
   Zero is always a UTF-8 character boundary, so the resulting slice is unchanged.
 - Replacing `-=` with `/=` in that loop leaves its index unchanged because the operand is one.
   This creates artificial nontermination when truncation lands inside a multibyte character.
 
-Keep the exact prefix and UTF-8 boundary assertions. Revisit these exclusions if either the
-fallback algorithm or the loop changes.
+Keep the exact prefix and UTF-8 boundary assertions. Revisit these exclusions if the loop changes.
 
 ### Firewall binary selection
 
@@ -51,17 +48,11 @@ unit test in [`iptables.rs`](../crates/kidobo-adapters/src/iptables.rs) asserts 
 Reassess the filter when changing command fixtures or family dispatch; retain those exact assertions
 and coverage that keeps IPv4 and IPv6 operations separate.
 
-## Patterns without current targets
-
-The configuration also contains patterns for `best_effort_join_output_reader` and
-`SyncStageTimer::mark`. Neither symbol exists in the current source, so these patterns currently
-exclude nothing. The command executor now polls nonblocking output pipes, and timing is handled by
-`LoggingSyncObserver::stage_completed`. Remove obsolete patterns when maintaining the mutation
-configuration; do not transfer their rationale to new functions based only on similar names.
-
 ## Maintaining the rationale
 
 When changing an exclusion or the code it matches, check its full match scope, identify the
 contract it could hide, and retain behavioral coverage for that contract. Record the current
 reason here. Keep run-specific commands, counts, and results with the reviewed report or change
 record rather than treating them as continuing qualification of later code.
+Remove obsolete patterns when maintaining the mutation configuration. Assess each new function
+against its own observable contract.

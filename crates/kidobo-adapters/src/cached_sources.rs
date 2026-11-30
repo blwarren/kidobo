@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::http_cache::visit_offline_remote_generations;
 use crate::source_files::{
     REMOTE_META_READ_LIMIT, RemoteCacheFilesError, SOURCE_FILE_READ_LIMIT,
-    collect_remote_cache_files, parse_cidr_source_line, read_remote_cache_iplist_text,
-    resolve_remote_source_label,
+    collect_remote_cache_files, parse_cidr_source_line, read_labeled_remote_cache,
 };
 use crate::source_load::SourceLoadError;
 use kidobo_core::network::CanonicalCidr;
@@ -100,14 +99,13 @@ pub(crate) fn visit_remote_sources(
         {
             continue;
         }
-        let contents =
-            read_remote_cache_iplist_text(&path, SOURCE_FILE_READ_LIMIT, REMOTE_META_READ_LIMIT)
+        let (label, contents) =
+            read_labeled_remote_cache(&path, SOURCE_FILE_READ_LIMIT, REMOTE_META_READ_LIMIT)
                 .map_err(|err| SourceLoadError::Source {
                     path: path.clone(),
                     source: err,
                 })?;
 
-        let label = resolve_remote_source_label(&path, REMOTE_META_READ_LIMIT);
         visit(path, label, &contents);
     }
     Ok(())
@@ -151,7 +149,12 @@ mod tests {
         .expect("write a meta");
         fs::write(
             remote_cache_dir.join("b.meta.json"),
-            r#"{"url":"https://example.com/a.txt"}"#,
+            serde_json::json!({
+                "url": " https://example.com/a.txt ",
+                "sha256_raw": sha256_hex(b"raw"),
+                "sha256_iplist": sha256_hex(b"10.0.0.0/24\n"),
+            })
+            .to_string(),
         )
         .expect("write b meta");
 
@@ -164,7 +167,7 @@ mod tests {
 
     #[test]
     fn label_falls_back_when_metadata_is_missing_or_invalid() {
-        for metadata in [None, Some("{")] {
+        for metadata in [None, Some("{"), Some(r#"{"url":"   "}"#)] {
             let temp = TempDir::new().expect("tempdir");
             let remote = temp.path().join("remote");
             fs::create_dir_all(&remote).expect("mkdir remote");
@@ -176,6 +179,38 @@ mod tests {
             assert_eq!(sources.len(), 1);
             assert_eq!(sources[0].label, "remote:a.iplist");
             assert_eq!(sources[0].entries[0].source_line, "2001:db8::/64");
+        }
+    }
+
+    #[test]
+    fn legacy_label_and_checksum_match_their_respective_schemas() {
+        let temp = TempDir::new().expect("tempdir");
+        let contents = "203.0.113.0/24\n";
+        let url = "https://example.com/feed";
+        fs::write(temp.path().join("a.iplist"), contents).expect("write a");
+
+        for (metadata, label) in [
+            (
+                serde_json::json!({"url": url, "sha256_iplist": "mismatch"}),
+                url,
+            ),
+            (
+                serde_json::json!([
+                    url,
+                    null,
+                    null,
+                    null,
+                    "raw",
+                    sha256_hex(contents.as_bytes())
+                ]),
+                "remote:a.iplist",
+            ),
+        ] {
+            fs::write(temp.path().join("a.meta.json"), metadata.to_string())
+                .expect("write metadata");
+            let sources = load_remote_sources(temp.path()).expect("load");
+            assert_eq!(sources[0].label, label);
+            assert_eq!(sources[0].entries[0].source_line, "203.0.113.0/24");
         }
     }
 

@@ -15,8 +15,8 @@ use crate::source::{
     SyncSourceBatch, SyncSourceContext, SyncSourceDescriptor, classify_source_failure,
 };
 use crate::sync::{
-    EnforcementPlan, ExternalSafelistSelection, PreparedSyncEntries, SourceSummary,
-    compute_operator_baseline, prepare_sync_entries, select_external_safelist,
+    EnforcementPlan, PreparedSyncEntries, SourceSummary, compute_operator_baseline,
+    prepare_sync_entries, select_external_safelist,
 };
 use crate::temporary_bans::{Clock, kernel_timeout_notice};
 
@@ -237,7 +237,7 @@ pub fn execute(
         dependencies.cancellation,
     )?;
     let plan = EnforcementPlan::from_config(&config);
-    let entries = prepare_sync_entries(&effective, &plan)?;
+    let entries = prepare_sync_entries(effective, &plan)?;
     dependencies.cancellation.check()?;
     Ok(PreviewOutcome {
         entries,
@@ -336,28 +336,13 @@ fn admit_external_safelists(
             &external.primary.networks,
             &external.fallback,
         );
-        if matches!(selection, ExternalSafelistSelection::Primary) {
-            continue;
-        }
-        notices.push(Notice::warning(format!("externally controlled safelist `{}` was rejected because it would empty an enabled address family", external.provider)));
-        if let ExternalSafelistSelection::Fallback(fallback) = selection {
-            notices.extend(fallback.notices.iter().cloned());
-            if let Some(summary) = summaries.get_mut(external.summary_index) {
-                summary.entries = fallback.networks.len();
-                for observation in &mut summary.observations {
-                    observation.provenance = SourceProvenance::FallbackCache;
-                }
-            }
-        } else {
-            notices.push(Notice::warning(format!("externally controlled safelist `{}` has no admissible fallback; using only operator-controlled safelist entries", external.provider)));
-            if let Some(summary) = summaries.get_mut(external.summary_index) {
-                summary.entries = 0;
-                summary.loaded = false;
-                for observation in &mut summary.observations {
-                    observation.provenance = SourceProvenance::Unavailable;
-                }
-            }
-        }
+        selection.report(
+            external.provider,
+            summaries.get_mut(external.summary_index),
+            |notice| {
+                notices.push(notice.clone());
+            },
+        );
     }
     Ok(effective)
 }
@@ -743,12 +728,16 @@ mod tests {
 
     #[test]
     fn external_safelist_uses_the_shared_primary_fallback_and_unavailable_choices() {
-        for (primary, fallback, expected, provenance) in [
+        let rejection = Notice::warning(
+            "externally controlled safelist `external` was rejected because it would empty an enabled address family",
+        );
+        for (primary, fallback, expected, provenance, notices) in [
             (
                 vec!["192.0.2.0/25"],
                 vec![],
                 "192.0.2.128/25",
                 SourceProvenance::Network,
+                vec![],
             ),
             (
                 vec!["192.0.2.0/24"],
@@ -759,12 +748,22 @@ mod tests {
                 ],
                 "192.0.2.128/25",
                 SourceProvenance::FallbackCache,
+                vec![
+                    rejection.clone(),
+                    Notice::info("selected compatible fallback"),
+                ],
             ),
             (
                 vec!["192.0.2.0/24"],
                 vec![vec!["192.0.2.0/24"]],
                 "192.0.2.0/24",
                 SourceProvenance::Unavailable,
+                vec![
+                    rejection,
+                    Notice::warning(
+                        "externally controlled safelist `external` has no admissible fallback; using only operator-controlled safelist entries",
+                    ),
+                ],
             ),
         ] {
             let fixture = Fixture::new(config(false, 10));
@@ -809,14 +808,7 @@ mod tests {
                 observation.loaded,
                 provenance != SourceProvenance::Unavailable
             );
-            if provenance == SourceProvenance::FallbackCache {
-                assert!(
-                    outcome
-                        .notices
-                        .iter()
-                        .any(|notice| notice.message == "selected compatible fallback")
-                );
-            }
+            assert_eq!(outcome.notices, notices);
         }
     }
 

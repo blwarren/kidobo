@@ -1,16 +1,34 @@
-//! Guest preparation regressions use extracted helpers and inert command boundaries.
+//! Guest preparation regressions source the provisioning script with isolated paths and commands.
 use super::{read_text, tests::TestDir};
 use std::fs;
 use std::process::{Command, Output};
 
-fn helper(first: &str, next: &str) -> String {
-    let source = include_str!("../../../scripts/e2e/provision.sh");
-    let start = source.find(&format!("\n{first}() {{")).expect("helper") + 1;
-    let end = source[start..]
-        .find(&format!("\n{next}() {{"))
-        .expect("next helper")
-        + start;
-    source[start..end].to_owned()
+fn provision_fixture() -> TestDir {
+    let temp = TestDir::new();
+    let root = temp.path();
+    for dir in [
+        "prepared",
+        "etc/selinux",
+        "proc/sys/kernel/random",
+        "var/log",
+    ] {
+        fs::create_dir_all(root.join(dir)).expect("guest fixture directory");
+    }
+    fs::write(root.join("etc/os-release"), "PRETTY_NAME=Fixture\n").expect("guest identity");
+    let mut script = include_str!("../../../scripts/e2e/provision.sh")
+        .replace("/opt/kidobo-e2e", "${FIXTURE_ROOT}");
+    for path in [
+        "/etc/",
+        "/var/",
+        "/usr/local/bin/kidobo",
+        "/usr/bin/kidobo",
+        "/proc/sys/kernel/random/boot_id",
+        "/.autorelabel",
+    ] {
+        script = script.replace(path, &format!("${{FIXTURE_ROOT}}{path}"));
+    }
+    fs::write(root.join("provision.sh"), script).expect("isolated provisioning script");
+    temp
 }
 
 fn run(root: &std::path::Path, body: &str) -> Output {
@@ -34,29 +52,28 @@ fn running_kernel_capabilities_are_required_regardless_of_installed_version() {
         ("iptables", "default IPv4 iptables backend is unavailable"),
         ("ip6tables", "default IPv6 iptables backend is unavailable"),
     ] {
-        let temp = TestDir::new();
+        let temp = provision_fixture();
         let root = temp.path();
-        fs::write(root.join("packages.txt"), "kernel-core=6.12.0-new\n")
-            .expect("newer installed kernel inventory");
+        fs::write(
+            root.join("prepared/packages.txt"),
+            "kernel-core=6.12.0-new\n",
+        )
+        .expect("newer installed kernel inventory");
         let body = format!(
             r#"
-set -euo pipefail
-PREPARED=$FIXTURE_ROOT
-fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
+source "$FIXTURE_ROOT/provision.sh"
 uname() {{ printf '6.12.0-old\n'; }}
 probe() {{ printf '%s\n' "$1" >> "$PREPARED/probes"; [[ "$1" != '{failure}' ]]; }}
 modprobe() {{ probe "$1"; }}
 iptables() {{ probe iptables; }}
 ip6tables() {{ probe ip6tables; }}
-{}
 verify_running_kernel
-"#,
-            helper("verify_running_kernel", "finish_selinux")
+"#
         );
         let output = run(root, &body);
         assert_eq!(output.status.success(), failure.is_empty(), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stdout).contains("running_kernel=6.12.0-old"));
-        let probes = read_text(&root.join("probes")).expect("capability probes");
+        let probes = read_text(&root.join("prepared/probes")).expect("capability probes");
         if failure.is_empty() {
             assert_eq!(
                 probes,
@@ -69,38 +86,30 @@ verify_running_kernel
             );
             assert_eq!(probes.lines().last(), Some(failure));
         }
-        assert!(!root.join("expected-kernel").exists());
-        assert!(!root.join("expected-initramfs").exists());
+        assert!(!root.join("prepared/expected-kernel").exists());
+        assert!(!root.join("prepared/expected-initramfs").exists());
     }
 }
 
 #[test]
 fn fresh_preparation_leaves_kernel_selection_to_the_distribution() {
-    let temp = TestDir::new();
-    let source = include_str!("../../../scripts/e2e/provision.sh")
-        .split_once("\nif [[ \"${BASH_SOURCE[0]}\"")
-        .expect("script entrypoint")
-        .0
-        .replace("/opt/kidobo-e2e", "${FIXTURE_ROOT}");
-    let body = format!(
-        r#"
-set -euo pipefail
-{source}
-require_guest() {{ :; }}
-wait_for_network() {{ :; }}
-install_dependencies() {{ printf 'dependencies\n' >> "$FIXTURE_ROOT/events"; }}
-upgrade_operating_system() {{ printf 'upgrade\n' >> "$FIXTURE_ROOT/events"; }}
-record_packages() {{ printf 'kernel-core=6.12.0-new\n' > "$2"; }}
-uname() {{ printf '6.12.0-old\n'; }}
-grubby() {{ fail 'unexpected boot selection'; }}
-update-grub() {{ fail 'unexpected GRUB generation'; }}
-grub2-mkconfig() {{ fail 'unexpected GRUB generation'; }}
-update-initramfs() {{ fail 'unexpected initramfs generation'; }}
-dracut() {{ fail 'unexpected initramfs generation'; }}
+    let temp = provision_fixture();
+    let body = r#"
+source "$FIXTURE_ROOT/provision.sh"
+require_guest() { :; }
+wait_for_network() { :; }
+install_dependencies() { printf 'dependencies\n' >> "$FIXTURE_ROOT/events"; }
+upgrade_operating_system() { printf 'upgrade\n' >> "$FIXTURE_ROOT/events"; }
+record_packages() { printf 'kernel-core=6.12.0-new\n' > "$2"; }
+uname() { printf '6.12.0-old\n'; }
+grubby() { fail 'unexpected boot selection'; }
+update-grub() { fail 'unexpected GRUB generation'; }
+grub2-mkconfig() { fail 'unexpected GRUB generation'; }
+update-initramfs() { fail 'unexpected initramfs generation'; }
+dracut() { fail 'unexpected initramfs generation'; }
 provision_main --prepare dnf image-default kmod
-"#
-    );
-    let output = run(temp.path(), &body);
+"#;
+    let output = run(temp.path(), body);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         read_text(&temp.path().join("events")).expect("provisioning events"),
@@ -122,17 +131,14 @@ provision_main --prepare dnf image-default kmod
 #[test]
 fn rpm_dependencies_keep_module_packages_and_only_need_grubby_for_selinux() {
     for selinux in ["image-default", "enforcing"] {
-        let temp = TestDir::new();
+        let temp = provision_fixture();
         let body = format!(
             r#"
-set -euo pipefail
-fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
+source "$FIXTURE_ROOT/provision.sh"
 dnf() {{ printf '%s\n' "$@" > "$FIXTURE_ROOT/packages"; }}
 command() {{ [[ "$1" == -v ]]; }}
-{}
 install_dependencies dnf {selinux} kmod kernel-modules-extra
-"#,
-            helper("install_dependencies", "run_upgrade")
+"#
         );
         let output = run(temp.path(), &body);
         assert!(output.status.success(), "{output:?}");
@@ -152,32 +158,24 @@ install_dependencies dnf {selinux} kmod kernel-modules-extra
 
 #[test]
 fn disabled_selinux_is_prepared_for_permissive_relabel_before_enforcement() {
-    let temp = TestDir::new();
+    let temp = provision_fixture();
     let root = temp.path();
-    let config = root.join("selinux-config");
+    let config = root.join("etc/selinux/config");
     fs::write(&config, "SELINUX=disabled\nSELINUXTYPE=targeted\n").expect("security config");
-    let function = helper("prepare_selinux", "verify_running_kernel")
-        .replace("/etc/selinux/config", "${FIXTURE_ROOT}/selinux-config")
-        .replace("/etc/systemd/system", "${FIXTURE_ROOT}/units");
-    let body = format!(
-        r#"
-set -euo pipefail
-PREPARED=$FIXTURE_ROOT
-fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
-prepare_agent_selinux() {{ printf 'agent labels prepared\n' >> "$PREPARED/events"; }}
-systemctl() {{ printf 'systemctl %s\n' "$*" >> "$PREPARED/events"; }}
-getenforce() {{ printf 'Disabled\n'; }}
-grubby() {{ printf 'grubby %s\n' "$*" >> "$PREPARED/events"; }}
-fixfiles() {{ printf 'fixfiles %s\n' "$*" >> "$PREPARED/events"; }}
-setenforce() {{ printf 'unexpected enforcement\n' >> "$PREPARED/events"; exit 99; }}
-{function}
+    let body = r#"
+source "$FIXTURE_ROOT/provision.sh"
+prepare_agent_selinux() { printf 'agent labels prepared\n' >> "$PREPARED/events"; }
+systemctl() { printf 'systemctl %s\n' "$*" >> "$PREPARED/events"; }
+getenforce() { printf 'Disabled\n'; }
+grubby() { printf 'grubby %s\n' "$*" >> "$PREPARED/events"; }
+fixfiles() { printf 'fixfiles %s\n' "$*" >> "$PREPARED/events"; }
+setenforce() { printf 'unexpected enforcement\n' >> "$PREPARED/events"; exit 99; }
 prepare_selinux dnf-epel enforcing
-"#
-    );
-    let output = run(root, &body);
+"#;
+    let output = run(root, body);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
-        read_text(&root.join("relabel-scheduled")).expect("relabel flag"),
+        read_text(&root.join("prepared/relabel-scheduled")).expect("relabel flag"),
         "1\n"
     );
     assert!(
@@ -185,7 +183,7 @@ prepare_selinux dnf-epel enforcing
             .expect("config")
             .contains("SELINUX=permissive")
     );
-    let events = read_text(&root.join("events")).expect("events");
+    let events = read_text(&root.join("prepared/events")).expect("events");
     assert!(events.contains("--args selinux=1 enforcing=0"));
     assert!(events.contains("fixfiles -F onboot"));
     assert!(!events.contains("unexpected enforcement"));
@@ -194,27 +192,24 @@ prepare_selinux dnf-epel enforcing
 #[test]
 fn selinux_enforcement_waits_for_relabel_and_verifies_the_transition() {
     for scenario in ["complete", "incomplete", "disabled", "denied"] {
-        let temp = TestDir::new();
+        let temp = provision_fixture();
         let root = temp.path();
-        fs::write(root.join("selinux-requested"), "enforcing\n").expect("security requirement");
-        fs::write(root.join("selinux-config"), "SELINUX=permissive\n").expect("security config");
+        fs::write(root.join("prepared/selinux-requested"), "enforcing\n")
+            .expect("security requirement");
+        fs::write(root.join("etc/selinux/config"), "SELINUX=permissive\n")
+            .expect("security config");
         let initial = if scenario == "disabled" {
             "Disabled"
         } else {
             "Permissive"
         };
-        fs::write(root.join("mode"), initial).expect("runtime mode");
+        fs::write(root.join("prepared/mode"), initial).expect("runtime mode");
         if scenario == "incomplete" {
-            fs::write(root.join("autorelabel"), "-F\n").expect("unfinished relabel");
+            fs::write(root.join(".autorelabel"), "-F\n").expect("unfinished relabel");
         }
-        let function = helper("enable_selinux", "prepared_boot_status")
-            .replace("/.autorelabel", "${FIXTURE_ROOT}/autorelabel")
-            .replace("/etc/selinux/config", "${FIXTURE_ROOT}/selinux-config");
         let body = format!(
             r#"
-set -euo pipefail
-PREPARED=$FIXTURE_ROOT
-fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
+source "$FIXTURE_ROOT/provision.sh"
 systemctl() {{ [[ "$*" != 'is-active --quiet selinux-autorelabel.service' ]]; }}
 ls() {{ :; }}
 stat() {{ printf 'system_u:object_r:bin_t:s0\n'; }}
@@ -225,7 +220,6 @@ setenforce() {{
   if [[ '{scenario}' != denied ]]; then printf Enforcing > "$PREPARED/mode"; fi
 }}
 grubby() {{ printf 'grubby %s\n' "$*" >> "$PREPARED/events"; }}
-{function}
 enable_selinux
 "#
         );
@@ -233,11 +227,11 @@ enable_selinux
         if scenario == "complete" {
             assert!(output.status.success(), "{output:?}");
             assert!(
-                read_text(&root.join("selinux-config"))
+                read_text(&root.join("etc/selinux/config"))
                     .expect("config")
                     .contains("SELINUX=enforcing")
             );
-            let events = read_text(&root.join("events")).expect("events");
+            let events = read_text(&root.join("prepared/events")).expect("events");
             assert!(events.starts_with("setenforce 1\n"));
             assert!(events.contains("--remove-args enforcing=0 selinux=0"));
         } else {
@@ -253,7 +247,7 @@ enable_selinux
                 "{scenario}: {output:?}"
             );
             assert!(
-                !read_text(&root.join("selinux-config"))
+                !read_text(&root.join("etc/selinux/config"))
                     .expect("config")
                     .contains("SELINUX=enforcing")
             );
@@ -270,13 +264,13 @@ fn relabel_boot_probe_rejects_intermediate_boot_and_reports_both_identities() {
         "active",
         "complete",
     ] {
-        let temp = TestDir::new();
+        let temp = provision_fixture();
         let root = temp.path();
-        fs::write(root.join("relabel-scheduled"), "1\n").expect("scheduled");
-        fs::write(root.join("boot-id"), "final-boot\n").expect("boot");
+        fs::write(root.join("prepared/relabel-scheduled"), "1\n").expect("scheduled");
+        fs::write(root.join("proc/sys/kernel/random/boot_id"), "final-boot\n").expect("boot");
         if scenario != "not-started" {
             fs::write(
-                root.join("relabel-boot-id"),
+                root.join("prepared/relabel-boot-id"),
                 if scenario == "relabel-boot" {
                     "final-boot\n"
                 } else {
@@ -286,21 +280,16 @@ fn relabel_boot_probe_rejects_intermediate_boot_and_reports_both_identities() {
             .expect("relabel boot");
         }
         if scenario == "marker" {
-            fs::write(root.join("autorelabel"), "-F").expect("marker");
+            fs::write(root.join(".autorelabel"), "-F").expect("marker");
         }
-        let function = helper("prepared_boot_status", "assert_pristine")
-            .replace("/proc/sys/kernel/random/boot_id", "${FIXTURE_ROOT}/boot-id")
-            .replace("/.autorelabel", "${FIXTURE_ROOT}/autorelabel");
         let output = run(
             root,
             &format!(
-                r"
-set -euo pipefail
-PREPARED=$FIXTURE_ROOT
+                r#"
+source "$FIXTURE_ROOT/provision.sh"
 systemctl() {{ [[ '{scenario}' == active ]]; }}
-{function}
 prepared_boot_status
-"
+"#
             ),
         );
         assert_eq!(
@@ -323,17 +312,13 @@ prepared_boot_status
 #[test]
 fn agent_label_dropin_preserves_vendor_setup_and_rejects_unknown_layout() {
     for known in [true, false] {
-        let temp = TestDir::new();
+        let temp = provision_fixture();
         let root = temp.path();
-        let function = helper("prepare_agent_selinux", "prepare_selinux")
-            .replace("/etc/systemd/system", "${FIXTURE_ROOT}/units");
         let output = run(
             root,
             &format!(
                 r#"
-set -euo pipefail
-PREPARED=$FIXTURE_ROOT
-fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
+source "$FIXTURE_ROOT/provision.sh"
 systemctl() {{
   if [[ "$1" == show ]]; then
     if [[ '{known}' == true ]]; then printf '{{ path=/run/incus_agent/incus-agent ; }}\n'; else printf '{{ path=/unknown ; }}\n'; fi
@@ -342,12 +327,11 @@ systemctl() {{
 chcon() {{ :; }}
 ls() {{ :; }}
 ps() {{ :; }}
-{function}
 prepare_agent_selinux
 "#
             ),
         );
-        let dropin = root.join("units/incus-agent.service.d/kidobo-e2e-selinux.conf");
+        let dropin = root.join("etc/systemd/system/incus-agent.service.d/kidobo-e2e-selinux.conf");
         if known {
             assert!(output.status.success(), "{output:?}");
             assert_eq!(
@@ -373,22 +357,17 @@ fn enforcement_admission_requires_durable_success_and_enforcing_state() {
         ("17", "Enforcing", false),
         ("0", "Permissive", false),
     ] {
-        let temp = TestDir::new();
+        let temp = provision_fixture();
         let root = temp.path();
-        fs::write(root.join("selinux-requested"), "enforcing").expect("requested");
-        fs::write(root.join("enforcement.status"), status).expect("status");
-        let function = helper("finish_selinux", "enable_selinux")
-            .replace("/.autorelabel", "${FIXTURE_ROOT}/autorelabel");
+        fs::write(root.join("prepared/selinux-requested"), "enforcing").expect("requested");
+        fs::write(root.join("prepared/enforcement.status"), status).expect("status");
         let output = run(
             root,
             &format!(
                 r#"
-set -euo pipefail
-PREPARED=$FIXTURE_ROOT
-fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
+source "$FIXTURE_ROOT/provision.sh"
 systemctl() {{ return 1; }}
 getenforce() {{ printf '%s\n' '{mode}'; }}
-{function}
 finish_selinux
 "#
             ),
@@ -404,20 +383,13 @@ finish_selinux
 #[test]
 fn detached_enforcement_launch_and_worker_persist_outcome_without_agent_lifetime() {
     for mode in ["launch", "success", "failure"] {
-        let temp = TestDir::new();
+        let temp = provision_fixture();
         let root = temp.path();
-        fs::create_dir(root.join("prepared")).expect("prepared");
         fs::write(root.join("prepared/selinux-requested"), "enforcing").expect("requested");
-        let script = include_str!("../../../scripts/e2e/provision.sh").replace(
-            "readonly BASE=/opt/kidobo-e2e PREPARED=/opt/kidobo-e2e/prepared",
-            "readonly BASE=\"$FIXTURE_ROOT\" PREPARED=\"$FIXTURE_ROOT/prepared\"",
-        );
-        fs::write(root.join("provision.sh"), script).expect("script");
         let output = run(
             root,
             &format!(
                 r#"
-set -euo pipefail
 source "$FIXTURE_ROOT/provision.sh"
 require_guest() {{ :; }}
 systemd-run() {{ printf '%s\n' "$*" > "$FIXTURE_ROOT/job"; }}
@@ -462,18 +434,11 @@ fn enforcement_probe_reports_terminal_unit_failure_without_waiting_for_a_marker(
             "failed unit=inactive result=exit-code status=209; completion marker missing\n",
         ),
     ] {
-        let temp = TestDir::new();
-        fs::create_dir(temp.path().join("prepared")).expect("prepared");
-        let script = include_str!("../../../scripts/e2e/provision.sh").replace(
-            "readonly BASE=/opt/kidobo-e2e PREPARED=/opt/kidobo-e2e/prepared",
-            "readonly BASE=\"$FIXTURE_ROOT\" PREPARED=\"$FIXTURE_ROOT/prepared\"",
-        );
-        fs::write(temp.path().join("provision.sh"), script).expect("script");
+        let temp = provision_fixture();
         let output = run(
             temp.path(),
             &format!(
                 r#"
-set -euo pipefail
 source "$FIXTURE_ROOT/provision.sh"
 require_guest() {{ :; }}
 systemctl() {{
@@ -506,18 +471,16 @@ fn vendor_bootstrap_assertion_requires_durable_success_active_agent_and_selinux(
         ("0", false, "Enforcing", false),
         ("0", true, "Permissive", false),
     ] {
-        let temp = TestDir::new();
-        fs::write(temp.path().join("bootstrap.status"), status).expect("status");
-        let script = include_str!("../../../scripts/e2e/provision.sh").replace(
-            "/var/log/kidobo-image-bootstrap.status",
-            "${FIXTURE_ROOT}/bootstrap.status",
-        );
-        fs::write(temp.path().join("provision.sh"), script).expect("script");
+        let temp = provision_fixture();
+        fs::write(
+            temp.path().join("var/log/kidobo-image-bootstrap.status"),
+            status,
+        )
+        .expect("status");
         let output = run(
             temp.path(),
             &format!(
                 r#"
-set -euo pipefail
 source "$FIXTURE_ROOT/provision.sh"
 require_guest() {{ :; }}
 systemctl() {{ [[ '{active}' == true ]]; }}
@@ -600,7 +563,7 @@ source "$FIXTURE_ROOT/bootstrap.sh"
 #[test]
 fn pristine_image_rejects_existing_or_dangling_kidobo_artifacts() {
     for dangling in [false, true] {
-        let temp = TestDir::new();
+        let temp = provision_fixture();
         let root = temp.path();
         fs::create_dir_all(root.join("usr/local/bin")).expect("binary directory");
         let artifact = root.join("usr/local/bin/kidobo");
@@ -609,14 +572,10 @@ fn pristine_image_rejects_existing_or_dangling_kidobo_artifacts() {
         } else {
             fs::write(&artifact, "candidate").expect("candidate artifact");
         }
-        let function = helper("assert_pristine", "write_environment")
-            .replace("/usr/", "${FIXTURE_ROOT}/usr/")
-            .replace("/etc/", "${FIXTURE_ROOT}/etc/")
-            .replace("/var/", "${FIXTURE_ROOT}/var/");
-        let body = format!(
-            "set -euo pipefail\nfail() {{ printf '%s\\n' \"$*\" >&2; exit 1; }}\n{function}\nassert_pristine\n"
+        let output = run(
+            root,
+            "source \"$FIXTURE_ROOT/provision.sh\"\nassert_pristine",
         );
-        let output = run(root, &body);
         assert_eq!(output.status.code(), Some(1));
         assert!(String::from_utf8_lossy(&output.stderr).contains("contains Kidobo state"));
     }
@@ -635,16 +594,13 @@ fn preparation_upgrade_reuses_metadata_and_accepts_only_zypper_reboot_statuses()
         ),
     ] {
         for status in [0, 102, 103, 7] {
-            let temp = TestDir::new();
+            let temp = provision_fixture();
             let root = temp.path();
-            fs::write(root.join("provision.txt"), "family=test\n").expect("metadata");
-            let functions = helper("run_upgrade", "prepare_agent_selinux");
+            fs::write(root.join("prepared/provision.txt"), "family=test\n").expect("metadata");
             let body = format!(
                 r#"
-set -euo pipefail
+source "$FIXTURE_ROOT/provision.sh"
 exec 9>&2
-PREPARED=$FIXTURE_ROOT
-fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
 package_manager() {{
   printf '%s' "$1" >> "$PREPARED/events"
   shift
@@ -656,28 +612,27 @@ apt-get() {{ package_manager apt-get "$@"; }}
 dnf() {{ package_manager dnf "$@"; }}
 zypper() {{ package_manager zypper "$@"; }}
 record_packages() {{ printf 'inventory\n' >> "$PREPARED/events"; printf 'pkg=1\n' > "$2"; }}
-{functions}
 upgrade_operating_system {family}
 "#
             );
             let output = run(root, &body);
-            let events = read_text(&root.join("events")).expect("package events");
+            let events = read_text(&root.join("prepared/events")).expect("package events");
             let succeeds = status == 0 || (accepted && matches!(status, 102 | 103));
             assert!(events.starts_with(&format!("{manager}\n")));
             if succeeds {
                 assert!(output.status.success(), "{family} {status}: {output:?}");
                 assert_eq!(events, format!("{manager}\ninventory\n"));
                 assert!(
-                    read_text(&root.join("provision.txt"))
+                    read_text(&root.join("prepared/provision.txt"))
                         .expect("completed metadata")
                         .contains("os_upgrade_completed_utc=")
                 );
             } else {
                 assert_eq!(output.status.code(), Some(status));
                 assert_eq!(events, format!("{manager}\n"));
-                assert!(!root.join("packages.txt").exists());
+                assert!(!root.join("prepared/packages.txt").exists());
                 assert!(
-                    !read_text(&root.join("provision.txt"))
+                    !read_text(&root.join("prepared/provision.txt"))
                         .expect("failed metadata")
                         .contains("os_upgrade_completed_utc=")
                 );

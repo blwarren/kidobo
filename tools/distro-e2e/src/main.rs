@@ -169,6 +169,26 @@ impl Runner {
         self.report.finish_stage("passed")?;
         self.report.stage(name)
     }
+    fn finish_execution(
+        &mut self,
+        outcome: &Result<()>,
+        signal_received: &AtomicBool,
+    ) -> Result<()> {
+        let stopped = self.cancelled.load(Ordering::Acquire);
+        let status = if signal_received.load(Ordering::Relaxed) {
+            "interrupted"
+        } else if stopped || outcome.is_err() {
+            "failed"
+        } else {
+            "passed"
+        };
+        self.report.document["status"] = json!(status);
+        self.report.document["error"] = json!(outcome.as_ref().err().map(ToString::to_string));
+        if status != "passed" {
+            self.report.document["release_gate_passed"] = json!(false);
+        }
+        self.report.finish_stage(status)
+    }
     fn evidence(&self) -> PathBuf {
         self.dir.join(".evidence")
     }
@@ -211,15 +231,7 @@ impl Runner {
             Ok(outcome) => (outcome.code, outcome.output, outcome.error),
             Err(error) => (None, String::new(), Some(error.to_string())),
         };
-        let record = self.report.command_mut(id)?;
-        record["code"] = json!(code);
-        record["seconds"] = json!(started.elapsed().as_secs_f64());
-        record["error"] = json!(error);
-        record["status"] = json!(if error.is_some() {
-            "error"
-        } else {
-            "completed"
-        });
+        let process_seconds = started.elapsed().as_secs_f64();
         self.report.finish_checks(
             id,
             if error.as_deref().is_some_and(|e| e.contains("interrupted")) {
@@ -229,7 +241,7 @@ impl Runner {
             } else {
                 "incomplete"
             },
-        )?;
+        );
         if error.is_none()
             && let Some(checks) = checks
             && let Err(failure) = contract::validate(
@@ -240,8 +252,6 @@ impl Runner {
             )
         {
             error = Some(failure.to_string());
-            self.report.command_mut(id)?["error"] = json!(error);
-            self.report.command_mut(id)?["status"] = json!("error");
         }
         if error.is_none()
             && self.report.document["checks"]
@@ -254,10 +264,17 @@ impl Runner {
         {
             error =
                 Some("failed or unfinished guest checks despite successful command exit".into());
-            self.report.command_mut(id)?["error"] = json!(error);
-            self.report.command_mut(id)?["status"] = json!("error");
         }
-        self.report.emit(&format!(
+        let record = self.report.command_mut(id)?;
+        record["code"] = json!(code);
+        record["seconds"] = json!(process_seconds);
+        record["error"] = json!(error);
+        record["status"] = json!(if error.is_some() {
+            "error"
+        } else {
+            "completed"
+        });
+        let end_record = self.report.emit(&format!(
             "[{} | command {id}] END exit={} elapsed={:.1}s{}",
             self.report.context,
             code.map_or_else(|| "none".into(), |v| v.to_string()),
@@ -265,8 +282,11 @@ impl Runner {
             error
                 .as_ref()
                 .map_or_else(String::new, |e| format!("; {e}"))
-        ))?;
-        self.report.save()?;
+        ));
+        // Keep the validated exit evidence even if the transcript write failed.
+        let checkpoint = self.report.save();
+        end_record?;
+        checkpoint?;
         if let Some(error) = error {
             let error = if error.starts_with("spawn failed:") {
                 format!("failed to start {program}: {error}")
@@ -921,8 +941,14 @@ fn run(cli: Cli) -> Result<()> {
         return Err("matrix needs unique targets and at least one required target".into());
     }
     let cancelled = Arc::new(AtomicBool::new(false));
-    let signal = cancelled.clone();
-    ctrlc::set_handler(move || signal.store(true, Ordering::Relaxed))?;
+    let signal_received = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&cancelled);
+    let signal = Arc::clone(&signal_received);
+    ctrlc::set_handler(move || {
+        // Finalization must see the signal reason when it observes this stop.
+        signal.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Release);
+    })?;
     let run_id = match &cli.action {
         Action::Clean { run_id } => run_id.clone(),
         _ => format!(
@@ -988,23 +1014,8 @@ fn run(cli: Cli) -> Result<()> {
         execute(cli, &config, &run_id, &mut runner)
     };
     runner.report.document["run_wall_seconds"] = json!(started.elapsed().as_secs_f64());
-    let interrupted = runner.cancelled.load(Ordering::Relaxed);
     runner.ignore_cancellation = true;
-    runner.report.document["status"] = json!(if interrupted {
-        "interrupted"
-    } else if outcome.is_err() {
-        "failed"
-    } else {
-        "passed"
-    });
-    runner.report.document["error"] = json!(outcome.as_ref().err().map(ToString::to_string));
-    runner.report.finish_stage(if interrupted {
-        "interrupted"
-    } else if outcome.is_err() {
-        "failed"
-    } else {
-        "passed"
-    })?;
+    runner.finish_execution(&outcome, &signal_received)?;
     let archive = archive_evidence(&mut runner);
     runner
         .report
@@ -1012,6 +1023,7 @@ fn run(cli: Cli) -> Result<()> {
     if let Err(error) = &archive {
         runner.report.document["evidence_error"] = json!(error.to_string());
         runner.report.document["status"] = json!("failed");
+        runner.report.document["release_gate_passed"] = json!(false);
         runner.report.emit(&format!(
             "Evidence incomplete: {error}; working evidence retained at {}",
             runner.evidence().display()
@@ -1019,9 +1031,6 @@ fn run(cli: Cli) -> Result<()> {
     }
     runner.report.save()?;
     runner.report.document["run_wall_seconds"] = json!(started.elapsed().as_secs_f64());
-    if interrupted || outcome.is_err() || archive.is_err() {
-        runner.report.document["release_gate_passed"] = json!(false);
-    }
     runner.report.save()?;
     if is_images {
         runner.report.progress(&format!(

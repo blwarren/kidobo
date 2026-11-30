@@ -347,7 +347,7 @@ impl Report {
         self.save()
     }
 
-    pub(super) fn finish_checks(&mut self, command: usize, status: &str) -> Result<()> {
+    pub(super) fn finish_checks(&mut self, command: usize, status: &str) {
         self.marker_buffers.remove(&command);
         if let Some(checks) = self.document["checks"].as_array_mut() {
             for check in checks {
@@ -366,7 +366,6 @@ impl Report {
                 }
             }
         }
-        self.save()
     }
 
     pub(super) fn stage(&mut self, context: &str) -> Result<()> {
@@ -571,7 +570,11 @@ fn summary(document: &Value) -> String {
         if let Some(targets) = document["targets"].as_array() {
             for target in targets {
                 if !results.iter().any(|result| result["distro"] == *target) {
-                    let status = if document["active_target"] == *target {
+                    let active = match document.get("active_targets") {
+                        Some(active) => active.as_array().is_some_and(|ids| ids.contains(target)),
+                        None => document["active_target"] == *target,
+                    };
+                    let status = if active {
                         document["status"].as_str().unwrap_or("incomplete")
                     } else {
                         "not-run"
@@ -684,6 +687,26 @@ mod tests {
     }
 
     #[test]
+    fn summary_shows_active_targets_and_reads_legacy_reports() {
+        let mut document = json!({
+            "status": "running",
+            "targets": ["done", "one", "two", "queued"],
+            "results": [{"distro": "done", "phase": "finished", "seconds": 1}],
+            "active_targets": ["one", "two"],
+            "active_target": "queued",
+        });
+        let text = summary(&document);
+        assert!(text.contains("done: PASS; phase finished; residence 1 seconds\n"));
+        assert!(text.contains("one: running\ntwo: running\nqueued: not-run\n"));
+
+        document["active_targets"] = json!([]);
+        assert!(summary(&document).contains("one: not-run\ntwo: not-run\nqueued: not-run\n"));
+
+        document.as_object_mut().unwrap().remove("active_targets");
+        assert!(summary(&document).contains("one: not-run\ntwo: not-run\nqueued: running\n"));
+    }
+
+    #[test]
     fn stdout_markers_and_tracing_cannot_finish_checks() -> Result<()> {
         let dir = Directory::new();
         let mut report = Report::open(&dir.0)?;
@@ -694,7 +717,7 @@ mod tests {
             "stderr",
             b"+ printf 'E2E_CHECK\\tinstall\\tPASS\\tfake'\n",
         )?;
-        report.finish_checks(1, "interrupted")?;
+        report.finish_checks(1, "interrupted");
         assert_eq!(report.document["checks"][0]["status"], "interrupted");
         report.output(1, "stderr", b"E2E_CHECK\tinstall\tPASS\tlate\n")?;
         assert_eq!(report.document["checks"][0]["status"], "interrupted");
@@ -706,7 +729,7 @@ mod tests {
         let dir = Directory::new();
         let mut report = Report::open(&dir.0)?;
         report.output(1, "stderr", b"E2E_CHECK\tsnapshot\tSTART\tunchanged\n")?;
-        report.finish_checks(1, "passed")?;
+        report.finish_checks(1, "passed");
         assert_eq!(report.document["checks"][0]["status"], "failed");
         Ok(())
     }
@@ -732,7 +755,7 @@ mod tests {
             report.document["checks"].as_array().expect("checks").len(),
             2
         );
-        report.finish_checks(1, "failed")?;
+        report.finish_checks(1, "failed");
         report.finish_stage("failed")?;
         report.stage("debian | diagnostics")?;
         assert_eq!(report.document["stages"][0]["status"], "failed");
@@ -790,7 +813,7 @@ mod tests {
                     worker.output(id, "stderr", b"E2E_CHECK\tsame name\tSTA")?;
                     worker.output(id, "stderr", b"RT\texpected\n")?;
                     worker.output(id, "stderr", b"E2E_CHECK\tsame name\tPASS\tobserved\n")?;
-                    worker.finish_checks(id, "passed")?;
+                    worker.finish_checks(id, "passed");
                     worker.finish_stage("passed")
                 }));
             }

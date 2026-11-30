@@ -47,11 +47,7 @@ pub fn finish_change(
             }),
         };
     }
-    output.map_err(|source| KidoboError::SourceOutputFailed {
-        source_state,
-        apply_state: "live firewall update was not started",
-        source: Box::new(source),
-    })?;
+    output.map_err(|source| KidoboError::source_output_before_sync(source_state, source))?;
     if !changed {
         return Ok(());
     }
@@ -67,11 +63,8 @@ pub fn finish_change(
         apply_change(source_state, io, sync)
     } else {
         let view = io.presentation();
-        view.next(io.stdout, "sudo kidobo sync").map_err(|source| {
-            KidoboError::SavedConfirmationFailed {
-                source: Box::new(source.into()),
-            }
-        })
+        view.next(io.stdout, "sudo kidobo sync")
+            .map_err(|source| KidoboError::source_output_before_sync(source_state, source.into()))
     }
 }
 
@@ -346,33 +339,44 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_output_failures_keep_context_and_do_not_start_enforcement() {
-        let mut input = Input::unused();
-        let mut calls = 0;
-        let error = finish_change(
-            ApplyMode::Prompt,
-            saved(true),
-            &mut CliIo {
-                input: &mut input,
-                stdout: &mut FailingWriter,
-                stderr: &mut Vec::new(),
-                stdin_is_terminal: true,
-                stdout_is_terminal: true,
-                stderr_is_terminal: false,
-                terminal_width: 60,
-                term_dumb: false,
-                under_systemd: false,
-                no_color: true,
-            },
-            &mut |_| {
-                calls += 1;
-                Ok(())
-            },
-        )
-        .expect_err("post-save output failure");
-        assert!(matches!(error, KidoboError::SavedConfirmationFailed { .. }));
-        assert_eq!(calls, 0);
-        assert_eq!(input.reads, 0);
+    fn post_save_output_failures_identify_the_failed_operation_and_never_apply() {
+        for mode in [ApplyMode::Prompt, ApplyMode::SaveOnly] {
+            let mut input = Input::unused();
+            let mut calls = 0;
+            let error = finish_change(
+                mode,
+                saved(true),
+                &mut CliIo {
+                    input: &mut input,
+                    stdout: &mut FailingWriter,
+                    stderr: &mut Vec::new(),
+                    stdin_is_terminal: true,
+                    stdout_is_terminal: true,
+                    stderr_is_terminal: false,
+                    terminal_width: 60,
+                    term_dumb: false,
+                    under_systemd: false,
+                    no_color: true,
+                },
+                &mut |_| {
+                    calls += 1;
+                    Ok(())
+                },
+            )
+            .expect_err("post-save output failure");
+            assert!(matches!(
+                (mode, &error),
+                (
+                    ApplyMode::Prompt,
+                    KidoboError::SavedConfirmationFailed { .. }
+                ) | (ApplyMode::SaveOnly, KidoboError::SourceOutputFailed { .. })
+            ));
+            assert_eq!(error.exit_code(), 1);
+            assert!(error.to_string().contains("sudo kidobo sync"));
+            assert!(error.to_string().contains("write failure"));
+            assert_eq!(calls, 0);
+            assert_eq!(input.reads, 0);
+        }
     }
 
     #[test]

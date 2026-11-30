@@ -127,7 +127,47 @@ impl WiringSnapshot {
     }
 }
 
+struct FamilySnapshot {
+    set: SetSnapshot,
+    wiring: WiringSnapshot,
+    membership: Option<(Membership, String)>,
+}
+
+impl FamilySnapshot {
+    fn membership_verdict(&self) -> Option<Membership> {
+        self.membership.as_ref().map(|(verdict, _)| *verdict)
+    }
+}
+
 impl<E: CommandExecutor> SystemLiveProbe<E> {
+    fn inspect_round(
+        &self,
+        spec: &ManagedSetSpec,
+        action: FirewallAction,
+        target: Option<IpAddr>,
+        cancellation: &dyn Cancellation,
+    ) -> Result<FamilySnapshot, AppError> {
+        let set = self.inspect_set(spec, cancellation);
+        cancellation.check()?;
+        let wiring = self.inspect_wiring(spec, action);
+        cancellation.check()?;
+        let membership = target.map(|target| {
+            if set.state == Verification::Verified {
+                self.membership(spec, target)
+            } else {
+                (
+                    Membership::Unknown,
+                    "Membership is unavailable without a verified managed set".to_string(),
+                )
+            }
+        });
+        Ok(FamilySnapshot {
+            set,
+            wiring,
+            membership,
+        })
+    }
+
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandResult, String> {
         self.executor
             .execute(&CommandRequest {
@@ -237,59 +277,30 @@ impl<E: CommandExecutor> LiveProbe for SystemLiveProbe<E> {
                 "Address and managed-set families do not match",
             ));
         }
-        let before_set = self.inspect_set(spec, cancellation);
-        cancellation.check()?;
-        let before_wiring = self.inspect_wiring(spec, action);
-        cancellation.check()?;
-        let before_membership = target.map(|target| {
-            if before_set.state == Verification::Verified {
-                self.membership(spec, target)
-            } else {
-                (
-                    Membership::Unknown,
-                    "Membership is unavailable without a verified managed set".to_string(),
-                )
-            }
-        });
+        let before = self.inspect_round(spec, action, target, cancellation)?;
         let mut inspection = FamilyInspection::unknown(
             spec.family,
             Some(&spec.set_name),
             "Unable to verify managed state; inspect evidence and retry with explicit privileges if needed",
         );
-        inspection.set_state = before_set.state;
-        inspection.entries = before_set.entries;
-        inspection.wiring = before_wiring.state;
-        inspection.membership = before_membership
-            .as_ref()
-            .map(|(membership, _)| *membership);
-        inspection.evidence = vec![before_set.detail.clone(), before_wiring.detail.clone()];
-        if let Some((_, detail)) = &before_membership {
+        inspection.set_state = before.set.state;
+        inspection.entries = before.set.entries;
+        inspection.wiring = before.wiring.state;
+        inspection.membership = before.membership_verdict();
+        inspection.evidence = vec![before.set.detail.clone(), before.wiring.detail.clone()];
+        if let Some((_, detail)) = &before.membership {
             inspection.evidence.push(detail.clone());
         }
-        if before_set.state == Verification::Unknown || before_wiring.state == Verification::Unknown
+        if before.set.state == Verification::Unknown || before.wiring.state == Verification::Unknown
         {
             return Ok(inspection);
         }
         cancellation.check()?;
-        let after_set = self.inspect_set(spec, cancellation);
+        let after = self.inspect_round(spec, action, target, cancellation)?;
         cancellation.check()?;
-        let after_wiring = self.inspect_wiring(spec, action);
-        cancellation.check()?;
-        let after_membership = target.map(|target| {
-            if after_set.state == Verification::Verified {
-                self.membership(spec, target)
-            } else {
-                (
-                    Membership::Unknown,
-                    "Membership is unavailable without a verified managed set".to_string(),
-                )
-            }
-        });
-        cancellation.check()?;
-        let stable = before_set == after_set
-            && before_wiring == after_wiring
-            && before_membership.as_ref().map(|(membership, _)| membership)
-                == after_membership.as_ref().map(|(membership, _)| membership);
+        let stable = before.set == after.set
+            && before.wiring == after.wiring
+            && inspection.membership == after.membership_verdict();
         if !stable {
             inspection.set_state = Verification::Unknown;
             inspection.wiring = Verification::Unknown;
@@ -299,14 +310,14 @@ impl<E: CommandExecutor> LiveProbe for SystemLiveProbe<E> {
                 "Managed state changed during inspection; retry the command".to_string();
             inspection
                 .evidence
-                .extend([after_set.detail, after_wiring.detail]);
-            if let Some((_, detail)) = after_membership {
+                .extend([after.set.detail, after.wiring.detail]);
+            if let Some((_, detail)) = after.membership {
                 inspection.evidence.push(detail);
             }
             return Ok(inspection);
         }
         inspection.stable = true;
-        inspection.enforcement = match (before_set.state, before_wiring.state) {
+        inspection.enforcement = match (before.set.state, before.wiring.state) {
             (_, Verification::Absent) => Verification::Absent,
             (Verification::Verified, Verification::Verified) => Verification::Verified,
             _ => Verification::Unknown,

@@ -394,7 +394,7 @@ pub fn execute(
     )?;
     complete_stage(dependencies.observer, SyncStage::ComputeBlocklists);
 
-    let entries = prepare_sync_entries(&effective, &enforcement_plan)?;
+    let entries = prepare_sync_entries(effective, &enforcement_plan)?;
 
     dependencies.cancellation.check()?;
     promote_pending_caches(
@@ -423,8 +423,8 @@ pub fn execute(
     }
 
     Ok(SyncOutcome {
-        ipv4_entries: effective.ipv4.len(),
-        ipv6_entries: effective.ipv6.len(),
+        ipv4_entries: entries.ipv4_networks,
+        ipv6_entries: entries.ipv6_networks,
         ipv4_kernel_entries: entries.ipv4.len(),
         ipv6_kernel_entries: entries.ipv6.len(),
         sources: summaries,
@@ -432,11 +432,13 @@ pub fn execute(
 }
 
 pub(crate) fn prepare_sync_entries(
-    effective: &kidobo_core::sync::EffectiveBlocklists,
+    effective: EffectiveBlocklists,
     plan: &EnforcementPlan,
 ) -> Result<PreparedSyncEntries, AppError> {
-    let ipv4 = prepare_enforcement_entries(effective.ipv4.iter().copied().map(CanonicalCidr::V4));
-    let ipv6 = prepare_enforcement_entries(effective.ipv6.iter().copied().map(CanonicalCidr::V6));
+    let ipv4_networks = effective.ipv4.len();
+    let ipv6_networks = effective.ipv6.len();
+    let ipv4 = prepare_enforcement_entries(effective.ipv4.into_iter().map(CanonicalCidr::V4));
+    let ipv6 = prepare_enforcement_entries(effective.ipv6.into_iter().map(CanonicalCidr::V6));
     if plan.enable_ipv6 {
         ensure_within_capacity(&plan.ipv6, ipv6.len())?;
     }
@@ -444,8 +446,8 @@ pub(crate) fn prepare_sync_entries(
     Ok(PreparedSyncEntries {
         ipv4,
         ipv6,
-        ipv4_networks: effective.ipv4.len(),
-        ipv6_networks: effective.ipv6.len(),
+        ipv4_networks,
+        ipv6_networks,
     })
 }
 
@@ -676,36 +678,19 @@ fn admit_external_safelists(
             continue;
         }
 
-        observer.notice(&Notice::warning(format!(
-            "externally controlled safelist `{}` was rejected because it would empty an enabled address family",
-            external.provider
-        )));
-        if let ExternalSafelistSelection::Fallback(fallback) = selection {
-            for notice in &fallback.notices {
-                observer.notice(notice);
-            }
-            if let Some(summary) = summaries.get_mut(external.summary_index) {
-                summary.entries = fallback.networks.len();
-                for observation in &mut summary.observations {
-                    observation.provenance = SourceProvenance::FallbackCache;
-                }
-            }
-        } else {
-            if let Some(error) = external.fallback_failure {
-                return Err(error);
-            }
-            observer.notice(&Notice::warning(format!(
-                "externally controlled safelist `{}` has no admissible fallback; using only operator-controlled safelist entries",
-                external.provider
-            )));
-            if let Some(summary) = summaries.get_mut(external.summary_index) {
-                summary.entries = 0;
-                summary.loaded = false;
-                for observation in &mut summary.observations {
-                    observation.provenance = SourceProvenance::Unavailable;
-                }
-            }
+        if matches!(selection, ExternalSafelistSelection::Unavailable)
+            && let Some(error) = external.fallback_failure
+        {
+            observer.notice(&rejected_safelist_notice(external.provider));
+            return Err(error);
         }
+        selection.report(
+            external.provider,
+            summaries.get_mut(external.summary_index),
+            |notice| {
+                observer.notice(notice);
+            },
+        );
     }
 
     Ok(effective)
@@ -715,6 +700,46 @@ pub(crate) enum ExternalSafelistSelection<'a> {
     Primary,
     Fallback(&'a SyncSourceBatch),
     Unavailable,
+}
+
+fn rejected_safelist_notice(provider: &str) -> Notice {
+    Notice::warning(format!(
+        "externally controlled safelist `{provider}` was rejected because it would empty an enabled address family"
+    ))
+}
+
+impl ExternalSafelistSelection<'_> {
+    pub(crate) fn report(
+        self,
+        provider: &str,
+        summary: Option<&mut SourceSummary>,
+        mut emit: impl FnMut(&Notice),
+    ) {
+        let (entries, provenance) = match self {
+            Self::Primary => return,
+            Self::Fallback(fallback) => {
+                emit(&rejected_safelist_notice(provider));
+                for notice in &fallback.notices {
+                    emit(notice);
+                }
+                (fallback.networks.len(), SourceProvenance::FallbackCache)
+            }
+            Self::Unavailable => {
+                emit(&rejected_safelist_notice(provider));
+                emit(&Notice::warning(format!(
+                    "externally controlled safelist `{provider}` has no admissible fallback; using only operator-controlled safelist entries"
+                )));
+                (0, SourceProvenance::Unavailable)
+            }
+        };
+        if let Some(summary) = summary {
+            summary.entries = entries;
+            summary.loaded = provenance.is_loaded();
+            for observation in &mut summary.observations {
+                observation.provenance = provenance;
+            }
+        }
+    }
 }
 
 pub(crate) fn compute_operator_baseline(
@@ -2025,18 +2050,20 @@ mod tests {
                     vec![cidr("192.0.2.0/24")],
                 )],
             );
+            let rejected = fallback.is_some() && expected_replacement.is_none();
             sources.register(FailedRefresh(fallback)).expect("source");
             let enforcement = FakeEnforcement {
                 ledger: Arc::clone(&ledger),
                 fail_at: None,
                 replacements: Mutex::new(Vec::new()),
             };
+            let observer = RecordingObserver::default();
             let result = execute_with(
                 &ledger,
                 config(false, 10),
                 &sources,
                 &enforcement,
-                &RecordingObserver::default(),
+                &observer,
             );
             if let Some(expected) = expected_replacement {
                 assert_eq!(result.expect("fallback").ipv4_entries, 1);
@@ -2046,6 +2073,17 @@ mod tests {
                 );
             } else {
                 assert!(matches!(result, Err(AppError::CacheStaging { .. })));
+                let notices = observer.notices.lock().expect("notices");
+                if rejected {
+                    assert_eq!(
+                        notices.as_slice(),
+                        [
+                            "externally controlled safelist `external` was rejected because it would empty an enabled address family"
+                        ]
+                    );
+                } else {
+                    assert!(notices.is_empty());
+                }
                 assert_eq!(
                     enforcement.replacements.lock().expect("replacements").len(),
                     0
@@ -2613,7 +2651,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "compare complete normal and preview workflows across shared admission decisions"
     )]
-    fn preview_and_normal_sync_use_identical_effective_kernel_entries() {
+    fn preview_and_normal_sync_agree_on_kernel_entries_summaries_and_notices() {
         #[derive(Clone)]
         struct ParitySource {
             descriptor: SyncSourceDescriptor,
@@ -2634,7 +2672,7 @@ mod tests {
                         .iter()
                         .map(|networks| SyncSourceBatch {
                             networks: networks.clone(),
-                            notices: Vec::new(),
+                            notices: vec![Notice::info("using cached safelist")],
                         })
                         .collect(),
                     observations: Vec::new(),
@@ -2741,12 +2779,13 @@ mod tests {
                     fail_at: None,
                     replacements: Mutex::new(Vec::new()),
                 };
+                let observer = RecordingObserver::default();
                 let normal = execute_with(
                     &ledger,
                     config.clone(),
                     &normal_sources,
                     &enforcement,
-                    &RecordingObserver::default(),
+                    &observer,
                 )
                 .expect("normal sync");
                 ledger.lock().expect("ledger").clear();
@@ -2778,6 +2817,18 @@ mod tests {
                     (preview.entries.ipv4_networks, preview.entries.ipv6_networks)
                 );
                 assert_eq!(normal.sources, preview.sources);
+                let mut expected_notices: Vec<_> = preview
+                    .notices
+                    .iter()
+                    .map(|notice| notice.message.as_str())
+                    .collect();
+                if !enable_ipv6 {
+                    expected_notices.push("cleanup notice");
+                }
+                assert_eq!(
+                    *observer.notices.lock().expect("normal notices"),
+                    expected_notices
+                );
                 let mut expected = Vec::new();
                 if enable_ipv6 {
                     expected.push((AddressFamily::Ipv6, preview.entries.ipv6));

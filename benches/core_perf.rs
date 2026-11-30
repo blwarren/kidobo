@@ -1,18 +1,18 @@
 use std::fs;
 use std::hint::black_box;
-use std::io::{self, Read};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use kidobo_adapters::limited_io::{read_to_end_with_limit, read_to_string_with_limit};
 use kidobo_core::blocklist::UnbanTargetIndex;
 use kidobo_core::config::Config;
 use kidobo_core::lookup::{LookupSourceEntry, run_lookup};
 use kidobo_core::network::{
-    CanonicalCidr, Ipv4Cidr, Ipv6Cidr, collapse_ipv4, parse_ip_cidr_strict, subtract_safelist_ipv4,
-    subtract_safelist_ipv6,
+    CanonicalCidr, Ipv4Cidr, Ipv6Cidr, collapse_ipv4, parse_ip_cidr_non_strict,
+    parse_ip_cidr_strict, subtract_safelist_ipv4, subtract_safelist_ipv6,
 };
 use kidobo_core::sync::compute_effective_blocklists;
 
@@ -338,33 +338,8 @@ fn find_real_world_config(root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn read_to_string_with_limit(path: &Path, limit: usize) -> io::Result<String> {
-    let len = fs::metadata(path)?.len();
-    if len > limit as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds {limit} byte limit"),
-        ));
-    }
-
-    let mut file = fs::File::open(path)?;
-    let mut bytes =
-        Vec::with_capacity(usize::try_from(len).expect("file length is within usize limit"));
-    file.read_to_end(&mut bytes)?;
-    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
-}
-
-fn parse_non_strict_line(input: &str) -> Option<CanonicalCidr> {
-    let token = input.split_whitespace().next()?.trim();
-    if token.is_empty() {
-        return None;
-    }
-
-    parse_ip_cidr_strict(token)
-}
-
 fn parse_lines_non_strict(text: &str) -> Vec<CanonicalCidr> {
-    text.lines().filter_map(parse_non_strict_line).collect()
+    text.lines().filter_map(parse_ip_cidr_non_strict).collect()
 }
 
 fn format_cidrs(cidrs: &[CanonicalCidr]) -> String {
@@ -379,32 +354,6 @@ fn format_cidrs(cidrs: &[CanonicalCidr]) -> String {
     rendered
 }
 
-fn read_response_body_with_limit(
-    response: &mut reqwest::blocking::Response,
-    limit: usize,
-) -> io::Result<Vec<u8>> {
-    let mut body = Vec::new();
-    let mut chunk = [0_u8; 8192];
-
-    loop {
-        let read = response.read(&mut chunk)?;
-        if read == 0 {
-            break;
-        }
-
-        if body.len().checked_add(read).is_none_or(|next| next > limit) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("response body exceeds {limit} byte limit"),
-            ));
-        }
-
-        body.extend_from_slice(&chunk[..read]);
-    }
-
-    Ok(body)
-}
-
 fn fetch_remote_cache_from_config(root: &Path, config: &Config) {
     if config.remote.urls.is_empty() {
         return;
@@ -417,6 +366,8 @@ fn fetch_remote_cache_from_config(root: &Path, config: &Config) {
     }
 
     let timeout = Duration::from_secs(u64::from(config.remote.timeout_secs.get()));
+    // The standalone benchmark builds its own client with rustls-no-provider.
+    let _install_result = rustls::crypto::ring::default_provider().install_default();
     let client = match reqwest::blocking::Client::builder()
         .timeout(timeout)
         .build()
@@ -434,7 +385,11 @@ fn fetch_remote_cache_from_config(root: &Path, config: &Config) {
     for (idx, url) in config.remote.urls.iter().enumerate() {
         match client.get(url).send() {
             Ok(mut response) if response.status().is_success() => {
-                match read_response_body_with_limit(&mut response, BENCH_REMOTE_IPLIST_READ_LIMIT) {
+                match read_to_end_with_limit(
+                    &mut response,
+                    BENCH_REMOTE_IPLIST_READ_LIMIT,
+                    |limit| format!("response body exceeds {limit} byte limit"),
+                ) {
                     Ok(body) => {
                         let normalized =
                             format_cidrs(&parse_lines_non_strict(&String::from_utf8_lossy(&body)));

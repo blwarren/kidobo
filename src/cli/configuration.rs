@@ -223,8 +223,8 @@ fn report_edit(
         }
         view.next(io.stdout, "sudo kidobo sync")
     })();
-    result.map_err(|source| KidoboError::SavedConfirmationFailed {
-        source: Box::new(source.into()),
+    result.map_err(|source| {
+        KidoboError::source_output_before_sync("Source change saved", source.into())
     })
 }
 

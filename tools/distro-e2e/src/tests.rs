@@ -1708,6 +1708,73 @@ fn progress_heartbeat_repeats_even_when_full_output_is_hidden() {
 }
 
 #[test]
+fn command_remains_running_on_disk_until_guest_checks_are_validated() -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let temp = TestDir::new();
+    let mut runner = runner(temp.path());
+    let inputs = runner.evidence().join("inputs");
+    fs::create_dir_all(&inputs)?;
+    let manifest = inputs.join("checks.json");
+    nix::unistd::mkfifo(&manifest, nix::sys::stat::Mode::S_IRWXU)?;
+    let command = std::thread::spawn(move || {
+        runner.command_with_checks(
+            "true",
+            &[],
+            5,
+            Some(contract::Selection {
+                profile: "test",
+                phase: "run",
+            }),
+        )
+    });
+
+    // Opening the write end succeeds only once validation has reached the manifest.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut writer = loop {
+        match fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(&manifest)
+        {
+            Ok(writer) => break writer,
+            Err(error)
+                if error.raw_os_error() == Some(nix::libc::ENXIO) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let pending = command_metadata_text(temp.path(), 1);
+    writer.write_all(br#"{"version":1,"profiles":{"test":{"run":{"missing":1}}}}"#)?;
+    drop(writer);
+    let error = command
+        .join()
+        .expect("join command")
+        .expect_err("missing required guest check");
+
+    let pending: serde_json::Value = serde_json::from_str(&pending?)?;
+    assert_eq!(pending["status"], "running");
+    assert!(pending["code"].is_null());
+    let recorded: serde_json::Value =
+        serde_json::from_str(&command_metadata_text(temp.path(), 1)?)?;
+    assert_eq!(recorded["code"], 0);
+    assert_eq!(recorded["status"], "error");
+    assert_eq!(
+        recorded["error"],
+        "guest check inventory mismatch: missing, expected 1, observed 0"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("guest check inventory mismatch: missing")
+    );
+    Ok(())
+}
+
+#[test]
 fn runner_rejects_successful_exit_with_an_aborted_check() {
     let temp = TestDir::new();
     let mut runner = runner(temp.path());

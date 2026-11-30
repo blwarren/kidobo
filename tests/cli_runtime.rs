@@ -1652,6 +1652,34 @@ fn sync_full_families_emit_supported_restore_entries() {
 
 #[cfg(unix)]
 #[test]
+fn source_add_with_closed_stdout_reports_the_saved_edit_and_pending_sync() {
+    let root = create_lookup_root("");
+    let url = "https://feeds.example/test.txt";
+    let (reader, writer) = io::pipe().expect("stdout pipe");
+    drop(reader);
+    let output = kidobo_with_root_command(root.path(), &["sources", "add", url])
+        .stdout(writer)
+        .output()
+        .expect("save source with closed stdout");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    for detail in [
+        "Source change saved",
+        "live firewall update was not started",
+        "source output failed",
+        "Broken pipe",
+        "sudo kidobo sync",
+    ] {
+        assert!(stderr.contains(detail), "{stderr}");
+    }
+    let config =
+        kidobo_adapters::config::load_config_from_file(&root.path().join("config/config.toml"))
+            .expect("saved config");
+    assert_eq!(config.remote.urls, [url]);
+}
+
+#[cfg(unix)]
+#[test]
 fn explicit_apply_reaches_the_fake_backend_even_when_stdout_is_closed() {
     for (args, changed, blocklist, banned) in [
         (&["ban", "203.0.113.7"][..], true, "", "[]"),
