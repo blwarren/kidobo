@@ -660,31 +660,6 @@ mod tests {
             .collect()
     }
 
-    fn merge_intervals_u32_with_standard_sort(mut intervals: Vec<IntervalU32>) -> Vec<IntervalU32> {
-        if intervals.is_empty() {
-            return Vec::new();
-        }
-
-        intervals.sort_unstable();
-        let mut iter = intervals.into_iter();
-        let mut current = iter
-            .next()
-            .expect("non-empty intervals must have a first item");
-        let mut merged = Vec::new();
-
-        for interval in iter {
-            if interval.start <= current.end.saturating_add(1) {
-                current.end = current.end.max(interval.end);
-            } else {
-                merged.push(current);
-                current = interval;
-            }
-        }
-
-        merged.push(current);
-        merged
-    }
-
     #[test]
     fn parse_non_strict_accepts_hosts_and_canonicalizes_networks() {
         let host = parse_ip_cidr_non_strict("10.0.0.1").expect("parse host");
@@ -1195,54 +1170,27 @@ mod tests {
     }
 
     #[test]
-    fn merge_intervals_large_unsorted_input_uses_correct_ordering() {
-        let mut intervals = Vec::with_capacity(16_384);
-        for i in 0..8_192_u32 {
-            intervals.push(IntervalU32 {
-                start: 0x0001_0000 + i * 2,
-                end: 0x0001_0000 + i * 2,
-            });
-            intervals.push(IntervalU32 {
-                start: i * 2,
-                end: i * 2,
-            });
-        }
-
-        let merged = merge_intervals_u32(&intervals);
-
-        assert_eq!(merged.len(), 16_384);
-        assert_eq!(merged[0], IntervalU32 { start: 0, end: 0 });
-        assert_eq!(
-            merged[8_191],
-            IntervalU32 {
-                start: 16_382,
-                end: 16_382
-            }
-        );
-        assert_eq!(
-            merged[8_192],
-            IntervalU32 {
-                start: 65_536,
-                end: 65_536
-            }
-        );
-    }
-
-    #[test]
     fn large_unsorted_ipv4_merge_matches_standard_sorting() {
-        let mut intervals = Vec::with_capacity(20_000);
+        for length in [16_384, 20_000_u32] {
+            let intervals = (0..length)
+                .map(|i| {
+                    let start = ((i * 65_537) % 1_000_003) * 4 + 1;
+                    IntervalU32 { start, end: start }
+                })
+                .collect::<Vec<_>>();
 
-        for i in 0..20_000_u32 {
-            let start = ((i * 65_537) % 1_000_003) * 4 + 1;
-            intervals.push(IntervalU32 { start, end: start });
+            // Distinct multiples of four plus one cannot overlap or touch.
+            let mut expected = intervals.clone();
+            expected.sort_unstable();
+            assert_ne!(intervals, expected, "fixture must exercise sorting");
+            assert!(
+                expected
+                    .windows(2)
+                    .all(|pair| pair[1].start > pair[0].end + 1),
+                "fixture must leave every interval disjoint"
+            );
+            assert_eq!(merge_intervals_u32(&intervals), expected, "length={length}");
         }
-
-        let expected = merge_intervals_u32_with_standard_sort(intervals.clone());
-        let actual = merge_intervals_u32(&intervals);
-
-        assert_eq!(actual, expected);
-        assert_eq!(actual.len(), intervals.len());
-        assert_ne!(intervals, expected);
     }
 
     #[test]

@@ -83,7 +83,7 @@ fn lifecycle_traffic_server_function() -> String {
     )
 }
 
-fn lifecycle_setup_namespace_function() -> String {
+fn lifecycle_network_helpers() -> String {
     format!(
         "{}\n{}",
         lifecycle_reporting_helpers(),
@@ -105,14 +105,6 @@ fn lifecycle_upgrade_test_helpers() -> String {
         lifecycle_reporting_helpers(),
         include_str!("../../../scripts/e2e/lib/runtime.sh"),
         include_str!("../../../scripts/e2e/lib/upgrade.sh")
-    )
-}
-
-fn lifecycle_probe_function() -> String {
-    format!(
-        "{}\n{}",
-        lifecycle_reporting_helpers(),
-        include_str!("../../../scripts/e2e/lib/network.sh")
     )
 }
 
@@ -295,7 +287,7 @@ exit "$status"
         .expect("write recovery guard behavior");
     script.push_str("FAKE_ACTIVE_JUMP=0\nexport FAKE_CALLS FAKE_SYNC_RESULT FAKE_ACTIVE_JUMP FAKE_ALLOW_RECOVERY\n");
     script.push_str("fail() { printf 'FAIL: %s\\n' \"$*\" >&2; exit 1; }\n");
-    script.push_str(&lifecycle_probe_function());
+    script.push_str(&lifecycle_network_helpers());
     script.push('\n');
     script.push_str(&lifecycle_upgrade_test_helpers());
     script.push('\n');
@@ -694,7 +686,7 @@ fail() { printf 'e2e lifecycle: %s\n' "$*" >&2; exit 1; }
 ensure_clean_namespace() { printf 'ensure-clean\n' >> "$CALL_LOG"; }
 "#,
     );
-    script.push_str(&lifecycle_setup_namespace_function());
+    script.push_str(&lifecycle_network_helpers());
     script.push_str("\nsetup_namespace\n");
     let script_path = temp.path().join("exercise-namespace-setup.sh");
     executable(&script_path, &script);

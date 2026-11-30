@@ -46,6 +46,10 @@ fn owner_only_permissions_are_independent_of_process_umask() {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
+    if let Some(root) = std::env::var_os("KIDOBO_PERMISSION_CHILD_ROOT") {
+        check_owner_only_permissions(std::path::Path::new(&root));
+        return;
+    }
     for umask in ["000", "022", "077"] {
         let root = TempDir::new().expect("permission test root");
         let mut child = Command::new("bash")
@@ -56,7 +60,11 @@ fn owner_only_permissions_are_independent_of_process_umask() {
                 umask,
             ])
             .arg(std::env::current_exe().expect("integration test binary"))
-            .args(["--exact", "owner_only_permissions_child", "--nocapture"])
+            .args([
+                "--exact",
+                stringify!(owner_only_permissions_are_independent_of_process_umask),
+                "--nocapture",
+            ])
             .env("KIDOBO_PERMISSION_CHILD_ROOT", root.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -80,15 +88,13 @@ fn owner_only_permissions_are_independent_of_process_umask() {
 }
 
 #[cfg(unix)]
-#[test]
 #[expect(
     clippy::too_many_lines,
     reason = "keep the isolated init, migration, and configuration-writer permission lifecycle together"
 )]
-fn owner_only_permissions_child() {
+fn check_owner_only_permissions(root: &std::path::Path) {
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
 
     use kidobo_adapters::command_runner::{CommandResult, CommandRunnerError};
     use kidobo_adapters::config_edit::update_asn_bans;
@@ -110,9 +116,6 @@ fn owner_only_permissions_child() {
             panic!("alternate-root init must not execute a system command");
         }
     }
-    let Some(root) = std::env::var_os("KIDOBO_PERMISSION_CHILD_ROOT").map(PathBuf::from) else {
-        return;
-    };
     let request = InitRequest {
         paths: PathResolutionInput {
             explicit_config_path: None,
@@ -490,7 +493,7 @@ fn atomic_writes_accept_relative_filenames() {
         let output = Command::new(std::env::current_exe().expect("test executable"))
             .args([
                 "--exact",
-                "atomic_writes_accept_relative_filenames",
+                stringify!(atomic_writes_accept_relative_filenames),
                 "--nocapture",
             ])
             .env(CHILD, "1")
@@ -498,6 +501,10 @@ fn atomic_writes_accept_relative_filenames() {
             .output()
             .expect("run isolated relative-path test");
         assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            read_bytes_with_limit(&temp.path().join("bare"), 1024).expect("child replaced file"),
+            b"replaced"
+        );
         return;
     }
     fs::create_dir("nested").expect("nested directory");

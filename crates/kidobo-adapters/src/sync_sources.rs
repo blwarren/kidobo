@@ -890,11 +890,20 @@ mod tests {
             }
         ));
         for url in urls {
+            let store = crate::http_cache::remote_generation_store(temp.path(), url);
             assert!(
-                !crate::http_cache::remote_generation_store(temp.path(), url)
-                    .join("current.json")
-                    .exists()
+                !store.join("current.json").exists(),
+                "{url} selected a generation"
             );
+            let generations = store.join("generations");
+            if generations.exists() {
+                let mut entries =
+                    std::fs::read_dir(generations).expect("read generation directory");
+                assert!(
+                    entries.next().is_none(),
+                    "{url} retained staged generation data"
+                );
+            }
         }
     }
 

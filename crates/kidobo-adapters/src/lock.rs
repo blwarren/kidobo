@@ -378,11 +378,11 @@ mod tests {
     }
 
     #[test]
-    fn second_acquire_fails_when_held() {
+    fn exclusive_lock_rejects_contention_and_can_be_reacquired_after_drop() {
         let temp = TempDir::new().expect("tempdir");
         let path = temp.path().join("sync.lock");
 
-        let _lock = acquire_non_blocking(&path).expect("first lock");
+        let lock = acquire_non_blocking(&path).expect("first lock");
         let err = acquire_non_blocking(&path).expect_err("second lock must fail");
 
         assert!(
@@ -400,18 +400,9 @@ mod tests {
             err.to_string(),
             format!("lock already held: {}", path.display())
         );
-    }
 
-    #[test]
-    fn lock_is_released_on_drop() {
-        let temp = TempDir::new().expect("tempdir");
-        let path = temp.path().join("sync.lock");
-
-        {
-            let _lock = acquire_non_blocking(&path).expect("first lock");
-        }
-
-        let _second = acquire_non_blocking(&path).expect("second lock after drop");
+        drop(lock);
+        let _reacquired = acquire_non_blocking(&path).expect("acquire after drop");
     }
 
     #[cfg(unix)]

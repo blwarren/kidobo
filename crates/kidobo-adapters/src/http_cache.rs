@@ -197,16 +197,6 @@ pub fn cache_paths_for_url(cache_dir: &Path, url: &str) -> CachePaths {
     }
 }
 
-#[cfg(test)]
-#[must_use]
-/// Parses and canonicalizes remote text for adapter regression tests.
-pub fn normalize_remote_text(raw: &[u8]) -> String {
-    parse_remote_cidrs_bounded(raw, RemoteFeedLimits::from_maxelem(u32::MAX)).map_or_else(
-        |_| String::new(),
-        |parsed| format_normalized_cidrs(&parsed.networks),
-    )
-}
-
 /// Fetches and validates a remote feed with conditional, atomic cache fallback.
 ///
 /// # Errors
@@ -1002,8 +992,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::BTreeMap;
     use std::error::Error;
     use std::fmt::Write as _;
     use std::fs;
@@ -1016,46 +1005,18 @@ mod tests {
     use super::test_support::snapshot;
     use super::{
         CacheSource, ReadOnlyIplistError, RemoteCacheMetadata, cache_paths_for_url,
-        fetch_iplist_with_cache, normalize_remote_text, prepare_iplist_with_cache,
-        read_iplist_for_preview, read_iplist_for_preview_with_limit, remote_generation_store,
+        fetch_iplist_with_cache, prepare_iplist_with_cache, read_iplist_for_preview,
+        read_iplist_for_preview_with_limit, remote_generation_store,
     };
     use crate::cache_generation::{GenerationFile, commit_generation, generation_candidates};
     use crate::hash::sha256_hex;
-    use crate::http_client::test_support::CrossOriginRedirectFixture;
+    use crate::http_client::test_support::{CrossOriginRedirectFixture, MockHttpClient};
     use crate::http_client::{
-        DEFAULT_MAX_HTTP_BODY_BYTES, ENV_KIDOBO_MAX_HTTP_BODY_BYTES, HttpClient, HttpClientError,
-        HttpRequest, HttpResponse, MAX_HTTP_BODY_BYTES, ReqwestHttpClient,
+        DEFAULT_MAX_HTTP_BODY_BYTES, ENV_KIDOBO_MAX_HTTP_BODY_BYTES, HttpClientError, HttpRequest,
+        HttpResponse, MAX_HTTP_BODY_BYTES, ReqwestHttpClient,
     };
     use crate::limited_io::{read_bytes_with_limit, read_to_string_with_limit};
     use kidobo_app::source::SourceProvenance;
-
-    struct MockHttpClient {
-        responses: RefCell<VecDeque<Result<HttpResponse, HttpClientError>>>,
-        requests: RefCell<Vec<HttpRequest>>,
-    }
-
-    impl MockHttpClient {
-        fn new(responses: Vec<Result<HttpResponse, HttpClientError>>) -> Self {
-            Self {
-                responses: RefCell::new(VecDeque::from(responses)),
-                requests: RefCell::new(Vec::new()),
-            }
-        }
-
-        fn requests(&self) -> Vec<HttpRequest> {
-            self.requests.borrow().clone()
-        }
-    }
-
-    impl HttpClient for MockHttpClient {
-        fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
-            self.requests.borrow_mut().push(request);
-            self.responses
-                .borrow_mut()
-                .pop_front()
-                .expect("queued response")
-        }
-    }
 
     fn network_response_for_test(body: &[u8]) -> HttpResponse {
         HttpResponse {
@@ -1728,37 +1689,28 @@ mod tests {
     }
 
     #[test]
-    fn normalization_filters_and_canonicalizes_lines() {
-        let raw = b"\xEF\xBB\xBF 10.0.0.5 \n# comment\ninvalid\n2001:db8::1 trailing\n";
-        let normalized = normalize_remote_text(raw);
-        assert_eq!(normalized, "10.0.0.5/32\n2001:db8::1/128");
-    }
-
-    #[test]
-    fn normalization_accepts_networks_in_first_csv_column() {
-        let raw =
-            b"ip,score\n161.117.138.100,0.164985\n2001:db8::1/64,0.125\ninvalid,203.0.113.7\n";
-
-        let normalized = normalize_remote_text(raw);
-
-        assert_eq!(normalized, "161.117.138.100/32\n2001:db8::/64");
-    }
-
-    #[test]
     fn csv_network_response_replaces_existing_cache() {
         let temp = TempDir::new().expect("tempdir");
         let url = "https://example.com/feed.csv";
         let paths = cache_paths_for_url(temp.path(), url);
         fs::write(&paths.iplist_path, "10.0.0.0/24\n").expect("write cache");
 
-        let body = b"ip,score\n161.117.138.100,0.164985\n";
+        let body =
+            b"ip,score\n161.117.138.100,0.164985\n2001:db8::1/64,0.125\ninvalid,203.0.113.7\n";
         let client = MockHttpClient::new(vec![Ok(network_response_for_test(body))]);
 
         let result =
             fetch_iplist_with_cache(&client, url, temp.path(), &BTreeMap::new()).expect("fetch");
 
         assert_eq!(result.source, CacheSource::Network);
-        assert_eq!(result.networks.len(), 1);
+        assert_eq!(
+            result
+                .networks
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["161.117.138.100/32", "2001:db8::/64"]
+        );
         let generation = current_generation_dir(temp.path(), url);
         assert_eq!(
             read_to_string_with_limit(
@@ -1766,7 +1718,7 @@ mod tests {
                 super::MAX_IPLIST_READ_BYTES,
             )
             .expect("read cache"),
-            "161.117.138.100/32"
+            "161.117.138.100/32\n2001:db8::/64"
         );
         assert_eq!(
             read_bytes_with_limit(
@@ -1899,6 +1851,7 @@ mod tests {
         fs::create_dir_all(cache_dir).expect("mkdir");
         fs::write(&paths.iplist_path, "10.0.0.0/24\n").expect("write cache");
 
+        let before = snapshot(cache_dir);
         let client = MockHttpClient::new(vec![Ok(HttpResponse {
             validator_scope: None,
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -1912,11 +1865,7 @@ mod tests {
         assert_eq!(result.source, CacheSource::FallbackCache);
         assert_eq!(result.networks.len(), 1);
         assert_eq!(result.networks[0].to_string(), "10.0.0.0/24");
-        assert_eq!(
-            read_to_string_with_limit(&paths.iplist_path, super::MAX_IPLIST_READ_BYTES)
-                .expect("read cache"),
-            "10.0.0.0/24\n"
-        );
+        assert_eq!(snapshot(cache_dir), before);
     }
 
     #[test]
@@ -1936,7 +1885,14 @@ mod tests {
         let result =
             fetch_iplist_with_cache(&client, url, cache_dir, &BTreeMap::new()).expect("fetch");
         assert_eq!(result.source, CacheSource::Network);
-        assert_eq!(result.networks.len(), 2);
+        assert_eq!(
+            result
+                .networks
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["10.0.0.5/32", "2001:db8::1/128"]
+        );
         let generation = current_generation_dir(cache_dir, url);
 
         assert_eq!(

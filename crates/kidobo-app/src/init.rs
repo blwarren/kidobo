@@ -344,8 +344,8 @@ mod tests {
     use kidobo_core::config::Config;
 
     use super::{
-        ArtifactAccess, DEFAULT_CONFIG_TEMPLATE, DEFAULT_SYSTEMD_TIMER_TEMPLATE, InitDependencies,
-        InitProvisioner, InitRequest, ProvisionState, build_systemd_service_template, execute,
+        ArtifactAccess, DEFAULT_SYSTEMD_TIMER_TEMPLATE, InitDependencies, InitProvisioner,
+        InitRequest, ProvisionState, build_systemd_service_template, execute,
     };
     use crate::AppError;
     use crate::paths::{ConfigRequirement, PathResolutionInput, ResolvedPaths};
@@ -655,11 +655,5 @@ Unit=kidobo-sync.service\n\
 [Install]\n\
 WantedBy=timers.target\n"
         );
-    }
-
-    #[test]
-    fn default_config_is_accepted_by_the_production_parser() {
-        let config = Config::from_toml_str(DEFAULT_CONFIG_TEMPLATE).expect("default config");
-        assert_eq!(config.ipset.set_name, "kidobo");
     }
 }

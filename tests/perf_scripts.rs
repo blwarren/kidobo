@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -103,14 +104,14 @@ fn benchmark_runner_compares_then_saves_in_separate_invocations() {
 
 #[test]
 fn regression_checker_requires_fresh_complete_comparisons() {
-    for scenario in [
-        "complete",
-        "missing",
-        "stale",
-        "malformed",
-        "invalid-mean",
-        "wrong-field",
-        "slow",
+    for (scenario, expected_diagnostic) in [
+        ("complete", None),
+        ("missing", Some("missing current results")),
+        ("stale", Some("missing current results")),
+        ("malformed", Some("could not parse estimates for first")),
+        ("invalid-mean", Some("could not parse estimates for first")),
+        ("wrong-field", Some("could not parse estimates for first")),
+        ("slow", Some("FAIL first:")),
     ] {
         let temp = TempDir::new().expect("tempdir");
         let target = temp.path().join("custom-target");
@@ -161,18 +162,27 @@ fi
             .current_dir(temp.path())
             .env("CARGO_TARGET_DIR", &target)
             .env("KIDOBO_TEST_SCENARIO", scenario)
+            .env("LC_ALL", "C")
             .env("PATH", path_with_prefix(&fake_bin))
             .output()
             .expect("check isolated estimates");
         assert_eq!(
             output.status.success(),
-            scenario == "complete",
+            expected_diagnostic.is_none(),
             "{scenario}: {} {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        if matches!(scenario, "missing" | "stale") {
-            assert!(String::from_utf8_lossy(&output.stderr).contains("missing current results"));
+        if let Some(expected) = expected_diagnostic {
+            let diagnostics = if scenario == "slow" {
+                &output.stdout
+            } else {
+                &output.stderr
+            };
+            assert!(
+                String::from_utf8_lossy(diagnostics).contains(expected),
+                "{scenario}: {output:?}"
+            );
         }
     }
 }
@@ -213,6 +223,7 @@ esac
         .env("PATH", path_with_prefix(&fake_bin))
         .env("CARGO_TARGET_DIR", temp.path().join("unused target"))
         .env("KIDOBO_PERF_BINARY", &fake_binary)
+        .env("LC_ALL", "C")
         .env_remove("KIDOBO_PERF_CPU_CORE")
         .env_remove("KIDOBO_PERF_MEM_LIMIT_KIB")
         .env("KIDOBO_PERF_BLOCKS", "4")
@@ -226,17 +237,31 @@ esac
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).expect("UTF-8 probe output");
-    for expected in [
-        "blocklist_entries=4",
-        "target_entries=4",
-        "human_output_lines=2",
-        "human_elapsed_s=",
-        "human_max_rss_kib=",
-        "tsv_output_lines=3",
-        "tsv_elapsed_s=",
-        "tsv_max_rss_kib=",
+    let fields: BTreeMap<_, _> = stdout
+        .lines()
+        .map(|line| line.split_once('=').expect("probe field and value"))
+        .collect();
+    assert_eq!(
+        fields.len(),
+        stdout.lines().count(),
+        "duplicate fields: {stdout}"
+    );
+    for (field, expected) in [
+        ("blocklist_entries", "4"),
+        ("target_entries", "4"),
+        ("human_output_lines", "2"),
+        ("tsv_output_lines", "3"),
     ] {
-        assert!(stdout.contains(expected), "missing {expected:?}: {stdout}");
+        assert_eq!(fields.get(field), Some(&expected), "{stdout}");
+    }
+    for format in ["human", "tsv"] {
+        let elapsed: f64 = fields[format!("{format}_elapsed_s").as_str()]
+            .parse()
+            .expect("elapsed seconds");
+        assert!(elapsed.is_finite() && elapsed >= 0.0, "{stdout}");
+        fields[format!("{format}_max_rss_kib").as_str()]
+            .parse::<u64>()
+            .expect("RSS in KiB");
     }
 }
 

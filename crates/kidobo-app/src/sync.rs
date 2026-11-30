@@ -1246,15 +1246,26 @@ mod tests {
 
     #[test]
     fn progress_never_claims_a_failed_family_replacement_or_wiring_completed() {
-        for (fail_at, expected_families, wiring) in [
-            (Some("replace-v6"), Vec::new(), false),
-            (Some("replace-v4"), vec![AddressFamily::Ipv6], false),
+        for (fail_at, expected_attempts, expected_families, wiring) in [
+            (Some("replace-v6"), &["replace-v6"][..], Vec::new(), false),
+            (
+                Some("replace-v4"),
+                &["replace-v6", "replace-v4"],
+                vec![AddressFamily::Ipv6],
+                false,
+            ),
             (
                 Some("activate"),
+                &["replace-v6", "replace-v4", "activate"],
                 vec![AddressFamily::Ipv6, AddressFamily::Ipv4],
                 false,
             ),
-            (None, vec![AddressFamily::Ipv6, AddressFamily::Ipv4], true),
+            (
+                None,
+                &["replace-v6", "replace-v4", "activate"],
+                vec![AddressFamily::Ipv6, AddressFamily::Ipv4],
+                true,
+            ),
         ] {
             let ledger = Ledger::default();
             let enforcement = FakeEnforcement {
@@ -1262,19 +1273,31 @@ mod tests {
                 fail_at,
                 replacements: Mutex::new(Vec::new()),
             };
-            let observer = RecordingObserver::default();
-            let result = execute_with(
+            let sources = registry(
                 &ledger,
-                config(true, 10),
-                &SyncSourceRegistry::new(),
-                &enforcement,
-                &observer,
+                vec![provider(
+                    &ledger,
+                    "candidate",
+                    SourceRole::Candidate,
+                    FailurePolicy::Required,
+                    vec![cidr("192.0.2.0/24"), cidr("2001:db8::/64")],
+                )],
             );
+            let observer = RecordingObserver::default();
+            let result = execute_with(&ledger, config(true, 10), &sources, &enforcement, &observer);
             if fail_at.is_some() {
                 assert!(matches!(result, Err(AppError::Ipset { .. })));
             } else {
                 result.expect("sync");
             }
+            let ledger_events = events(&ledger);
+            let attempts = ledger_events
+                .iter()
+                .map(String::as_str)
+                .filter(|event| event.starts_with("replace") || *event == "activate")
+                .collect::<Vec<_>>();
+            assert_eq!(attempts, expected_attempts, "failure at {fail_at:?}");
+
             let observations = observer.events.lock().expect("events");
             assert!(observations.contains(&SyncEvent::EnforcementStarted));
             let completed = observations
@@ -1290,41 +1313,8 @@ mod tests {
                 observations.contains(&SyncEvent::StageCompleted(SyncStage::ActivateFirewall)),
                 wiring
             );
-            assert_eq!(events(&ledger).last().map(String::as_str), Some("unlock"));
+            assert_eq!(ledger_events.last().map(String::as_str), Some("unlock"));
         }
-    }
-
-    #[test]
-    fn kernel_entry_counts_distinguish_zero_prefix_expansion_from_network_counts() {
-        let ledger = Ledger::default();
-        let sources = registry(
-            &ledger,
-            vec![provider(
-                &ledger,
-                "candidate",
-                SourceRole::Candidate,
-                FailurePolicy::Required,
-                vec![cidr("0.0.0.0/0"), cidr("::/0")],
-            )],
-        );
-        let enforcement = FakeEnforcement {
-            ledger: Arc::clone(&ledger),
-            fail_at: None,
-            replacements: Mutex::new(Vec::new()),
-        };
-        let outcome = execute_with(
-            &ledger,
-            config(true, 10),
-            &sources,
-            &enforcement,
-            &RecordingObserver::default(),
-        )
-        .expect("sync");
-        assert_eq!((outcome.ipv4_entries, outcome.ipv6_entries), (1, 1));
-        assert_eq!(
-            (outcome.ipv4_kernel_entries, outcome.ipv6_kernel_entries),
-            (2, 2)
-        );
     }
 
     #[derive(Default)]
@@ -2018,11 +2008,11 @@ mod tests {
                 })
             }
         }
-        for (fallback, succeeds) in [
-            (None, false),
-            (Some(vec![cidr("192.0.2.0/24")]), false),
-            (Some(Vec::new()), true),
-            (Some(vec![cidr("192.0.2.0/25")]), true),
+        for (fallback, expected_replacement) in [
+            (None, None),
+            (Some(vec![cidr("192.0.2.0/24")]), None),
+            (Some(Vec::new()), Some("192.0.2.0/24")),
+            (Some(vec![cidr("192.0.2.0/25")]), Some("192.0.2.128/25")),
         ] {
             let ledger = Ledger::default();
             let mut sources = registry(
@@ -2048,8 +2038,12 @@ mod tests {
                 &enforcement,
                 &RecordingObserver::default(),
             );
-            if succeeds {
+            if let Some(expected) = expected_replacement {
                 assert_eq!(result.expect("fallback").ipv4_entries, 1);
+                assert_eq!(
+                    *enforcement.replacements.lock().expect("replacements"),
+                    [(AddressFamily::Ipv4, vec![cidr(expected)])]
+                );
             } else {
                 assert!(matches!(result, Err(AppError::CacheStaging { .. })));
                 assert_eq!(
@@ -2090,14 +2084,8 @@ mod tests {
         };
         let observer = RecordingObserver::default();
 
-        let outcome = execute_with(
-            &ledger,
-            config(true, 100),
-            &sources,
-            &enforcement,
-            &observer,
-        )
-        .expect("sync");
+        let outcome = execute_with(&ledger, config(true, 1), &sources, &enforcement, &observer)
+            .expect("sync");
 
         assert_eq!(outcome.ipv4_entries, 1);
         assert_eq!(outcome.ipv6_entries, 1);
@@ -2126,48 +2114,6 @@ mod tests {
                 "activate",
                 "unlock",
             ]
-        );
-    }
-
-    #[test]
-    fn validates_ipv4_capacity_before_replacing_ipv6() {
-        let ledger = Ledger::default();
-        let sources = registry(
-            &ledger,
-            vec![provider(
-                &ledger,
-                "candidate",
-                SourceRole::Candidate,
-                FailurePolicy::Required,
-                vec![
-                    cidr("192.0.2.0/24"),
-                    cidr("198.51.100.0/24"),
-                    cidr("2001:db8::/64"),
-                ],
-            )],
-        );
-        let enforcement = FakeEnforcement {
-            ledger: Arc::clone(&ledger),
-            fail_at: None,
-            replacements: Mutex::new(Vec::new()),
-        };
-        let error = execute_with(
-            &ledger,
-            config(true, 1),
-            &sources,
-            &enforcement,
-            &RecordingObserver::default(),
-        )
-        .expect_err("capacity must fail");
-
-        assert!(matches!(
-            error,
-            AppError::IpsetCapacityExceeded { family: "ipv4", .. }
-        ));
-        assert!(
-            !events(&ledger)
-                .iter()
-                .any(|event| event.starts_with("replace"))
         );
     }
 
@@ -2254,82 +2200,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_ipv6_replace_prevents_ipv4_and_firewall_mutation() {
-        let ledger = Ledger::default();
-        let sources = registry(
-            &ledger,
-            vec![provider(
-                &ledger,
-                "candidate",
-                SourceRole::Candidate,
-                FailurePolicy::Required,
-                vec![cidr("192.0.2.0/24"), cidr("2001:db8::/64")],
-            )],
-        );
-        let enforcement = FakeEnforcement {
-            ledger: Arc::clone(&ledger),
-            fail_at: Some("replace-v6"),
-            replacements: Mutex::new(Vec::new()),
-        };
-
-        execute_with(
-            &ledger,
-            config(true, 100),
-            &sources,
-            &enforcement,
-            &RecordingObserver::default(),
-        )
-        .expect_err("replace must fail");
-
-        let events = events(&ledger);
-        assert!(events.contains(&"replace-v6".to_string()));
-        assert!(!events.contains(&"replace-v4".to_string()));
-        assert!(!events.contains(&"activate".to_string()));
-    }
-
-    #[test]
-    fn validates_ipv6_capacity_before_any_replacement() {
-        let ledger = Ledger::default();
-        let sources = registry(
-            &ledger,
-            vec![provider(
-                &ledger,
-                "candidate",
-                SourceRole::Candidate,
-                FailurePolicy::Required,
-                vec![
-                    cidr("192.0.2.0/24"),
-                    cidr("2001:db8::/64"),
-                    cidr("2001:db8:1::/64"),
-                ],
-            )],
-        );
-        let enforcement = FakeEnforcement {
-            ledger: Arc::clone(&ledger),
-            fail_at: None,
-            replacements: Mutex::new(Vec::new()),
-        };
-        let error = execute_with(
-            &ledger,
-            config(true, 1),
-            &sources,
-            &enforcement,
-            &RecordingObserver::default(),
-        )
-        .expect_err("capacity must fail");
-
-        assert!(matches!(
-            error,
-            AppError::IpsetCapacityExceeded { family: "ipv6", .. }
-        ));
-        assert!(
-            !events(&ledger)
-                .iter()
-                .any(|event| event.starts_with("replace"))
-        );
-    }
-
-    #[test]
     fn full_family_safelists_are_carved_before_enforcement_preparation() {
         for erase in [false, true] {
             let ledger = Ledger::default();
@@ -2395,7 +2265,12 @@ mod tests {
 
     #[test]
     fn full_family_networks_expand_only_for_enforcement() {
-        for enable_ipv6 in [false, true] {
+        let halves = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
+        for (enable_ipv6, inputs) in [
+            (false, halves.as_slice()),
+            (true, halves.as_slice()),
+            (true, &["0.0.0.0/0", "::/0"][..]),
+        ] {
             let ledger = Ledger::default();
             let sources = registry(
                 &ledger,
@@ -2404,12 +2279,7 @@ mod tests {
                     "candidate",
                     SourceRole::Candidate,
                     FailurePolicy::Required,
-                    vec![
-                        cidr("0.0.0.0/1"),
-                        cidr("128.0.0.0/1"),
-                        cidr("::/1"),
-                        cidr("8000::/1"),
-                    ],
+                    inputs.iter().map(|network| cidr(network)).collect(),
                 )],
             );
             let enforcement = FakeEnforcement {
@@ -2429,6 +2299,10 @@ mod tests {
                 (outcome.ipv4_entries, outcome.ipv6_entries),
                 (1, usize::from(enable_ipv6))
             );
+            assert_eq!(
+                (outcome.ipv4_kernel_entries, outcome.ipv6_kernel_entries),
+                (2, if enable_ipv6 { 2 } else { 0 })
+            );
             let mut expected = Vec::new();
             if enable_ipv6 {
                 expected.push((AddressFamily::Ipv6, vec![cidr("::/1"), cidr("8000::/1")]));
@@ -2445,36 +2319,54 @@ mod tests {
     }
 
     #[test]
-    fn expanded_capacity_rejection_precedes_promotion_and_both_replacements() {
-        for (family, networks) in [
+    fn rejects_over_capacity_before_cache_promotion_or_enforcement() {
+        let ordinary_v4 = ["192.0.2.0/24", "198.51.100.0/24", "2001:db8::/64"];
+        for (enable_ipv6, staged, family, networks) in [
+            (true, false, "ipv4", &ordinary_v4[..]),
             (
-                "ipv4",
-                vec![
-                    cidr("0.0.0.0/1"),
-                    cidr("128.0.0.0/1"),
-                    cidr("2001:db8::/64"),
-                ],
-            ),
-            (
+                true,
+                false,
                 "ipv6",
-                vec![cidr("192.0.2.0/24"), cidr("::/1"), cidr("8000::/1")],
+                &["192.0.2.0/24", "2001:db8::/64", "2001:db8:1::/64"],
             ),
+            (false, true, "ipv4", &ordinary_v4[..2]),
+            (
+                true,
+                true,
+                "ipv4",
+                &["0.0.0.0/1", "128.0.0.0/1", "2001:db8::/64"],
+            ),
+            (true, true, "ipv6", &["192.0.2.0/24", "::/1", "8000::/1"]),
         ] {
             let ledger = Ledger::default();
             let mut sources = SyncSourceRegistry::new();
-            sources
-                .register(DeferredSource {
-                    ledger: Arc::clone(&ledger),
-                    descriptor: SyncSourceDescriptor {
-                        id: "deferred",
-                        role: SourceRole::Candidate,
-                        failure_policy: FailurePolicy::Required,
-                    },
-                    primary: networks,
-                    fallback: Vec::new(),
-                    fail_promotion: false,
-                })
-                .expect("source");
+            let networks = networks.iter().map(|network| cidr(network)).collect();
+            let descriptor = SyncSourceDescriptor {
+                id: "candidate",
+                role: SourceRole::Candidate,
+                failure_policy: FailurePolicy::Required,
+            };
+            if staged {
+                sources
+                    .register(DeferredSource {
+                        ledger: Arc::clone(&ledger),
+                        descriptor,
+                        primary: networks,
+                        fallback: Vec::new(),
+                        fail_promotion: false,
+                    })
+                    .expect("staged source");
+            } else {
+                sources
+                    .register(provider(
+                        &ledger,
+                        descriptor.id,
+                        descriptor.role,
+                        descriptor.failure_policy,
+                        networks,
+                    ))
+                    .expect("source");
+            }
             let enforcement = FakeEnforcement {
                 ledger: Arc::clone(&ledger),
                 fail_at: None,
@@ -2482,124 +2374,29 @@ mod tests {
             };
             let error = execute_with(
                 &ledger,
-                config(true, 1),
+                config(enable_ipv6, 1),
                 &sources,
                 &enforcement,
                 &RecordingObserver::default(),
             )
-            .expect_err("expanded capacity");
-            assert!(matches!(error, AppError::IpsetCapacityExceeded {
-                family: actual, entries: 2, maxelem: 1, ..
-            } if actual == family));
-            assert!(!events(&ledger).iter().any(|event| event == "promote"
-                || event.starts_with("replace")
-                || event == "activate"));
-            assert_eq!(
-                enforcement.replacements.lock().expect("replacements").len(),
-                0
+            .expect_err("capacity must be exceeded");
+            assert!(
+                matches!(error, AppError::IpsetCapacityExceeded {
+                    family: actual, entries: 2, maxelem: 1, ..
+                } if actual == family),
+                "unexpected capacity error for {family}, staged={staged}: {error}"
+            );
+            let events = events(&ledger);
+            assert!(
+                !events.iter().any(|event| {
+                    event == "promote"
+                        || event.starts_with("replace")
+                        || event == "activate"
+                        || event == "cleanup-v6"
+                }),
+                "unexpected side effect for {family}, staged={staged}: {events:?}"
             );
         }
-    }
-
-    #[test]
-    fn capacity_equal_to_limit_is_allowed_for_both_families() {
-        let ledger = Ledger::default();
-        let sources = registry(
-            &ledger,
-            vec![provider(
-                &ledger,
-                "candidate",
-                SourceRole::Candidate,
-                FailurePolicy::Required,
-                vec![cidr("192.0.2.0/24"), cidr("2001:db8::/64")],
-            )],
-        );
-        let enforcement = FakeEnforcement {
-            ledger: Arc::clone(&ledger),
-            fail_at: None,
-            replacements: Mutex::new(Vec::new()),
-        };
-        let outcome = execute_with(
-            &ledger,
-            config(true, 1),
-            &sources,
-            &enforcement,
-            &RecordingObserver::default(),
-        )
-        .expect("equal capacity");
-        assert_eq!((outcome.ipv4_entries, outcome.ipv6_entries), (1, 1));
-    }
-
-    #[test]
-    fn failed_ipv4_replace_after_ipv6_still_prevents_activation() {
-        let ledger = Ledger::default();
-        let sources = registry(
-            &ledger,
-            vec![provider(
-                &ledger,
-                "candidate",
-                SourceRole::Candidate,
-                FailurePolicy::Required,
-                vec![cidr("192.0.2.0/24"), cidr("2001:db8::/64")],
-            )],
-        );
-        let enforcement = FakeEnforcement {
-            ledger: Arc::clone(&ledger),
-            fail_at: Some("replace-v4"),
-            replacements: Mutex::new(Vec::new()),
-        };
-        execute_with(
-            &ledger,
-            config(true, 100),
-            &sources,
-            &enforcement,
-            &RecordingObserver::default(),
-        )
-        .expect_err("replace must fail");
-        let events = events(&ledger);
-        assert!(events.contains(&"replace-v6".to_string()));
-        assert!(events.contains(&"replace-v4".to_string()));
-        assert!(!events.contains(&"activate".to_string()));
-    }
-
-    #[test]
-    fn capacity_rejection_drops_staged_cache_before_enforcement() {
-        let ledger = Ledger::default();
-        let mut sources = SyncSourceRegistry::new();
-        sources
-            .register(DeferredSource {
-                ledger: Arc::clone(&ledger),
-                descriptor: SyncSourceDescriptor {
-                    id: "deferred-candidate",
-                    role: SourceRole::Candidate,
-                    failure_policy: FailurePolicy::Required,
-                },
-                primary: vec![cidr("192.0.2.0/24"), cidr("198.51.100.0/24")],
-                fallback: Vec::new(),
-                fail_promotion: false,
-            })
-            .expect("register source");
-        let enforcement = FakeEnforcement {
-            ledger: Arc::clone(&ledger),
-            fail_at: None,
-            replacements: Mutex::new(Vec::new()),
-        };
-
-        let error = execute_with(
-            &ledger,
-            config(false, 1),
-            &sources,
-            &enforcement,
-            &RecordingObserver::default(),
-        )
-        .expect_err("capacity must reject the staged source");
-
-        assert!(matches!(error, AppError::IpsetCapacityExceeded { .. }));
-        assert!(!events(&ledger).iter().any(|event| event == "promote"));
-        assert_eq!(
-            enforcement.replacements.lock().expect("replacements").len(),
-            0
-        );
     }
 
     #[test]

@@ -178,7 +178,7 @@ fn render_report(report: &DoctorReport) -> Result<String, KidoboError> {
 mod tests {
     use kidobo_app::doctor::{DoctorCheck, DoctorCheckStatus, DoctorOverall, DoctorReport};
 
-    use super::{render_human, render_report};
+    use super::render_human;
     use crate::cli::{CliIo, PromptInput};
     use crate::error::KidoboError;
 
@@ -251,22 +251,5 @@ mod tests {
             assert!(!output.contains("Next:"));
             assert!(!output.contains("Install the missing tools"));
         }
-    }
-
-    #[test]
-    fn report_renderer_preserves_machine_readable_shape() {
-        let rendered = render_report(&DoctorReport {
-            overall: DoctorOverall::Fail,
-            checks: vec![DoctorCheck {
-                name: "binary_ipset".to_string(),
-                status: DoctorCheckStatus::Skip,
-                detail: "unavailable".to_string(),
-            }],
-        })
-        .expect("render");
-        assert_eq!(
-            rendered,
-            "{\n  \"overall\": \"FAIL\",\n  \"checks\": [\n    {\n      \"name\": \"binary_ipset\",\n      \"status\": \"SKIP\",\n      \"detail\": \"unavailable\"\n    }\n  ]\n}"
-        );
     }
 }

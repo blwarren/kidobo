@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use kidobo_adapters::limited_io::read_to_string_with_limit;
 use kidobo_adapters::temporary_bans::{FileTemporaryBanRepository, TEMPORARY_BANS_READ_LIMIT};
 use kidobo_app::temporary_bans::TemporaryBanRepository;
 use tempfile::TempDir;
@@ -153,22 +154,6 @@ fn future_expiry(seconds: u64) -> u64 {
         .as_secs()
         .checked_add(seconds)
         .expect("expiry fits")
-}
-
-fn read_to_string_with_limit(path: &Path, limit: usize) -> io::Result<String> {
-    let len = fs::metadata(path)?.len();
-    if len > limit as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds {limit} byte limit"),
-        ));
-    }
-
-    let mut file = fs::File::open(path)?;
-    let mut bytes =
-        Vec::with_capacity(usize::try_from(len).expect("file length is within usize limit"));
-    file.read_to_end(&mut bytes)?;
-    String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 fn hold_lock(lock_path: &Path) -> std::fs::File {
@@ -394,19 +379,23 @@ esac
 }
 
 #[cfg(unix)]
-fn write_read_only_doctor_sudo(temp: &TempDir) -> PathBuf {
+fn write_doctor_tools() -> TempDir {
     use std::os::unix::fs::PermissionsExt;
 
-    let bin_dir = temp.path().join("doctor-bin");
-    fs::create_dir_all(&bin_dir).expect("create doctor fake bin dir");
-    let script_path = bin_dir.join("sudo");
-    fs::write(&script_path, "#!/bin/sh\nexit 0\n").expect("write doctor fake sudo");
-    let mut permissions = fs::metadata(&script_path)
-        .expect("doctor fake sudo metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&script_path, permissions).expect("make doctor fake sudo executable");
-    script_path
+    let bin = TempDir::new().expect("doctor command directory");
+    let probe = bin.path().join("sudo");
+    fs::write(
+        &probe,
+        r#"#!/bin/sh
+printf '%s\n' "${0##*/} $*" >> "${0%/*}/probes.log"
+"#,
+    )
+    .expect("write recording probe");
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).expect("executable probe");
+    for name in ["bgpq4", "ipset", "iptables", "ip6tables"] {
+        fs::hard_link(&probe, bin.path().join(name)).expect("isolated doctor tool");
+    }
+    bin
 }
 
 fn write_fake_bgpq4_script(temp: &TempDir) -> PathBuf {
@@ -620,10 +609,9 @@ fn version_exits_with_zero() {
     let output = run_kidobo(&["--version"]);
     assert_eq!(output.status.code(), Some(0));
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains(env!("CARGO_PKG_VERSION")),
-        "unexpected version output: {stdout}"
+    assert_eq!(
+        output.stdout,
+        concat!("kidobo ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
     );
 }
 
@@ -2370,11 +2358,7 @@ fn doctor_checks_local_blocklist_contents_and_file_type() {
     let root = temp.path();
     fs::create_dir(root.join("config")).expect("config directory");
     fs::create_dir(root.join("data")).expect("data directory");
-    let sudo = write_read_only_doctor_sudo(&temp);
-    let bin = sudo.parent().expect("fixture command directory");
-    for name in ["bgpq4", "ipset", "iptables", "ip6tables"] {
-        fs::hard_link(&sudo, bin.join(name)).expect("successful stub command");
-    }
+    let bin = write_doctor_tools();
     fs::write(
         root.join("config/config.toml"),
         "[ipset]\nset_name='kidobo'\n",
@@ -2383,7 +2367,7 @@ fn doctor_checks_local_blocklist_contents_and_file_type() {
     let blocklist = root.join("data/blocklist.txt");
     let check = |exit_code: i32, status: &str, detail: &str| {
         let child = kidobo_with_root_command(root, &["doctor", "--format", "json"])
-            .env("PATH", bin)
+            .env("PATH", bin.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -2480,12 +2464,9 @@ fn doctor_json_format_keeps_report_shape_on_stdout_without_mutating_root() {
     let blocklist_before =
         kidobo_adapters::limited_io::read_bytes_with_limit(&blocklist_path, BLOCKLIST_READ_LIMIT)
             .expect("read blocklist");
-    let fake_sudo = write_read_only_doctor_sudo(&root);
     let mut command = kidobo_with_root_command(root.path(), &["doctor", "--format", "json"]);
-    command.env(
-        "PATH",
-        path_with_bin_prefix(fake_sudo.parent().expect("doctor fake bin")),
-    );
+    let tools = write_doctor_tools();
+    command.env("PATH", tools.path());
 
     let output = command.output().expect("run doctor as JSON");
 
@@ -2495,12 +2476,7 @@ fn doctor_json_format_keeps_report_shape_on_stdout_without_mutating_root() {
         "doctor failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8(output.stdout).expect("UTF-8 doctor output");
-    assert!(
-        stdout.trim_start().starts_with('{') && stdout.trim_end().ends_with('}'),
-        "JSON should be the only stdout content: {stdout}"
-    );
-    let report: serde_json::Value = serde_json::from_str(&stdout).expect("doctor JSON");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("doctor JSON");
     assert_eq!(
         report
             .as_object()
@@ -2512,7 +2488,17 @@ fn doctor_json_format_keeps_report_shape_on_stdout_without_mutating_root() {
     );
     assert_eq!(report["overall"], "OK");
     let checks = report["checks"].as_array().expect("check array");
-    assert_ne!(checks.len(), 0);
+    let ipset = checks
+        .iter()
+        .find(|check| check["name"] == "sudo_probe_ipset")
+        .expect("ipset check");
+    assert_eq!(ipset["status"], "OK");
+    assert_eq!(ipset["detail"], "sudo -n ipset list -name succeeded");
+    let cache = checks
+        .iter()
+        .find(|check| check["name"] == "cache_writable")
+        .expect("read-only cache check");
+    assert_eq!(cache["status"], "SKIP");
     for check in checks {
         assert_eq!(
             check
@@ -2538,9 +2524,18 @@ fn doctor_json_format_keeps_report_shape_on_stdout_without_mutating_root() {
         !root.path().join("data/temporary-bans.toml").exists(),
         "doctor must not create temporary-ban state"
     );
-    assert!(
-        !root.path().join("cache/test-iptables").exists(),
-        "the fake sudo must not create firewall state"
+    let probes = read_to_string_with_limit(&tools.path().join("probes.log"), 4096)
+        .expect("attempted probes");
+    assert_eq!(
+        probes.lines().collect::<std::collections::BTreeSet<_>>(),
+        [
+            "sudo -n ipset list -name",
+            "sudo -n iptables -S",
+            "sudo -n ip6tables -S"
+        ]
+        .into_iter()
+        .collect(),
+        "doctor must probe names and rules without enumerating members or mutating the firewall"
     );
 }
 
@@ -2548,12 +2543,9 @@ fn doctor_json_format_keeps_report_shape_on_stdout_without_mutating_root() {
 #[test]
 fn doctor_human_format_groups_checks_and_keeps_them_on_stdout() {
     let root = create_lookup_root("203.0.113.7\n");
-    let fake_sudo = write_read_only_doctor_sudo(&root);
     let mut command = kidobo_with_root_command(root.path(), &["doctor", "--format", "human"]);
-    command.env(
-        "PATH",
-        path_with_bin_prefix(fake_sudo.parent().expect("doctor fake bin")),
-    );
+    let tools = write_doctor_tools();
+    command.env("PATH", tools.path());
 
     let output = command.output().expect("run doctor as human text");
 
@@ -2603,6 +2595,7 @@ fn doctor_forced_human_color_emits_ansi_level_label() {
     let root = create_lookup_root("203.0.113.7\n");
     let mut command = kidobo_with_root_command(root.path(), &["doctor"]);
     command
+        .env("PATH", root.path())
         .env("KIDOBO_LOG_FORMAT", "human")
         .env("KIDOBO_LOG_COLOR", "always")
         .env_remove("NO_COLOR");

@@ -1189,7 +1189,7 @@ fn run_init_after_install_propagates_target_failure_status() {
 }
 
 #[test]
-fn init_recovery_waits_for_a_successful_log_capture() {
+fn init_recovery_requires_successful_capture_and_timer_setup() {
     let temp = TempDir::new().expect("tempdir");
     let install_dir = temp.path().join("bin");
     let init_log = temp.path().join("init.log");
@@ -1205,7 +1205,12 @@ exit "$INIT_STATUS"
     let fixture = r#"
 source "$INSTALLER"
 sudo() { "$@"; }
-systemctl() { printf '%s\n' "$*" >> "$RECOVERY_LOG"; }
+systemctl() {
+    printf '%s\n' "$*" >> "$RECOVERY_LOG"
+    if [[ "$1" == daemon-reload ]]; then
+        return "$RELOAD_STATUS"
+    fi
+}
 tee() {
     local captured
     captured="$(cat)"
@@ -1216,9 +1221,28 @@ tee() {
 run_init_after_install "$INIT_LOG"
 "#;
 
-    for (init_status, tee_status, expected_status) in
-        [("23", "0", 0), ("23", "42", 23), ("0", "42", 42)]
-    {
+    for (init_status, tee_status, reload_status, expected_status, recovery, diagnostic) in [
+        (
+            "23",
+            "0",
+            "0",
+            0,
+            Some(
+                "daemon-reload\nreset-failed kidobo-sync.service\nenable --now kidobo-sync.timer\n",
+            ),
+            "",
+        ),
+        (
+            "23",
+            "0",
+            "17",
+            23,
+            Some("daemon-reload\n"),
+            "failed to reload systemd daemon during init recovery",
+        ),
+        ("23", "42", "0", 23, None, "failed to capture"),
+        ("0", "42", "0", 42, None, "failed to capture"),
+    ] {
         let output = Command::new("bash")
             .args(["-c", fixture])
             .env("INSTALLER", installer_path())
@@ -1226,21 +1250,27 @@ run_init_after_install "$INIT_LOG"
             .env("RECOVERY_LOG", &recovery_log)
             .env("INIT_STATUS", init_status)
             .env("TEE_STATUS", tee_status)
+            .env("RELOAD_STATUS", reload_status)
             .env("KIDOBO_INSTALL_DIR", &install_dir)
             .env_remove("KIDOBO_ROOT")
             .output()
             .expect("run bash");
 
         assert_eq!(output.status.code(), Some(expected_status), "{output:?}");
-        if tee_status == "0" {
-            assert!(
-                read_to_string_with_limit(&recovery_log, FIXTURE_FILE_READ_LIMIT)
-                    .contains("enable --now kidobo-sync.timer")
+        if let Some(expected) = recovery {
+            assert_eq!(
+                read_to_string_with_limit(&recovery_log, FIXTURE_FILE_READ_LIMIT),
+                expected
             );
-            fs::remove_file(&recovery_log).expect("remove first attempt's recovery log");
+            fs::remove_file(&recovery_log).expect("remove recovery log");
         } else {
-            assert!(String::from_utf8_lossy(&output.stderr).contains("failed to capture"));
             assert!(!recovery_log.exists());
+        }
+        if !diagnostic.is_empty() {
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+                "{output:?}"
+            );
         }
     }
 }
@@ -2110,56 +2140,4 @@ fn uninstall_respects_a_lock_held_by_another_kidobo_command() {
     assert!(root.join("config/config.toml").exists());
     assert!(root.join("data").exists());
     assert!(root.join("cache").exists());
-}
-
-#[test]
-fn known_init_reset_failure_recovery_propagates_success() {
-    let temp = TempDir::new().expect("tempdir");
-    let init_log = temp.path().join("init.log");
-    fs::write(
-        &init_log,
-        "systemctl reset-failed kidobo-sync.service\nUnit kidobo-sync.service not loaded\n",
-    )
-    .expect("write log");
-
-    let status = Command::new("bash")
-        .arg("-c")
-        .arg(
-            "source \"$INSTALLER\"; \
-             run_with_init_privileges() { return 0; }; \
-             recover_known_init_systemd_reset_failed_case \"$INIT_LOG\"",
-        )
-        .env("INSTALLER", installer_path())
-        .env("INIT_LOG", &init_log)
-        .env_remove("KIDOBO_ROOT")
-        .status()
-        .expect("run bash");
-
-    assert!(status.success());
-}
-
-#[test]
-fn known_init_reset_failure_recovery_propagates_command_failure() {
-    let temp = TempDir::new().expect("tempdir");
-    let init_log = temp.path().join("init.log");
-    fs::write(
-        &init_log,
-        "systemctl reset-failed kidobo-sync.service\nUnit kidobo-sync.service not loaded\n",
-    )
-    .expect("write log");
-
-    let status = Command::new("bash")
-        .arg("-c")
-        .arg(
-            "source \"$INSTALLER\"; \
-             run_with_init_privileges() { return 1; }; \
-             recover_known_init_systemd_reset_failed_case \"$INIT_LOG\"",
-        )
-        .env("INSTALLER", installer_path())
-        .env("INIT_LOG", &init_log)
-        .env_remove("KIDOBO_ROOT")
-        .status()
-        .expect("run bash");
-
-    assert_eq!(status.code(), Some(1));
 }

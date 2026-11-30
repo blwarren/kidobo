@@ -276,8 +276,6 @@ fn percent_str(numerator: usize, denominator: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::encode_lookup_field;
-
     #[test]
     fn human_lookup_totals_use_one_line_only_for_file_input() {
         for (total, matched, expected) in [
@@ -352,7 +350,7 @@ mod tests {
             }
         }
         let source = LookupSourceEntry {
-            source_label: std::sync::Arc::from("label\t\u{1b}\\"),
+            source_label: std::sync::Arc::from("label東京\t\u{1b}\\"),
             source_line: "203.0.113.7\r\u{85}\\".to_string(),
             cidr: kidobo_core::network::parse_ip_cidr_token("203.0.113.7").expect("cidr"),
         };
@@ -370,7 +368,7 @@ mod tests {
                 .expect("render");
             let stdout = String::from_utf8(output).expect("UTF-8");
             assert!(stdout.contains(r"\t203.0.113.7\n"));
-            assert!(stdout.contains(r"label\t\x1B\\"));
+            assert!(stdout.contains(r"label東京\t\x1B\\"));
             assert!(stdout.contains(r"203.0.113.7\r\u{85}\\"));
             assert!(!stdout.contains('\u{1b}'));
 
@@ -392,14 +390,5 @@ mod tests {
                 other => panic!("unexpected error: {other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn lookup_field_encoding_is_deterministic_and_printable() {
-        assert_eq!(
-            encode_lookup_field("plain\\\t\r\n\x1b\x7f\u{85}"),
-            "plain\\\\\\t\\r\\n\\x1B\\x7F\\u{85}"
-        );
-        assert_eq!(encode_lookup_field("café 東京"), "café 東京");
     }
 }

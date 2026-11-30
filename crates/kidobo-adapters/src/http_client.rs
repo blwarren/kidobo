@@ -313,6 +313,8 @@ fn header_to_string(
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
@@ -320,6 +322,36 @@ pub(crate) mod test_support {
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
+
+    use super::{HttpClient, HttpClientError, HttpRequest, HttpResponse};
+
+    pub(crate) struct MockHttpClient {
+        responses: RefCell<VecDeque<Result<HttpResponse, HttpClientError>>>,
+        requests: RefCell<Vec<HttpRequest>>,
+    }
+
+    impl MockHttpClient {
+        pub(crate) fn new(responses: Vec<Result<HttpResponse, HttpClientError>>) -> Self {
+            Self {
+                responses: RefCell::new(VecDeque::from(responses)),
+                requests: RefCell::new(Vec::new()),
+            }
+        }
+
+        pub(crate) fn requests(&self) -> Vec<HttpRequest> {
+            self.requests.borrow().clone()
+        }
+    }
+
+    impl HttpClient for MockHttpClient {
+        fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
+            self.requests.borrow_mut().push(request);
+            self.responses
+                .borrow_mut()
+                .pop_front()
+                .expect("queued response")
+        }
+    }
 
     pub(crate) struct CrossOriginRedirectFixture {
         source_url: String,

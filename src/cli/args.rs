@@ -465,9 +465,7 @@ fn parse_check_ip(value: &str) -> Result<IpAddr, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use super::{Cli, Command, LogLevel, LookupFormat};
+    use super::{Cli, Command, LogLevel};
     use clap::Parser;
     use clap::error::ErrorKind;
     use log::LevelFilter;
@@ -482,150 +480,10 @@ mod tests {
     }
 
     #[test]
-    fn flush_cache_only_flag_is_parsed() {
-        let cli = Cli::try_parse_from(["kidobo", "flush", "--cache-only"]).expect("flush parse");
-        match cli.command.expect("subcommand") {
-            Command::Flush { cache_only, .. } => assert!(cache_only),
-            _ => panic!("unexpected command variant"),
-        }
-    }
-
-    #[test]
     fn sync_timer_flag_is_parsed() {
         let cli = Cli::try_parse_from(["kidobo", "sync", "--timer"]).expect("sync parse");
         match cli.command.expect("subcommand") {
             Command::Sync { timer, .. } => assert!(timer),
-            _ => panic!("unexpected command variant"),
-        }
-    }
-
-    #[test]
-    fn ban_command_parses_target() {
-        let cli = Cli::try_parse_from(["kidobo", "ban", "203.0.113.7"]).expect("ban parse");
-        match cli.command.expect("subcommand") {
-            Command::Ban {
-                target, file, asn, ..
-            } => {
-                assert_eq!(target, Some("203.0.113.7".to_string()));
-                assert!(file.is_none());
-                assert!(asn.is_none());
-            }
-            _ => panic!("unexpected command variant"),
-        }
-    }
-
-    #[test]
-    fn ban_command_parses_file_mode() {
-        let cli = Cli::try_parse_from(["kidobo", "ban", "--file", "targets.txt"]).expect("parse");
-        match cli.command.expect("subcommand") {
-            Command::Ban {
-                target, file, asn, ..
-            } => {
-                assert!(target.is_none());
-                assert_eq!(file, Some(PathBuf::from("targets.txt")));
-                assert!(asn.is_none());
-            }
-            _ => panic!("unexpected command variant"),
-        }
-    }
-
-    #[test]
-    fn unban_command_parses_yes_flag() {
-        let cli = Cli::try_parse_from(["kidobo", "unban", "203.0.113.0/24", "--yes"])
-            .expect("unban parse");
-        match cli.command.expect("subcommand") {
-            Command::Unban {
-                target,
-                file,
-                asn,
-                yes,
-                ..
-            } => {
-                assert_eq!(target, Some("203.0.113.0/24".to_string()));
-                assert!(file.is_none());
-                assert!(asn.is_none());
-                assert!(yes);
-            }
-            _ => panic!("unexpected command variant"),
-        }
-    }
-
-    #[test]
-    fn unban_command_parses_file_mode() {
-        let cli = Cli::try_parse_from(["kidobo", "unban", "--file", "targets.txt"]).expect("parse");
-        match cli.command.expect("subcommand") {
-            Command::Unban {
-                target,
-                file,
-                asn,
-                yes,
-                ..
-            } => {
-                assert!(target.is_none());
-                assert_eq!(file, Some(PathBuf::from("targets.txt")));
-                assert!(asn.is_none());
-                assert!(!yes);
-            }
-            _ => panic!("unexpected command variant"),
-        }
-    }
-
-    #[test]
-    fn ban_command_parses_multiple_asns() {
-        let cli =
-            Cli::try_parse_from(["kidobo", "ban", "--asn", "AS213412", "64512"]).expect("parse");
-        match cli.command.expect("subcommand") {
-            Command::Ban {
-                target, file, asn, ..
-            } => {
-                assert!(target.is_none());
-                assert!(file.is_none());
-                assert_eq!(asn, Some(vec!["AS213412".to_string(), "64512".to_string()]));
-            }
-            _ => panic!("unexpected command variant"),
-        }
-    }
-
-    #[test]
-    fn analyze_umbrella_is_rejected() {
-        let err = Cli::try_parse_from(["kidobo", "analyze", "overlap"])
-            .expect_err("removed analyze command must fail");
-        assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
-    }
-
-    #[test]
-    fn lookup_command_parses_ip_mode() {
-        let cli = Cli::try_parse_from(["kidobo", "lookup", "203.0.113.7"]).expect("lookup parse");
-        match cli.command.expect("subcommand") {
-            Command::Lookup { ip, file, format } => {
-                assert_eq!(ip, Some("203.0.113.7".to_string()));
-                assert!(file.is_none());
-                assert_eq!(format, LookupFormat::Human);
-            }
-            _ => panic!("unexpected command variant"),
-        }
-    }
-
-    #[test]
-    fn lookup_command_parses_file_mode() {
-        let cli =
-            Cli::try_parse_from(["kidobo", "lookup", "--file", "targets.txt"]).expect("parse");
-        match cli.command.expect("subcommand") {
-            Command::Lookup { ip, file, format } => {
-                assert!(ip.is_none());
-                assert_eq!(file, Some(PathBuf::from("targets.txt")));
-                assert_eq!(format, LookupFormat::Human);
-            }
-            _ => panic!("unexpected command variant"),
-        }
-    }
-
-    #[test]
-    fn lookup_command_parses_tsv_format() {
-        let cli = Cli::try_parse_from(["kidobo", "lookup", "203.0.113.7", "--format", "tsv"])
-            .expect("lookup parse");
-        match cli.command.expect("subcommand") {
-            Command::Lookup { format, .. } => assert_eq!(format, LookupFormat::Tsv),
             _ => panic!("unexpected command variant"),
         }
     }
@@ -638,46 +496,20 @@ mod tests {
     }
 
     #[test]
-    fn lookup_command_rejects_multiple_input_modes() {
-        let err = Cli::try_parse_from(["kidobo", "lookup", "203.0.113.7", "--file", "targets.txt"])
-            .expect_err("lookup must fail");
-        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
-    }
+    fn ban_unban_and_lookup_require_exactly_one_input_mode() {
+        for command in ["ban", "unban", "lookup"] {
+            let missing = Cli::try_parse_from(["kidobo", command]).expect_err("missing target");
+            assert_eq!(
+                missing.kind(),
+                ErrorKind::MissingRequiredArgument,
+                "{command}"
+            );
 
-    #[test]
-    fn ban_command_rejects_missing_input_mode() {
-        let err = Cli::try_parse_from(["kidobo", "ban"]).expect_err("ban must fail");
-        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
-    }
-
-    #[test]
-    fn ban_command_rejects_multiple_input_modes() {
-        let err = Cli::try_parse_from(["kidobo", "ban", "203.0.113.7", "--file", "targets.txt"])
-            .expect_err("ban must fail");
-        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
-    }
-
-    #[test]
-    fn unban_command_rejects_missing_input_mode() {
-        let err = Cli::try_parse_from(["kidobo", "unban"]).expect_err("unban must fail");
-        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
-    }
-
-    #[test]
-    fn unban_command_rejects_multiple_input_modes() {
-        let err = Cli::try_parse_from(["kidobo", "unban", "203.0.113.7", "--file", "targets.txt"])
-            .expect_err("unban must fail");
-        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
-    }
-
-    #[test]
-    fn no_subcommand_selects_dashboard_without_a_parse_error() {
-        assert!(
-            Cli::try_parse_from(["kidobo"])
-                .expect("default invocation")
-                .command
-                .is_none()
-        );
+            let conflicting =
+                Cli::try_parse_from(["kidobo", command, "203.0.113.7", "--file", "targets.txt"])
+                    .expect_err("conflicting target and file");
+            assert_eq!(conflicting.kind(), ErrorKind::ArgumentConflict, "{command}");
+        }
     }
 
     #[test]

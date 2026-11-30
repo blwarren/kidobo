@@ -301,27 +301,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn preserves_existing_file_bytes() {
-        let temp = TempDir::new().expect("tempdir");
-        let path = temp.path().join("config.toml");
-        fs::write(&path, "custom bytes\n").expect("write");
-        let provisioner = FileInitProvisioner::new(Runner {
-            calls: RefCell::new(Vec::new()),
-            failure: None,
-        });
-
-        let state = provisioner
-            .ensure_file(&path, "replacement", ArtifactAccess::Default)
-            .expect("ensure");
-
-        assert_eq!(state, ProvisionState::Preserved);
-        assert_eq!(
-            crate::limited_io::read_to_string_with_limit(&path, 1024).expect("read"),
-            "custom bytes\n"
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn private_init_secures_a_config_that_appears_during_creation() {

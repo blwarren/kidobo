@@ -673,53 +673,37 @@ mod tests {
     }
 
     #[test]
-    fn cache_load_uses_fresh_cache_without_resolve() {
-        let temp = TempDir::new().expect("tempdir");
-        let cache_dir = temp.path();
-        fs::write(cache_dir.join("as64512.iplist"), "203.0.113.0/24\n").expect("write");
-        let resolver = Mutex::new(MockResolver::new(vec![]));
+    fn fresh_legacy_and_versioned_asn_caches_load_without_resolving() {
+        for (contents, expected) in [
+            ("203.0.113.0/24\n", &["203.0.113.0/24"][..]),
+            (
+                "# kidobo-asn-cache-v1\n2001:db8::/64\n203.0.113.0/24\n# comment\n203.0.113.0/24\n",
+                &["203.0.113.0/24", "2001:db8::/64"][..],
+            ),
+        ] {
+            let temp = TempDir::new().expect("tempdir");
+            fs::write(temp.path().join("as64512.iplist"), contents).expect("write");
+            let resolver = Mutex::new(MockResolver::new(vec![]));
 
-        let loaded =
-            load_asn_prefixes_with_cache(64512, cache_dir, Duration::from_hours(24), &resolver)
-                .expect("load");
+            let loaded = load_asn_prefixes_with_cache(
+                64512,
+                temp.path(),
+                Duration::from_hours(24),
+                &resolver,
+            )
+            .expect("load");
 
-        assert_eq!(
-            loaded,
-            CachedAsnPrefixes {
-                prefixes: vec![CanonicalCidr::V4(
-                    Ipv4Cidr::new(std::net::Ipv4Addr::from(0xcb00_7100_u32), 24)
-                        .expect("valid test CIDR")
-                )],
-                stale: false,
-                source: kidobo_app::source::SourceProvenance::Cache,
-            }
-        );
-    }
-
-    #[test]
-    fn cache_load_parses_fresh_cache_with_comments_duplicates_and_unsorted_entries() {
-        let temp = TempDir::new().expect("tempdir");
-        let cache_dir = temp.path();
-        fs::write(
-            cache_dir.join("as64512.iplist"),
-            "# kidobo-asn-cache-v1\n2001:db8::/64\n203.0.113.0/24\n# comment\n203.0.113.0/24\n",
-        )
-        .expect("write cache");
-        let resolver = Mutex::new(MockResolver::new(vec![]));
-
-        let loaded =
-            load_asn_prefixes_with_cache(64512, cache_dir, Duration::from_hours(24), &resolver)
-                .expect("load");
-
-        assert_eq!(
-            loaded
-                .prefixes
-                .iter()
-                .map(std::string::ToString::to_string)
-                .collect::<Vec<_>>(),
-            vec!["203.0.113.0/24", "2001:db8::/64"]
-        );
-        assert!(!loaded.stale);
+            assert_eq!(
+                loaded
+                    .prefixes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert!(!loaded.stale);
+            assert_eq!(loaded.source, SourceProvenance::Cache);
+        }
     }
 
     #[test]

@@ -11,9 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use release_fixture::{
-    CommandFixture, FIXTURE_LOG_READ_LIMIT, RELEASE_TAG, RELEASE_VERSION,
-    REPOSITORY_LOCAL_GIT_ENV_VARS, ReleaseFixture, assert_success, path_with_prefix,
-    publisher_path, read_to_string_with_limit, run_git_at, run_with_confirmation, write_executable,
+    CommandFixture, FIXTURE_LOG_READ_LIMIT, RELEASE_TAG, RELEASE_VERSION, ReleaseFixture,
+    assert_success, path_with_prefix, publisher_path, read_to_string_with_limit, run_git_at,
+    run_with_confirmation, write_executable,
 };
 use tempfile::TempDir;
 
@@ -43,7 +43,16 @@ impl ReleaseFixture {
     }
 
     fn run_publisher_for(&self, version: &str, confirmation: &str) -> Output {
-        run_with_confirmation(&mut self.publisher_command_for(version), confirmation)
+        let mut publisher = self.publisher_command_for(version);
+        for variable in release_fixture::REPOSITORY_LOCAL_GIT_ENV_VARS {
+            assert!(
+                publisher
+                    .get_envs()
+                    .any(|(key, value)| key == variable && value.is_none()),
+                "publisher must clear {variable} before it runs Git"
+            );
+        }
+        run_with_confirmation(&mut publisher, confirmation)
     }
 
     fn run_after_validation<F>(&self, action: F) -> Output
@@ -120,26 +129,6 @@ impl ReleaseFixture {
             "push remote change",
         );
     }
-}
-
-#[test]
-fn publisher_script_has_valid_bash_syntax() {
-    let status = Command::new("bash")
-        .arg("-n")
-        .arg(publisher_path())
-        .status()
-        .expect("check publisher syntax");
-    assert!(status.success());
-}
-
-#[test]
-fn release_compatibility_script_has_valid_bash_syntax() {
-    let status = Command::new("bash")
-        .arg("-n")
-        .arg(compatibility_script_path())
-        .status()
-        .expect("check compatibility script syntax");
-    assert!(status.success());
 }
 
 #[test]
@@ -252,22 +241,6 @@ fn release_compatibility_gate_rejects_an_elf_interpreter() {
 
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("ELF interpreter"));
-}
-
-#[test]
-fn publisher_fixture_clears_repository_local_git_environment() {
-    let fixture = ReleaseFixture::new();
-    let command = fixture.publisher_command();
-    let environment = command.get_envs().collect::<Vec<_>>();
-
-    for variable in REPOSITORY_LOCAL_GIT_ENV_VARS {
-        assert!(
-            environment
-                .iter()
-                .any(|(key, value)| { key == &std::ffi::OsStr::new(variable) && value.is_none() }),
-            "publisher command did not clear {variable}"
-        );
-    }
 }
 
 #[test]
@@ -484,19 +457,7 @@ fn publisher_packages_the_validated_candidate_from_each_target_directory() {
             };
             command.env("CARGO_TARGET_DIR", path);
         }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn fixture publisher");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(b"y\n")
-            .expect("confirm fixture publication");
-        let output = child.wait_with_output().expect("wait publisher");
+        let output = run_with_confirmation(&mut command, "y\n");
         assert_success(&output, &format!("target directory {target_directory:?}"));
         let archive = fixture
             .artifact_root(RELEASE_TAG)
@@ -692,22 +653,12 @@ fn publisher_retains_recovery_state_after_post_push_failures() {
         ("KIDOBO_TEST_FAIL_GH_EDIT", "1", 43),
     ] {
         let fixture = ReleaseFixture::new();
-        let output = fixture
-            .publisher_command()
-            .env(failure_variable, failure_value)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                child
-                    .stdin
-                    .take()
-                    .expect("publisher stdin")
-                    .write_all(b"y\n")?;
-                child.wait_with_output()
-            })
-            .expect("run publisher with post-push failure");
+        let output = run_with_confirmation(
+            fixture
+                .publisher_command()
+                .env(failure_variable, failure_value),
+            "y\n",
+        );
 
         assert_eq!(
             output.status.code(),

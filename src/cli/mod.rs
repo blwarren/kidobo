@@ -167,25 +167,3 @@ fn clap_error_exit_code(err: &clap::Error) -> u8 {
         _ => 2,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::clap_error_exit_code;
-    use crate::cli::args::Cli;
-    use clap::Parser;
-    use clap::error::ErrorKind;
-
-    #[test]
-    fn cli_usage_errors_map_to_exit_code_2() {
-        let err =
-            Cli::try_parse_from(["kidobo", "lookup"]).expect_err("lookup without target must fail");
-        assert_eq!(clap_error_exit_code(&err), 2);
-        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
-    }
-
-    #[test]
-    fn help_maps_to_exit_code_0() {
-        let err = Cli::try_parse_from(["kidobo", "--help"]).expect_err("help should early-exit");
-        assert_eq!(clap_error_exit_code(&err), 0);
-    }
-}

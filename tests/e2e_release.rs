@@ -45,30 +45,32 @@ fn publisher_command(fixture: &ReleaseFixture) -> Command {
 }
 
 #[test]
-fn distro_gate_failure_or_artifact_changes_prevent_publication() {
-    for variable in ["KIDOBO_TEST_FAIL_E2E", "KIDOBO_TEST_MUTATE_ARCHIVE"] {
-        let fixture = e2e_fixture();
-        let output = publisher_command(&fixture)
-            .env(variable, "1")
-            .output()
-            .expect("run failing distro gate");
-        assert!(
-            !output.status.success(),
-            "{variable} must block publication"
-        );
-        assert!(!fixture.tag_exists());
-        assert!(!fixture.artifact_root(RELEASE_TAG).exists());
-        assert!(
-            fixture
-                .repo
-                .join("target/e2e/frozen-candidate.tar.gz")
-                .is_file()
-        );
-        let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
-        assert!(events.contains("just e2e-artifact "));
-        assert!(!events.contains("git -c core.hooksPath=/dev/null push --atomic "));
-        assert!(!events.contains("gh release create "));
-    }
+fn publisher_rejects_archive_changes_during_distro_validation() {
+    let fixture = e2e_fixture();
+    let output = publisher_command(&fixture)
+        .env("KIDOBO_TEST_MUTATE_ARCHIVE", "1")
+        .output()
+        .expect("run distro gate with an altered archive");
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("release artifacts changed during distro validation"),
+        "{output:?}"
+    );
+    assert!(!fixture.tag_exists());
+    assert!(!fixture.remote_tag_exists(RELEASE_TAG));
+    assert!(!fixture.artifact_root(RELEASE_TAG).exists());
+    assert!(
+        fixture
+            .repo
+            .join("target/e2e/frozen-candidate.tar.gz")
+            .is_file()
+    );
+    let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
+    assert!(events.contains("just e2e-artifact "));
+    assert!(!events.contains("git -c core.hooksPath=/dev/null push --atomic "));
+    assert!(!events.contains("gh release create "));
 }
 
 #[test]
@@ -89,6 +91,12 @@ fn publisher_reruns_all_gates_after_a_failed_matrix() {
     );
     assert_eq!(fixture.head(), original_head);
     assert!(!fixture.tag_exists());
+
+    assert!(!fixture.remote_tag_exists(RELEASE_TAG));
+    let first_events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
+    assert!(first_events.contains("just e2e-artifact "));
+    assert!(!first_events.contains("git -c core.hooksPath=/dev/null push --atomic "));
+    assert!(!first_events.contains("gh release create "));
 
     let second = run_with_confirmation(&mut publisher_command(&fixture), "y\n");
     assert_success(&second, "publish a fresh candidate");

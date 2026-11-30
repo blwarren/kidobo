@@ -38,6 +38,8 @@ fn doctor_uses_human_output_for_a_real_terminal_and_preserves_explicit_json() {
     assert_eq!(piped.status.code(), Some(0), "{piped:?}");
     assert!(piped.stderr.contains("doctor summary:"), "{piped:?}");
     assert_eq!(explicit.stdout, piped.stdout);
+    assert!(!piped.stdout.contains("[y/N]"));
+    assert!(!piped.stderr.contains("[y/N]"));
     let report: serde_json::Value = serde_json::from_str(&explicit.stdout).expect("doctor JSON");
     assert_eq!(report["overall"], "OK");
     assert_eq!(report.as_object().expect("report object").len(), 2);
@@ -108,21 +110,6 @@ fn real_terminal_lookup_preserves_ipv6_and_escapes_untrusted_unicode_labels_at_a
         );
     }
     assert_eq!(fixture.tool_log(), "", "offline lookup invoked a command");
-}
-
-#[test]
-fn terminal_stdin_with_piped_stdout_remains_noninteractive_and_machine_readable() {
-    let fixture = Fixture::new(CONFIG, "");
-    let output = fixture
-        .spawn(&["doctor"], 60, OutputDestination::Pipe, &[])
-        .wait();
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let report: serde_json::Value =
-        serde_json::from_str(&output.stdout).expect("piped doctor JSON");
-    assert_eq!(report["overall"], "OK");
-    assert!(!output.stdout.contains('\u{1b}'));
-    assert!(!output.stdout.contains("[y/N]"));
-    assert!(!output.stderr.contains("[y/N]"));
 }
 
 #[test]

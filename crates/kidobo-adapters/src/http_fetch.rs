@@ -95,41 +95,11 @@ pub(crate) fn fetch_with_conditional_cache(
 }
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::collections::VecDeque;
-
     use reqwest::StatusCode;
 
     use super::{CachedHttpValidators, ConditionalFetchResult, fetch_with_conditional_cache};
-    use crate::http_client::{HttpClient, HttpClientError, HttpRequest, HttpResponse};
-
-    struct MockHttpClient {
-        responses: RefCell<VecDeque<Result<HttpResponse, HttpClientError>>>,
-        requests: RefCell<Vec<HttpRequest>>,
-    }
-
-    impl MockHttpClient {
-        fn new(responses: Vec<Result<HttpResponse, HttpClientError>>) -> Self {
-            Self {
-                responses: RefCell::new(VecDeque::from(responses)),
-                requests: RefCell::new(Vec::new()),
-            }
-        }
-
-        fn requests(&self) -> Vec<HttpRequest> {
-            self.requests.borrow().clone()
-        }
-    }
-
-    impl HttpClient for MockHttpClient {
-        fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
-            self.requests.borrow_mut().push(request);
-            self.responses
-                .borrow_mut()
-                .pop_front()
-                .expect("queued response")
-        }
-    }
+    use crate::http_client::test_support::MockHttpClient;
+    use crate::http_client::{HttpClientError, HttpRequest, HttpResponse};
 
     const URL: &str = "https://example.com/feed.txt";
     const SCOPE: &str = "test-resource-scope";

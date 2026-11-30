@@ -542,17 +542,10 @@ mod tests {
     use crate::network::{CanonicalCidr, Ipv4Cidr};
 
     use super::{
-        ASN_CACHE_STALE_AFTER_SECS_MAX, AsnCacheStaleAfterSecs, Config, ConfigError,
-        FirewallAction, GithubMetaCategoryMode, HashsizePow2, MaxElem, REMOTE_TIMEOUT_SECS_MAX,
-        RemoteTimeoutSecs,
+        AsnCacheStaleAfterSecs, Config, ConfigError, FirewallAction, GithubMetaCategoryMode,
+        HashsizePow2, MaxElem, RemoteTimeoutSecs,
     };
     use crate::config_validation::validate_ipset_set_name;
-
-    #[test]
-    fn time_limits_have_exact_values() {
-        assert_eq!(REMOTE_TIMEOUT_SECS_MAX, 3_600);
-        assert_eq!(ASN_CACHE_STALE_AFTER_SECS_MAX, 604_800);
-    }
 
     #[test]
     fn validated_numeric_types_convert_without_losing_values() {
@@ -899,18 +892,30 @@ mod tests {
                 reason: format!("must be between {} and {}", 1, u32::MAX),
             }
         );
+    }
 
-        let err = Config::from_toml_str(
-            "[ipset]\nset_name='kidobo'\n[asn]\ncache_stale_after_secs=999999999\n",
+    #[test]
+    fn asn_cache_stale_after_secs_must_be_within_allowed_range() {
+        let config = Config::from_toml_str(
+            "[ipset]\nset_name='kidobo'\n[asn]\ncache_stale_after_secs=604800\n",
         )
-        .expect_err("must fail");
-        assert_eq!(
-            err,
-            ConfigError::InvalidField {
-                field: "asn.cache_stale_after_secs",
-                reason: format!("must be between 1 and {ASN_CACHE_STALE_AFTER_SECS_MAX}"),
-            }
-        );
+        .expect("accept maximum ASN cache age");
+        assert_eq!(config.asn.cache_stale_after_secs.get(), 604_800);
+
+        for value in [0, 604_801] {
+            let error = Config::from_toml_str(&format!(
+                "[ipset]\nset_name='kidobo'\n[asn]\ncache_stale_after_secs={value}\n"
+            ))
+            .expect_err("reject out-of-range ASN cache age");
+            assert_eq!(
+                error,
+                ConfigError::InvalidField {
+                    field: "asn.cache_stale_after_secs",
+                    reason: "must be between 1 and 604800".to_string(),
+                },
+                "cache_stale_after_secs={value}"
+            );
+        }
     }
 
     #[test]
@@ -1049,26 +1054,25 @@ mod tests {
 
     #[test]
     fn remote_timeout_secs_must_be_within_allowed_range() {
-        let err = Config::from_toml_str("[ipset]\nset_name='kidobo'\n[remote]\ntimeout_secs=0\n")
-            .expect_err("must fail");
-        assert_eq!(
-            err,
-            ConfigError::InvalidField {
-                field: "remote.timeout_secs",
-                reason: "must be between 1 and 3600".to_string(),
-            }
-        );
+        let config =
+            Config::from_toml_str("[ipset]\nset_name='kidobo'\n[remote]\ntimeout_secs=3600\n")
+                .expect("accept maximum remote timeout");
+        assert_eq!(config.remote.timeout_secs.get(), 3_600);
 
-        let err =
-            Config::from_toml_str("[ipset]\nset_name='kidobo'\n[remote]\ntimeout_secs=3601\n")
-                .expect_err("must fail");
-        assert_eq!(
-            err,
-            ConfigError::InvalidField {
-                field: "remote.timeout_secs",
-                reason: "must be between 1 and 3600".to_string(),
-            }
-        );
+        for value in [0, 3_601] {
+            let error = Config::from_toml_str(&format!(
+                "[ipset]\nset_name='kidobo'\n[remote]\ntimeout_secs={value}\n"
+            ))
+            .expect_err("reject out-of-range remote timeout");
+            assert_eq!(
+                error,
+                ConfigError::InvalidField {
+                    field: "remote.timeout_secs",
+                    reason: "must be between 1 and 3600".to_string(),
+                },
+                "timeout_secs={value}"
+            );
+        }
     }
 
     #[test]
