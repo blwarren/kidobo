@@ -2366,6 +2366,74 @@ fn optional_config_inspection_failure_keeps_lookup_and_cache_only_flush_usable()
 
 #[cfg(unix)]
 #[test]
+fn doctor_checks_local_blocklist_contents_and_file_type() {
+    let temp = TempDir::new().expect("tempdir");
+    let root = temp.path();
+    fs::create_dir(root.join("config")).expect("config directory");
+    fs::create_dir(root.join("data")).expect("data directory");
+    let sudo = write_read_only_doctor_sudo(&temp);
+    let bin = sudo.parent().expect("fixture command directory");
+    for name in ["bgpq4", "ipset", "iptables", "ip6tables"] {
+        fs::hard_link(&sudo, bin.join(name)).expect("successful stub command");
+    }
+    fs::write(
+        root.join("config/config.toml"),
+        "[ipset]\nset_name='kidobo'\n",
+    )
+    .expect("config");
+    let blocklist = root.join("data/blocklist.txt");
+    let check = |exit_code: i32, status: &str, detail: &str| {
+        let child = kidobo_with_root_command(root, &["doctor", "--format", "json"])
+            .env("PATH", bin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("doctor with isolated command probes");
+        let output =
+            wait_child_with_deadline(child, Duration::from_secs(5)).expect("doctor must not block");
+        assert_eq!(output.status.code(), Some(exit_code), "{output:?}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("doctor JSON");
+        assert_eq!(report["overall"], status);
+        let check = report["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .find(|check| check["name"] == "file_blocklist")
+            .expect("blocklist check");
+        assert_eq!(check["status"], status);
+        assert!(
+            check["detail"].as_str().expect("detail").contains(detail),
+            "{check}"
+        );
+    };
+
+    check(1, "FAIL", "missing");
+    fs::write(&blocklist, "# comment\n192.0.2.1\n2001:db8::/64\n").expect("valid entries");
+    check(0, "OK", "blocklist.txt");
+    fs::write(&blocklist, "# comment\n192.0.2.1\ninvalid address\n").expect("malformed entry");
+    check(1, "FAIL", "line 3");
+    fs::File::create(&blocklist).expect("empty blocklist");
+    check(0, "OK", "blocklist.txt");
+    fs::File::options()
+        .write(true)
+        .open(&blocklist)
+        .expect("open blocklist")
+        .set_len(u64::try_from(BLOCKLIST_READ_LIMIT + 1).expect("fixture size"))
+        .expect("oversized file");
+    check(1, "FAIL", "byte limit");
+    fs::remove_file(&blocklist).expect("replace fixture file");
+    create_fifo(&blocklist);
+    check(1, "FAIL", "regular file");
+    fs::remove_file(&blocklist).expect("replace FIFO");
+    fs::create_dir(&blocklist).expect("directory in place of blocklist");
+    check(1, "FAIL", "regular file");
+    assert!(blocklist.is_dir());
+    assert!(!root.join("cache").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn doctor_reports_path_inspection_failure_without_mutating_it() {
     let root = create_lookup_root("203.0.113.7\n");
     let blocklist = root.path().join("data/blocklist.txt");

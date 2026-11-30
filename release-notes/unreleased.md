@@ -1,0 +1,10 @@
+### Fixed
+
+- Restore the timer's prior active and enabled state when host uninstall fails or is interrupted
+  before it starts removing files.
+- Confirm that a saved ASN ban or unban is durable before a retry cleans up duplicate blocklist
+  entries or ASN caches, or runs a requested sync.
+- Keep repairs to missing remote-feed and GitHub cache generations out of view until sync
+  accepts the refresh and checks capacity for all enabled families.
+- Make `doctor` report malformed, oversized, or unreadable local blocklists.
+- Restore live set counts and membership checks on systems whose `ipset` lacks `-terse` support.

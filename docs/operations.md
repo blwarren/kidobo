@@ -63,9 +63,9 @@ Check the configuration and prerequisites:
 sudo kidobo doctor
 ```
 
-`doctor` performs read-only probes: a `FAIL` exits with status `1`; a cache-access
-`SKIP` means it could not
-safely prove effective writability without writing a probe file. See
+`doctor` checks that the local blocklist exists and can be parsed within the same size limit
+as sync. A `FAIL` exits with status `1`. A cache-access `SKIP` means the read-only probe
+could not establish effective writability. See
 [output formats](#logs-and-output-formats) for human and JSON reports.
 
 After reviewing the report and resolving failures, apply the changes:
@@ -510,10 +510,10 @@ curl -fsSL https://raw.githubusercontent.com/blwarren/kidobo/main/scripts/instal
 Host uninstall checks the full-flush tools before stopping a timer. On a
 confirmed non-systemd boot it can proceed when the Kidobo timer is not enabled. If enablement remains,
 resolve the reported scheduling state and retry. On a systemd host, uninstall
-records whether the timer is active and stops scheduling
-before checking that the service has no active run or pending job. It aborts
-if work is active or that state cannot be established; it never stops an
-active sync. Wait for existing work to finish and retry.
+records the timer's active and enabled states. A linked timer or an unrecognized enablement
+state aborts uninstall before scheduling changes. Once the timer is stopped, uninstall checks
+the service. Active work, a pending job, or an uncertain service state aborts uninstall.
+Wait for existing work to finish and retry.
 
 The installer must complete config-aware `flush` before disabling the timer
 or removing artifacts. `--uninstall` authorizes this cleanup; the installer runs
@@ -521,9 +521,9 @@ its internal flush with noninteractive input and no additional confirmation,
 including when uninstall is started from a terminal. Cleanup output and failures
 remain visible. Standalone interactive `kidobo flush` still asks for confirmation.
 A missing binary, invalid configuration, held lock, or
-cleanup failure preserves the installed files. If uninstall fails before
-artifact removal, it restarts the timer only when it was previously active
-and reports any restoration failure.
+cleanup failure preserves the installed files. If uninstall fails or receives HUP, INT, or TERM
+before artifact removal, it restores any persistent or runtime enablement it may have changed
+and restarts a previously active timer. It reports any restoration failure.
 
 With `KIDOBO_ROOT`, uninstall skips host systemd operations and removes the
 runtime files and two managed unit files under the selected root. The flush

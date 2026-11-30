@@ -99,6 +99,16 @@ pub enum AppError {
         source: std::io::Error,
     },
 
+    /// The visible ASN configuration update could not be confirmed durable.
+    #[error("could not confirm durability of config file {path}: {source}. Retry before applying.")]
+    ConfigDurability {
+        /// Configuration path.
+        path: PathBuf,
+        /// Parent-directory synchronization failure.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// The configuration changed after a human reviewed the proposed update.
     #[error("configuration changed after the preview; rerun the command")]
     ConfigurationChanged,

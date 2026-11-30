@@ -38,6 +38,7 @@ impl Fixture {
             &root.path().join("bin/just"),
             r#"#!/bin/bash
 printf '%s\n' "$@" > "$FIXTURE/arguments"
+printf '%s' "$KIDOBO_E2E_RESULTS_DIR" > "$FIXTURE/pane-results"
 echo 'candidate stdout'
 echo 'candidate stderr' >&2
 exit "$(cat "$FIXTURE/result")"
@@ -65,7 +66,7 @@ case "$1" in
         echo active > "$FIXTURE/state"
         shift 6
         set +e
-        "$@"
+        KIDOBO_E2E_RESULTS_DIR="$FIXTURE/stale-server-results" "$@"
         status=$?
         echo "$status" > "$FIXTURE/pane-status"
         if [[ "$(cat "$FIXTURE/remain")" == off ]]; then
@@ -86,7 +87,8 @@ esac
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/e2e-tmux.sh"))
             .args(["--tag", "literal $(false); value"])
             .env("FIXTURE", self.root.path())
-            .env("KIDOBO_E2E_RESULTS_DIR", self.results())
+            .current_dir(self.root.path())
+            .env("KIDOBO_E2E_RESULTS_DIR", "results with spaces")
             .env(
                 "PATH",
                 format!(
@@ -124,6 +126,10 @@ fn finished_launches_release_session_and_preserve_output_and_status() {
             "absent\n"
         );
         let log = fixture.directory("launcher-");
+        assert_eq!(
+            PathBuf::from(read_fixture(fixture.root.path().join("pane-results")).unwrap()),
+            log.parent().unwrap().canonicalize().unwrap()
+        );
         assert_eq!(
             read_fixture(log.join("exit-status")).unwrap(),
             format!("{exit}\n")

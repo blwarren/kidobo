@@ -12,6 +12,7 @@ UNINSTALL_ONLY=0
 VERSION=""
 TARGET_PATH="${INSTALL_DIR}/${BINARY_NAME}"
 STAGED_INSTALL_PATH=""
+UNINSTALL_TIMER_RECOVERY=0
 
 usage() {
     cat <<'EOF'
@@ -255,10 +256,20 @@ remove_path() {
 
     if [[ -e "${target_path}" || -L "${target_path}" ]]; then
         echo "removing ${label}: ${target_path}"
+        if [[ "${UNINSTALL_TIMER_RECOVERY}" == 1 ]]; then
+            if [[ -d "${target_path}" && ! -L "${target_path}" ]]; then
+                # Recursive removal can already be partial when rm first reports an error.
+                disarm_uninstall_timer_recovery
+            else
+                pending_unlink="${target_path}"
+            fi
+        fi
         if run_with_optional_sudo rm -rf -- "${target_path}"; then
+            if [[ "${UNINSTALL_TIMER_RECOVERY}" == 1 ]]; then disarm_uninstall_timer_recovery; fi
             echo "removed ${target_path}"
         else
             echo "failed to remove ${target_path}" >&2
+            if [[ "${UNINSTALL_TIMER_RECOVERY}" == 1 ]]; then abort_host_uninstall 1; fi
             exit 1
         fi
     else
@@ -420,8 +431,9 @@ read_systemd_unit_state() {
     SYSTEMD_UNIT_LOAD=""
     SYSTEMD_UNIT_ACTIVE=""
     SYSTEMD_UNIT_JOB=""
+    SYSTEMD_UNIT_FILE_STATE=""
     if ! output="$(run_with_optional_sudo systemctl show --all \
-        --property=LoadState --property=ActiveState --property=Job "${unit}")"; then
+        --property=LoadState --property=ActiveState --property=Job --property=UnitFileState "${unit}")"; then
         echo "failed to inspect ${unit}; uninstall cannot safely continue" >&2
         return 1
     fi
@@ -431,6 +443,7 @@ read_systemd_unit_state() {
             LoadState) SYSTEMD_UNIT_LOAD="${value}" ;;
             ActiveState) SYSTEMD_UNIT_ACTIVE="${value}" ;;
             Job) SYSTEMD_UNIT_JOB="${value:-0}" ;;
+            UnitFileState) SYSTEMD_UNIT_FILE_STATE="${value}" ;;
         esac
     done <<< "${output}"
     if [[ -z "${SYSTEMD_UNIT_LOAD}" || -z "${SYSTEMD_UNIT_ACTIVE}" ||
@@ -480,10 +493,50 @@ check_offline_timer_enablement() {
 }
 
 restore_uninstall_timer() {
+    local -a enable_args=(enable)
+    case "$2" in
+        enabled|enabled-runtime)
+            if [[ "$2" == enabled-runtime ]]; then enable_args+=(--runtime); fi
+            if ! run_with_optional_sudo systemctl "${enable_args[@]}" kidobo-sync.timer; then
+                echo "failed to restore previous $2 state for kidobo-sync.timer; runtime artifacts were preserved" >&2
+            fi
+            ;;
+    esac
     if [[ "$1" == 1 ]] && ! run_with_optional_sudo systemctl start kidobo-sync.timer; then
         echo "failed to restore previously active kidobo-sync.timer; runtime artifacts were preserved" >&2
+    fi
+}
+
+disarm_uninstall_timer_recovery() {
+    UNINSTALL_TIMER_RECOVERY=0
+    trap - HUP INT TERM
+}
+
+abort_host_uninstall() {
+    trap '' HUP INT TERM
+    # Bash can receive a signal while waiting for rm and run this trap just after unlink.
+    if [[ -z "${pending_unlink}" || -e "${pending_unlink}" || -L "${pending_unlink}" ]]; then
+        restore_uninstall_timer "${timer_was_active}" "${restore_enablement}"
+        echo "uninstall aborted; runtime artifacts were preserved" >&2
+    else
+        echo "uninstall aborted after removing ${pending_unlink}; scheduling was left stopped" >&2
+    fi
+    exit "$1"
+}
+
+stop_uninstall_scheduling() {
+    if [[ "$1" == 1 ]] && ! run_with_optional_sudo systemctl stop kidobo-sync.timer; then
+        echo "uninstall aborted: timer could not be stopped; runtime artifacts were preserved" >&2
         return 1
     fi
+    read_systemd_unit_state kidobo-sync.service || return 1
+    case "${SYSTEMD_UNIT_LOAD}/${SYSTEMD_UNIT_ACTIVE}/${SYSTEMD_UNIT_JOB}" in
+        loaded/inactive/0|loaded/failed/0|not-found/inactive/0) ;;
+        *)
+            echo "uninstall aborted: sync service is active, has a pending job, or its state is uncertain; runtime artifacts were preserved" >&2
+            return 1
+            ;;
+    esac
 }
 
 reload_systemd_best_effort() {
@@ -521,6 +574,9 @@ uninstall_artifacts() {
 
     local timer_was_active=0
     local timer_present=0
+    local timer_file_state=""
+    local restore_enablement=""
+    local pending_unlink=""
     local use_systemd=1
     if host_booted_without_systemd; then
         use_systemd=0
@@ -539,34 +595,40 @@ uninstall_artifacts() {
                 return 1
                 ;;
         esac
-        if [[ "${timer_present}" == 1 ]] && ! run_with_optional_sudo systemctl stop kidobo-sync.timer; then
-            restore_uninstall_timer "${timer_was_active}" || true
-            echo "uninstall aborted: timer could not be stopped; runtime artifacts were preserved" >&2
-            return 1
+        if [[ "${timer_present}" == 1 ]]; then
+            timer_file_state="${SYSTEMD_UNIT_FILE_STATE}"
+            case "${timer_file_state}" in
+                enabled|enabled-runtime|disabled|static) ;;
+                *)
+                    echo "uninstall aborted: timer enablement cannot be safely restored (${timer_file_state:-unknown}); runtime artifacts were preserved" >&2
+                    return 1
+                    ;;
+            esac
+            trap 'abort_host_uninstall 129' HUP
+            trap 'abort_host_uninstall 130' INT
+            trap 'abort_host_uninstall 143' TERM
+            UNINSTALL_TIMER_RECOVERY=1
         fi
-        if ! read_systemd_unit_state kidobo-sync.service; then
-            restore_uninstall_timer "${timer_was_active}" || true
-            return 1
-        fi
-        case "${SYSTEMD_UNIT_LOAD}/${SYSTEMD_UNIT_ACTIVE}/${SYSTEMD_UNIT_JOB}" in
-            loaded/inactive/0|loaded/failed/0|not-found/inactive/0) ;;
-            *)
-                restore_uninstall_timer "${timer_was_active}" || true
-                echo "uninstall aborted: sync service is active, has a pending job, or its state is uncertain; runtime artifacts were preserved" >&2
-                return 1
-                ;;
-        esac
     fi
 
-    if ! run_config_aware_flush; then
-        restore_uninstall_timer "${timer_was_active}" || true
+    local preparation_failed=0
+    if [[ "${use_systemd}" == 1 ]] && ! stop_uninstall_scheduling "${timer_present}"; then
+        preparation_failed=1
+    elif ! run_config_aware_flush; then
         echo "uninstall aborted: config-aware flush failed; runtime artifacts were preserved" >&2
-        return 1
+        preparation_failed=1
+    elif [[ "${timer_file_state}" == enabled || "${timer_file_state}" == enabled-runtime ]]; then
+        # disable can change enablement before returning a failure or receiving a signal.
+        restore_enablement="${timer_file_state}"
+        local -a disable_args=(disable)
+        if [[ "${timer_file_state}" == enabled-runtime ]]; then disable_args+=(--runtime); fi
+        if ! run_with_optional_sudo systemctl "${disable_args[@]}" kidobo-sync.timer; then
+            echo "uninstall aborted: timer could not be disabled; runtime artifacts were preserved" >&2
+            preparation_failed=1
+        fi
     fi
-
-    if [[ "${timer_present}" == 1 ]] && ! run_with_optional_sudo systemctl disable kidobo-sync.timer; then
-        restore_uninstall_timer "${timer_was_active}" || true
-        echo "uninstall aborted: timer could not be disabled; runtime artifacts were preserved" >&2
+    if [[ "${preparation_failed}" == 1 ]]; then
+        if [[ "${UNINSTALL_TIMER_RECOVERY}" == 1 ]]; then abort_host_uninstall 1; fi
         return 1
     fi
     remove_path "${SYSTEMD_TIMER_PATH}" "systemd timer"
@@ -579,6 +641,7 @@ uninstall_artifacts() {
     remove_path "${DATA_DIR}" "data dir"
     remove_path "${CONFIG_DIR}" "config dir"
     remove_path "${TARGET_PATH}" "binary"
+    if [[ "${UNINSTALL_TIMER_RECOVERY}" == 1 ]]; then disarm_uninstall_timer_recovery; fi
 }
 
 main() {

@@ -50,6 +50,10 @@ impl ReleaseFixture {
     where
         F: FnOnce(),
     {
+        self.run_at_gate("KIDOBO_TEST_READY_MARKER", b"y\n", action)
+    }
+
+    fn run_at_gate(&self, marker_variable: &str, input: &[u8], action: impl FnOnce()) -> Output {
         let ready = self
             .repo
             .parent()
@@ -57,7 +61,7 @@ impl ReleaseFixture {
             .join("validation-ready");
         let mut child = self
             .publisher_command()
-            .env("KIDOBO_TEST_READY_MARKER", &ready)
+            .env(marker_variable, &ready)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -67,7 +71,7 @@ impl ReleaseFixture {
         while !ready.exists() {
             assert!(
                 Instant::now() < deadline,
-                "publisher did not reach the final validation gate"
+                "publisher did not reach {marker_variable}"
             );
             thread::sleep(Duration::from_millis(10));
         }
@@ -76,8 +80,8 @@ impl ReleaseFixture {
             .stdin
             .take()
             .expect("publisher stdin")
-            .write_all(b"y\n")
-            .expect("confirm release");
+            .write_all(input)
+            .expect("resume publisher");
         child.wait_with_output().expect("wait for publisher")
     }
 
@@ -729,6 +733,30 @@ fn publisher_retains_recovery_state_after_post_push_failures() {
             );
         }
     }
+}
+
+#[test]
+fn concurrent_publisher_preserves_the_first_publishers_reservation() {
+    let fixture = ReleaseFixture::new();
+    let artifact_root = fixture.artifact_root(RELEASE_TAG);
+    let prior_head = fixture.head();
+    let output = fixture.run_at_gate("KIDOBO_TEST_CI_READY", b"continue\ny\n", || {
+        assert!(artifact_root.is_dir(), "publisher must reserve before CI");
+        let sentinel = artifact_root.join("reservation-owner");
+        fs::write(&sentinel, b"first publisher").unwrap();
+        let competing = fixture.run_publisher("y\n");
+        assert_eq!(competing.status.code(), Some(1), "{competing:?}");
+        assert!(String::from_utf8_lossy(&competing.stderr).contains("preserve it elsewhere"));
+        assert_eq!(
+            read_to_string_with_limit(&sentinel, FIXTURE_LOG_READ_LIMIT),
+            "first publisher"
+        );
+        assert_eq!(fixture.head(), prior_head);
+        assert!(!fixture.tag_exists());
+    });
+    assert_success(&output, "first publisher completes");
+    assert!(artifact_root.join("SHA256SUMS").is_file());
+    assert!(fixture.tag_exists());
 }
 
 #[test]

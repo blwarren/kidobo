@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 
 use crate::limited_io::{
-    AtomicWriteError, read_to_string_with_limit, sync_directory,
+    AtomicWriteError, parent_directory, read_to_string_with_limit, sync_directory,
     write_bytes_atomic_with_publication,
 };
 use kidobo_app::AppError;
@@ -30,11 +30,7 @@ impl BlocklistRepository for FileBlocklistRepository {
     }
 
     fn confirm_durable(&self, path: &Path) -> Result<(), AppError> {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        match sync_directory(parent) {
+        match sync_directory(parent_directory(path)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result.map_err(|source| AppError::BlocklistDurability {
                 path: path.to_path_buf(),
@@ -96,12 +92,30 @@ fn read_contents(path: &Path) -> Result<String, AppError> {
 /// Returns an error when the file cannot be read within its bound or contains an invalid
 /// entry.
 pub fn load_blocklist_networks(path: &Path) -> Result<Vec<CanonicalCidr>, AppError> {
-    read_contents(path)?
+    parsed_networks(&read_contents(path)?)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| map_invalid_blocklist_line(path, error))
+}
+
+pub(crate) fn validate_existing_blocklist(path: &Path) -> io::Result<bool> {
+    let contents = match read_to_string_with_limit(path, BLOCKLIST_READ_LIMIT) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for network in parsed_networks(&contents) {
+        network.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    }
+    Ok(true)
+}
+
+fn parsed_networks(
+    contents: &str,
+) -> impl Iterator<Item = Result<CanonicalCidr, InvalidBlocklistLine>> {
+    contents
         .lines()
         .enumerate()
         .filter_map(|(index, line)| parse_blocklist_entry(line, index + 1).transpose())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| map_invalid_blocklist_line(path, error))
 }
 
 /// Loads the original bytes and indexes the entries for a source edit.

@@ -7,7 +7,10 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 
 use crate::config::CONFIG_READ_LIMIT;
 use crate::config_management::{append_value, retain_array_values};
-use crate::limited_io::{read_to_string_with_limit, write_private_string_atomic_with_limit};
+use crate::limited_io::{
+    AtomicWriteError, parent_directory, read_to_string_with_limit, sync_directory,
+    write_private_string_atomic_with_limit,
+};
 use kidobo_app::AppError;
 use kidobo_core::config::{ConfigError, DEFAULT_ASN_CACHE_STALE_AFTER_SECS};
 
@@ -59,7 +62,12 @@ pub fn update_asn_bans(
 
     let added = after.difference(&before).copied().collect::<Vec<_>>();
     let removed = before.difference(&after).copied().collect::<Vec<_>>();
+    let durability_error = |source| AppError::ConfigDurability {
+        path: config_path.to_path_buf(),
+        source,
+    };
     if added.is_empty() && removed.is_empty() {
+        sync_directory(parent_directory(config_path)).map_err(durability_error)?;
         return Ok(AsnBanUpdateResult::default());
     }
     let values = asn_table.entry("banned").or_insert(value(Array::new()));
@@ -83,9 +91,12 @@ pub fn update_asn_bans(
 
     let rendered = doc.to_string();
     write_private_string_atomic_with_limit(config_path, &rendered, CONFIG_READ_LIMIT).map_err(
-        |err| AppError::ConfigWrite {
-            path: config_path.to_path_buf(),
-            source: err,
+        |error| match error {
+            AtomicWriteError::BeforePublication(source) => AppError::ConfigWrite {
+                path: config_path.to_path_buf(),
+                source,
+            },
+            AtomicWriteError::AfterPublication(source) => durability_error(source),
         },
     )?;
     Ok(AsnBanUpdateResult { added, removed })
@@ -149,6 +160,57 @@ mod tests {
     use super::update_asn_bans;
     use crate::limited_io::read_to_string_with_limit;
     use kidobo_app::AppError;
+
+    #[cfg(unix)]
+    #[test]
+    fn asn_retry_confirms_a_visible_add_or_removal_without_rewriting() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDir::new().expect("tempdir");
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, "[ipset]\nset_name = 'kidobo'\n").expect("initial config");
+        let asns = [64512];
+        for (add, remove) in [(&asns[..], &[][..]), (&[][..], &asns[..])] {
+            let attempt = || update_asn_bans(&path, add, remove);
+            let fail_sync = || {
+                let error = crate::limited_io::directory_sync_test::fail_once_at(
+                    temp.path(),
+                    std::io::Error::from_raw_os_error(nix::libc::EIO),
+                    attempt,
+                )
+                .expect_err("directory synchronization must be confirmed");
+                assert!(
+                    matches!(error, AppError::ConfigDurability { path: failed_path, source }
+                    if failed_path == path && source.raw_os_error() == Some(nix::libc::EIO))
+                );
+            };
+            fail_sync();
+            assert_eq!(
+                crate::config::load_config_from_file(&path)
+                    .expect("visible config")
+                    .asn
+                    .banned,
+                add
+            );
+            let published = path.metadata().expect("published config");
+            let contents = read_to_string_with_limit(&path, super::CONFIG_READ_LIMIT)
+                .expect("published bytes");
+            fail_sync();
+            assert_eq!(
+                attempt().expect("durable retry"),
+                super::AsnBanUpdateResult::default()
+            );
+            let confirmed = path.metadata().expect("confirmed config");
+            assert_eq!(confirmed.ino(), published.ino());
+            assert_eq!(confirmed.mode(), published.mode());
+            assert_eq!(confirmed.mode() & 0o7777, 0o600);
+            assert_eq!(
+                read_to_string_with_limit(&path, super::CONFIG_READ_LIMIT)
+                    .expect("confirmed bytes"),
+                contents
+            );
+        }
+    }
 
     #[test]
     fn asn_table_representations_preserve_unrelated_settings() {

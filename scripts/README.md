@@ -146,8 +146,9 @@ After a failed push response, the publisher reads the remote main, annotated tag
 An exact match allows publication to continue. If it cannot confirm the refs, the publisher stops
 and retains the tag and artifacts. Verify the reported object IDs on the remote before retrying.
 
-A pre-existing `target/release-artifacts/<tag>/` directory is not deleted or overwritten. If it
-belongs to an older pre-push attempt, preserve it by moving it aside before starting again. If
+The publisher reserves `target/release-artifacts/<tag>/` before validation. If another publisher
+is using that directory, wait for it to finish. If the directory belongs to an abandoned
+pre-push attempt, preserve it by moving it aside before starting again. If
 refs were already pushed, use the recovery workflow below instead of retrying publication.
 
 ## Release Recovery

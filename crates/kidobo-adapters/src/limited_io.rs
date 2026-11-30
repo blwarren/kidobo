@@ -123,7 +123,7 @@ pub(crate) enum AtomicWriteError {
 }
 
 impl AtomicWriteError {
-    fn into_io_error(self) -> io::Error {
+    pub(crate) fn into_io_error(self) -> io::Error {
         match self {
             Self::BeforePublication(error) | Self::AfterPublication(error) => error,
         }
@@ -155,15 +155,14 @@ pub(crate) fn write_private_string_atomic_with_limit(
     path: &Path,
     contents: &str,
     max_bytes: usize,
-) -> io::Result<()> {
+) -> Result<(), AtomicWriteError> {
     if contents.len() > max_bytes {
-        return Err(io::Error::new(
+        return Err(AtomicWriteError::BeforePublication(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("file exceeds {max_bytes} byte limit"),
-        ));
+        )));
     }
     write_bytes_atomic_mode(path, contents.as_bytes(), PublicationMode::Replace, true)
-        .map_err(AtomicWriteError::into_io_error)
 }
 
 #[derive(Clone, Copy)]
@@ -178,10 +177,7 @@ fn write_bytes_atomic_mode(
     mode: PublicationMode,
     private: bool,
 ) -> Result<(), AtomicWriteError> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = parent_directory(path);
     let existing_permissions = match mode {
         PublicationMode::CreateNew => None,
         PublicationMode::Replace => match fs::metadata(path) {
@@ -307,6 +303,12 @@ fn temp_write_path(parent: &Path, path: &Path) -> PathBuf {
         ".{file_name}.kidobo-tmp-{}-{counter}",
         process::id()
     ))
+}
+
+pub(crate) fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
@@ -536,6 +538,7 @@ mod tests {
                         super::create_private_string_atomic(&path, "secret")
                     } else {
                         super::write_private_string_atomic_with_limit(&path, "secret", 1024)
+                            .map_err(super::AtomicWriteError::into_io_error)
                     }
                 },
             )

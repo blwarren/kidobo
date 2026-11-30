@@ -93,15 +93,31 @@ impl Fixture {
             else
                 printf 'kidobo\nkidobo-v6\n'
             fi
-        elif [ "$3" = "-terse" ]; then
+        else
+            case "${KIDOBO_TEST_IPSET_HEADER:-modern}:$#:${3:-}" in
+                modern:3:-terse) ;;
+                legacy:3:-terse|malformed:3:-terse|oversized:3:-terse) echo "Unknown option: -terse" >&2; exit 2 ;;
+                denied:3:-terse) echo 'Operation not permitted' >&2; exit 1 ;;
+                legacy:2:|malformed:2:|oversized:2:) ;;
+                *) exit 92 ;;
+            esac
             case "$2" in
                 kidobo) family=inet; count=7 ;;
                 kidobo-v6) family=inet6; count=9 ;;
                 *) exit 91 ;;
             esac
-            printf 'Name: %s\nType: hash:net\nRevision: 7\nHeader: family %s hashsize 64 maxelem 500000 timeout 0\nNumber of entries: %s\n' "$2" "$family" "$count"
-        else
-            exit 92
+            printf 'Name: %s\nType: hash:net\nRevision: 7\nHeader: family %s hashsize 64 maxelem 500000 timeout 0\n' "$2" "$family"
+            if [ "${KIDOBO_TEST_IPSET_HEADER:-}" = malformed ]; then
+                printf 'Members:\nNumber of entries: %s\n' "$count"
+                exit 0
+            fi
+            printf 'Number of entries: %s\n' "$count"
+            if [ "$#" -eq 2 ]; then
+                printf 'Members:\n'
+                if [ "${KIDOBO_TEST_IPSET_HEADER:-}" = oversized ]; then
+                    /usr/bin/head -c 16777217 /dev/zero
+                fi
+            fi
         fi
         ;;
     test)
@@ -426,6 +442,68 @@ fn human_status_omits_boilerplate_and_repeated_unknown_reasons() {
     assert!(!stdout.contains("Saved bans may await sync"), "{stdout}");
     assert!(!stdout.contains("kidobo help;"), "{stdout}");
     assert_eq!(stdout.matches("Next:").count(), 1, "{stdout}");
+}
+
+#[test]
+fn legacy_ipset_reports_family_counts_and_uses_direct_membership_tests() {
+    let fixture = Fixture::new(Some(&config(true)), Some(""), Some("version = 1\n"));
+    let legacy = ("KIDOBO_TEST_IPSET_HEADER", "legacy");
+    let status = fixture.run(&["status", "--format", "json"], &[legacy]);
+    assert_eq!(status.status.code(), Some(0), "{status:?}");
+    let report = json_output(&status);
+    assert_eq!(report["ipv4"]["entries"], 7);
+    assert_eq!(report["ipv6"]["entries"], 9);
+    for (address, set, membership, verdict) in [
+        (IPSET_MEMBERSHIP, "kidobo", "present", "blocked"),
+        ("2001:db8::7", "kidobo-v6", "absent", "not_blocked"),
+    ] {
+        let check = fixture.run(
+            &["check", address, "--format", "json"],
+            &[legacy, ("KIDOBO_TEST_MEMBERSHIP", membership)],
+        );
+        assert_eq!(check.status.code(), Some(0), "{check:?}");
+        let report = json_output(&check);
+        assert_eq!(report["verdict"], verdict);
+        assert_eq!(report["family"]["membership"], membership);
+        let log = fixture.tool_log();
+        assert!(log.contains(&format!("ipset list {set} -terse\nipset list {set}\n")));
+        assert!(
+            log.lines()
+                .any(|line| line == format!("ipset test {set} {address}"))
+        );
+    }
+}
+
+#[test]
+fn ipset_probe_failures_leave_membership_unknown() {
+    for (mode, expect_retry, diagnostic) in [
+        ("denied", false, "Operation not permitted"),
+        ("malformed", true, "lacks an entry count"),
+        ("oversized", true, "byte limit"),
+    ] {
+        let fixture = Fixture::new(Some(&config(false)), Some(""), Some("version = 1\n"));
+        let check = fixture.run(
+            &["check", IPSET_MEMBERSHIP, "--format", "json"],
+            &[("KIDOBO_TEST_IPSET_HEADER", mode)],
+        );
+        assert_eq!(check.status.code(), Some(1), "{check:?}");
+        let report = json_output(&check);
+        assert_eq!(report["verdict"], "unknown");
+        assert_eq!(report["family"]["set_state"], "unknown");
+        assert!(
+            report["family"]["evidence"][0]
+                .as_str()
+                .unwrap()
+                .contains(diagnostic),
+            "{report}"
+        );
+        let log = fixture.tool_log();
+        assert_eq!(
+            log.lines().any(|line| line == "ipset list kidobo"),
+            expect_retry
+        );
+        assert!(!log.contains("ipset test "), "{log}");
+    }
 }
 
 #[test]

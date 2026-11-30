@@ -78,24 +78,13 @@ struct GenerationRepair {
     files: Vec<GenerationFileLimit>,
 }
 
-impl StagedGeneration {
-    pub(crate) fn promote(mut self) -> io::Result<String> {
-        self.promote_with_hook(|_| Ok(()))?;
-        Ok(self.generation_id.clone())
-    }
-
-    fn promote_with_hook<F>(&mut self, mut hook: F) -> io::Result<()>
-    where
-        F: FnMut(CommitStage) -> io::Result<()>,
-    {
-        if let Some(repair) = &self.repair {
-            let destination = self
-                .store_root
-                .join(GENERATIONS_DIRECTORY)
-                .join(&self.generation_id);
-            for member in &repair.files {
+impl GenerationRepair {
+    fn publish(&self, generations_root: &Path, generation_id: &str) -> io::Result<()> {
+        let destination = generations_root.join(generation_id);
+        if destination.try_exists()? {
+            for member in &self.files {
                 let contents = read_bytes_with_limit(
-                    &repair.staging_directory.join(member.name),
+                    &self.staging_directory.join(member.name),
                     member.read_limit,
                 )?;
                 let target = destination.join(member.name);
@@ -108,18 +97,42 @@ impl StagedGeneration {
                 }
             }
             sync_directory(&destination)?;
-            if !generation_contents_match(
-                &GenerationCandidate {
-                    id: self.generation_id.clone(),
-                    directory: destination,
-                },
-                &repair.files,
-            ) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "repaired cache generation failed verification",
-                ));
-            }
+        } else {
+            fs::rename(&self.staging_directory, &destination)?;
+            sync_directory(generations_root)?;
+        }
+        if generation_contents_match(
+            &GenerationCandidate {
+                id: generation_id.to_owned(),
+                directory: destination,
+            },
+            &self.files,
+        ) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "repaired cache generation failed verification",
+            ))
+        }
+    }
+}
+
+impl StagedGeneration {
+    pub(crate) fn promote(mut self) -> io::Result<String> {
+        self.promote_with_hook(|_| Ok(()))?;
+        Ok(self.generation_id.clone())
+    }
+
+    fn promote_with_hook<F>(&mut self, mut hook: F) -> io::Result<()>
+    where
+        F: FnMut(CommitStage) -> io::Result<()>,
+    {
+        if let Some(repair) = &self.repair {
+            repair.publish(
+                &self.store_root.join(GENERATIONS_DIRECTORY),
+                &self.generation_id,
+            )?;
         }
         let manifest = GenerationManifest {
             version: CACHE_SCHEMA_VERSION,
@@ -440,31 +453,33 @@ where
                 read_limit: file.contents.len(),
             })
             .collect::<Vec<_>>();
-        let mut repair = None;
-        let remove_on_drop = if generation_directory.try_exists()? {
-            if generation_contents_match(
+        let selected = generation_candidates(store_root);
+        let exists = generation_directory.try_exists()?;
+        let remove_on_drop =
+            !exists && manifest_excludes_generation(store_root, &selected, &generation_id);
+        let repair = if remove_on_drop {
+            fs::rename(&staging_directory, &generation_directory)?;
+            None
+        } else if exists
+            && generation_contents_match(
                 &GenerationCandidate {
                     id: generation_id.clone(),
                     directory: generation_directory.clone(),
                 },
                 &files,
-            ) {
-                sync_directory(&generation_directory)?;
-                fs::remove_dir_all(&staging_directory)?;
-            } else {
-                repair = Some(GenerationRepair {
-                    staging_directory: staging_directory.clone(),
-                    files,
-                });
-            }
-            false
+            )
+        {
+            sync_directory(&generation_directory)?;
+            fs::remove_dir_all(&staging_directory)?;
+            None
         } else {
-            fs::rename(&staging_directory, &generation_directory)?;
-            true
+            Some(GenerationRepair {
+                staging_directory: staging_directory.clone(),
+                files,
+            })
         };
         sync_directory(&generations_root)?;
         sync_store_ancestors(store_root, cache_root)?;
-        let selected = generation_candidates(store_root);
         let previous = if previous == Some(generation_id.as_str()) {
             selected.get(1).map(|candidate| candidate.id.as_str())
         } else {
@@ -489,6 +504,20 @@ where
         let _cleanup_result = fs::remove_dir_all(&staging_directory);
     }
     write_result
+}
+
+fn manifest_excludes_generation(
+    store_root: &Path,
+    selected: &[GenerationCandidate],
+    id: &str,
+) -> bool {
+    if selected.is_empty() {
+        // An unreadable manifest may already select the missing directory.
+        let manifest = fs::symlink_metadata(store_root.join(MANIFEST_FILE_NAME));
+        matches!(manifest, Err(error) if error.kind() == io::ErrorKind::NotFound)
+    } else {
+        !selected.iter().any(|candidate| candidate.id == id)
+    }
 }
 
 fn create_staging_directory(generations_root: &Path) -> io::Result<PathBuf> {
@@ -619,6 +648,39 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn staging_cannot_expose_a_repair_when_the_manifest_is_unreadable() {
+        let temp = TempDir::new().expect("tempdir");
+        commit(temp.path(), b"selected", None);
+        let selected = generation_candidates(temp.path());
+        let directory = &selected[0].directory;
+        std::fs::remove_dir_all(directory).expect("remove selected directory");
+        let manifest = temp.path().join(super::MANIFEST_FILE_NAME);
+        let saved_manifest = temp.path().join("saved-manifest");
+        std::fs::rename(&manifest, &saved_manifest).expect("save manifest");
+        std::os::unix::fs::symlink(super::MANIFEST_FILE_NAME, &manifest).expect("manifest loop");
+
+        let stage = stage_generation(
+            temp.path(),
+            temp.path(),
+            &[GenerationFile {
+                name: "payload",
+                contents: b"selected",
+            }],
+            None,
+        )
+        .expect("stage");
+        std::fs::rename(saved_manifest, manifest).expect("restore readable manifest");
+        assert_eq!(generation_candidates(temp.path()), selected);
+        assert!(!directory.try_exists().expect("inspect selected directory"));
+        stage.promote().expect("promote repaired selection");
+        assert_eq!(
+            read_bytes_with_limit(&directory.join("payload"), 64).expect("read payload"),
+            b"selected"
+        );
+    }
+
     #[test]
     fn unchanged_refresh_preserves_previous_and_rotation_back_to_previous() {
         let temp = TempDir::new().expect("tempdir");
@@ -691,6 +753,72 @@ mod tests {
             assert_eq!(
                 std::fs::read_dir(temp.path().join(GENERATIONS_DIRECTORY))
                     .expect("generations")
+                    .count(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn missing_selected_directories_are_restored_only_during_promotion() {
+        for (missing_index, contents) in [(0, b"current".as_slice()), (1, b"previous".as_slice())] {
+            let temp = TempDir::new().expect("tempdir");
+            let previous = commit(temp.path(), b"previous", None);
+            commit(temp.path(), b"current", Some(&previous));
+            let selected = generation_candidates(temp.path());
+            let missing = &selected[missing_index];
+            let fallback = &selected[1 - missing_index];
+            let generations = temp.path().join(GENERATIONS_DIRECTORY);
+            std::fs::remove_dir_all(&missing.directory).expect("remove selected directory");
+            let files = [GenerationFile {
+                name: "payload",
+                contents,
+            }];
+            let limits = [GenerationFileLimit {
+                name: "payload",
+                read_limit: 64,
+            }];
+            let stage = || {
+                stage_generation(temp.path(), temp.path(), &files, Some(&fallback.id))
+                    .expect("stage")
+            };
+
+            let abandoned = stage();
+            assert!(
+                !missing
+                    .directory
+                    .try_exists()
+                    .expect("inspect staged repair")
+            );
+            assert!(generation_contents_match(fallback, &limits));
+            drop(abandoned);
+            assert_eq!(
+                std::fs::read_dir(&generations)
+                    .expect("cache contents")
+                    .count(),
+                1
+            );
+
+            let staged = stage();
+            let error = crate::limited_io::directory_sync_test::fail_once_at(
+                &generations,
+                io::Error::from_raw_os_error(nix::libc::EIO),
+                || staged.promote(),
+            )
+            .expect_err("restoring the directory requires syncing its parent");
+            assert_eq!(error.raw_os_error(), Some(nix::libc::EIO));
+            assert_eq!(generation_candidates(temp.path()), selected);
+            assert!(generation_contents_match(missing, &limits));
+            assert!(generation_contents_match(fallback, &limits));
+
+            assert_eq!(stage().promote().expect("retry promotion"), missing.id);
+            assert_eq!(
+                generation_candidates(temp.path()),
+                [missing.clone(), fallback.clone()]
+            );
+            assert_eq!(
+                std::fs::read_dir(&generations)
+                    .expect("cache contents")
                     .count(),
                 2
             );

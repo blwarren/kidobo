@@ -477,7 +477,7 @@ pub(crate) fn is_missing_set_result(result: &CommandResult) -> bool {
             .contains("does not exist")
 }
 
-fn is_unsupported_terse_option_result(result: &CommandResult) -> bool {
+pub(crate) fn is_unsupported_terse_option_result(result: &CommandResult) -> bool {
     let stderr = result.stderr.to_ascii_lowercase();
     stderr.contains("terse")
         && (stderr.contains("unknown")

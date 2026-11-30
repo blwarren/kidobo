@@ -254,6 +254,11 @@ exec "${KIDOBO_TEST_REAL_GIT}" "$@"
 set -euo pipefail
 printf 'just %s\n' "$*" >> "${KIDOBO_TEST_EVENT_LOG}"
 if [[ "$1" == "${KIDOBO_TEST_FAIL_GATE:-}" ]]; then exit 44; fi
+if [[ "$1" == _release-ci-without-e2e && -n "${KIDOBO_TEST_CI_READY:-}" ]]; then
+  : > "${KIDOBO_TEST_CI_READY}"
+  read -r -t 30 resume
+  [[ "$resume" == continue ]]
+fi
 if [[ "$*" == "exercise-release" ]]; then
   binary="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/kidobo"
   mkdir -p "$(dirname "$binary")"

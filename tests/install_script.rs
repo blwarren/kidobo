@@ -227,18 +227,35 @@ set -euo pipefail
 action="$1"
 unit="${@: -1}"
 printf '%s %s\n' "$action" "$unit" >> "$KIDOBO_TEST_EVENTS"
+interrupt_at() {
+    if [[ "${KIDOBO_TEST_INTERRUPT_AT:-}" == "$1" ]]; then
+        kill -s "$KIDOBO_TEST_SIGNAL" "$KIDOBO_TEST_INSTALLER_PID"
+    fi
+}
 case "$action" in
   show)
     if [[ "$unit" == "kidobo-sync.timer" ]]; then
       [[ "${KIDOBO_TEST_TIMER_QUERY_FAIL:-0}" == 0 ]] || exit 1
-      printf 'LoadState=%s\nActiveState=%s\nJob=%s\n' "${KIDOBO_TEST_TIMER_LOAD:-loaded}" "${KIDOBO_TEST_TIMER_ACTIVE:-active}" "${KIDOBO_TEST_TIMER_JOB-}"
+      printf 'LoadState=%s\nActiveState=%s\nJob=%s\nUnitFileState=%s\n' "${KIDOBO_TEST_TIMER_LOAD:-loaded}" "$(<"$KIDOBO_TEST_ROOT/active")" "${KIDOBO_TEST_TIMER_JOB-}" "$(<"$KIDOBO_TEST_ROOT/enablement")"
     else
       [[ "${KIDOBO_TEST_SERVICE_QUERY_FAIL:-0}" == 0 ]] || exit 1
       printf 'LoadState=%s\nActiveState=%s\nJob=%s\n' "${KIDOBO_TEST_SERVICE_LOAD:-loaded}" "${KIDOBO_TEST_SERVICE_ACTIVE:-inactive}" "${KIDOBO_TEST_SERVICE_JOB-}"
     fi ;;
-  stop) exit "${KIDOBO_TEST_STOP_STATUS:-0}" ;;
-  start) exit "${KIDOBO_TEST_START_STATUS:-0}" ;;
-  disable) exit "${KIDOBO_TEST_DISABLE_STATUS:-0}" ;;
+  stop)
+    echo inactive > "$KIDOBO_TEST_ROOT/active"
+    interrupt_at stop
+    exit "${KIDOBO_TEST_STOP_STATUS:-0}" ;;
+  start)
+    [[ "${KIDOBO_TEST_START_STATUS:-0}" == 0 ]] || exit "$KIDOBO_TEST_START_STATUS"
+    echo active > "$KIDOBO_TEST_ROOT/active" ;;
+  disable)
+    echo disabled > "$KIDOBO_TEST_ROOT/enablement"
+    interrupt_at disable
+    exit "${KIDOBO_TEST_DISABLE_STATUS:-0}" ;;
+  enable)
+    [[ "${KIDOBO_TEST_ENABLE_STATUS:-0}" == 0 ]] || exit "$KIDOBO_TEST_ENABLE_STATUS"
+    if [[ "$2" == --runtime ]]; then state=enabled-runtime; else state=enabled; fi
+    echo "$state" > "$KIDOBO_TEST_ROOT/enablement" ;;
   daemon-reload) exit 0 ;;
   *) echo "unexpected systemctl action" >&2; exit 99 ;;
 esac
@@ -246,7 +263,14 @@ esac
         );
         write_executable(
             &fake_bin.join("rm"),
-            "#!/bin/bash\nprintf 'remove\\n' >> \"$KIDOBO_TEST_EVENTS\"\nexec /bin/rm \"$@\"\n",
+            r#"#!/bin/bash
+printf 'remove\n' >> "$KIDOBO_TEST_EVENTS"
+if [[ "${KIDOBO_TEST_FAIL_REMOVE:-}" == "${!#}" ]]; then exit 1; fi
+/bin/rm "$@" || exit 1
+if [[ "${KIDOBO_TEST_SIGNAL_AFTER_REMOVE:-}" == "${!#}" ]]; then
+    kill -TERM "$KIDOBO_TEST_INSTALLER_PID"
+fi
+"#,
         );
         Self {
             temp,
@@ -263,6 +287,9 @@ esac
                 "-c",
                 r#"
 source "$INSTALLER"
+export KIDOBO_TEST_INSTALLER_PID="$BASHPID"
+echo "${KIDOBO_TEST_TIMER_ACTIVE:-active}" > "$KIDOBO_TEST_ROOT/active"
+echo "${KIDOBO_TEST_TIMER_ENABLEMENT-enabled}" > "$KIDOBO_TEST_ROOT/enablement"
 run_with_optional_sudo() { "$@"; }
 sudo() { [[ "$1" == "-n" ]]; shift; "$@"; }
 resolve_uninstall_paths() {
@@ -552,6 +579,10 @@ fn uninstall_rejects_unknown_timer_state_before_stopping_it() {
     for (key, value) in [
         ("KIDOBO_TEST_TIMER_QUERY_FAIL", "1"),
         ("KIDOBO_TEST_TIMER_ACTIVE", "unknown"),
+        ("KIDOBO_TEST_TIMER_ENABLEMENT", ""),
+        ("KIDOBO_TEST_TIMER_ENABLEMENT", "linked"),
+        ("KIDOBO_TEST_TIMER_ENABLEMENT", "linked-runtime"),
+        ("KIDOBO_TEST_TIMER_ENABLEMENT", "unrecognized"),
         ("KIDOBO_TEST_TIMER_JOB", "42"),
     ] {
         let fixture = DefaultUninstallFixture::new();
@@ -563,6 +594,30 @@ fn uninstall_rejects_unknown_timer_state_before_stopping_it() {
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(fixture.events(), ["show kidobo-sync.timer"]);
         fixture.assert_preserved();
+    }
+}
+
+#[test]
+fn uninstall_removes_disabled_and_static_timers_without_changing_enablement() {
+    for state in ["disabled", "static"] {
+        let fixture = DefaultUninstallFixture::new();
+        let output = fixture
+            .command()
+            .env("KIDOBO_TEST_TIMER_ENABLEMENT", state)
+            .output()
+            .expect("uninstall stopped timer");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            read_to_string_with_limit(&fixture.root.join("enablement"), 64).trim(),
+            state
+        );
+        assert!(
+            !fixture
+                .events()
+                .iter()
+                .any(|event| event.starts_with("disable "))
+        );
+        assert!(!fixture.install_dir.join("kidobo").exists());
     }
 }
 
@@ -580,6 +635,7 @@ fn uninstall_restores_active_timer_after_stop_flush_or_disable_failure() {
                 "show kidobo-sync.service",
                 "flush",
                 "disable kidobo-sync.timer",
+                "enable kidobo-sync.timer",
             ],
         ),
     ] {
@@ -592,6 +648,73 @@ fn uninstall_restores_active_timer_after_stop_flush_or_disable_failure() {
         assert_eq!(fixture.events(), expected);
         fixture.assert_preserved();
     }
+}
+
+#[test]
+fn interrupted_uninstall_restores_activity_and_enablement_before_removal() {
+    for (stage, signal, exit, active, enablement) in [
+        ("stop", "INT", 130, "active", "disabled"),
+        ("disable", "TERM", 143, "active", "enabled"),
+        ("disable", "INT", 130, "inactive", "enabled-runtime"),
+        ("stop", "HUP", 129, "active", "static"),
+    ] {
+        let fixture = DefaultUninstallFixture::new();
+        let output = fixture
+            .command()
+            .env("KIDOBO_TEST_INTERRUPT_AT", stage)
+            .env("KIDOBO_TEST_SIGNAL", signal)
+            .env("KIDOBO_TEST_TIMER_ACTIVE", active)
+            .env("KIDOBO_TEST_TIMER_ENABLEMENT", enablement)
+            .output()
+            .expect("uninstall interrupted by fake systemctl");
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        for (file, expected) in [("active", active), ("enablement", enablement)] {
+            assert_eq!(
+                read_to_string_with_limit(&fixture.root.join(file), 64).trim(),
+                expected,
+                "{stage} {signal} {active} {enablement}"
+            );
+        }
+        fixture.assert_preserved();
+    }
+}
+
+#[test]
+fn timer_recovery_ends_on_actual_artifact_removal() {
+    for remove_first_unit in [false, true] {
+        let fixture = DefaultUninstallFixture::new();
+        let timer = fixture.root.join("systemd/system/kidobo-sync.timer");
+        let service = fixture.root.join("systemd/system/kidobo-sync.service");
+        let failed_path = if remove_first_unit {
+            fs::remove_file(&timer).expect("timer installed outside the managed unit directory");
+            &service
+        } else {
+            &timer
+        };
+        let output = fixture
+            .command()
+            .env("KIDOBO_TEST_FAIL_REMOVE", failed_path)
+            .output()
+            .expect("fail first unit removal");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(fixture.events().ends_with(&[
+            "remove".to_string(),
+            "enable kidobo-sync.timer".to_string(),
+            "start kidobo-sync.timer".to_string(),
+        ]));
+        assert!(service.is_file());
+        assert!(fixture.install_dir.join("kidobo").is_file());
+    }
+    let fixture = DefaultUninstallFixture::new();
+    let timer = fixture.root.join("systemd/system/kidobo-sync.timer");
+    let output = fixture
+        .command()
+        .env("KIDOBO_TEST_SIGNAL_AFTER_REMOVE", &timer)
+        .output()
+        .expect("signal after unlinking the timer");
+    assert_eq!(output.status.code(), Some(143));
+    assert!(!timer.exists());
+    assert_eq!(fixture.events().last().map(String::as_str), Some("remove"));
 }
 
 #[test]
@@ -611,6 +734,28 @@ fn uninstall_reports_timer_restoration_failure() {
     assert_eq!(
         fixture.events().last().map(String::as_str),
         Some("start kidobo-sync.timer")
+    );
+    fixture.assert_preserved();
+}
+
+#[test]
+fn interrupted_uninstall_still_restarts_timer_if_reenabling_fails() {
+    let fixture = DefaultUninstallFixture::new();
+    let output = fixture
+        .command()
+        .env("KIDOBO_TEST_INTERRUPT_AT", "disable")
+        .env("KIDOBO_TEST_SIGNAL", "TERM")
+        .env("KIDOBO_TEST_ENABLE_STATUS", "1")
+        .output()
+        .expect("interrupted uninstall");
+    assert_eq!(output.status.code(), Some(143));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("failed to restore previous enabled state for kidobo-sync.timer")
+    );
+    assert_eq!(
+        read_to_string_with_limit(&fixture.root.join("active"), 64).trim(),
+        "active"
     );
     fixture.assert_preserved();
 }

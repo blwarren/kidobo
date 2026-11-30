@@ -30,7 +30,7 @@ fi
 
 log_directory="$(mktemp -d "${results}/launcher-XXXXXXXX")"
 printf -v log_assignment 'log_directory=%q' "$log_directory"
-printf -v run_command '%q ' just --justfile "${repository}/Justfile" _e2e "$@"
+printf -v run_command '%q ' env "KIDOBO_E2E_RESULTS_DIR=${results}" just --justfile "${repository}/Justfile" _e2e "$@"
 printf -v pane_command '%s\n' \
     "$log_assignment" \
     'trap '\''result=$?; printf "%s\n" "$result" > "$log_directory/exit-status"'\'' EXIT' \

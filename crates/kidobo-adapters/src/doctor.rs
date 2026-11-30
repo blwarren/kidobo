@@ -38,6 +38,10 @@ impl<E: CommandExecutor> DoctorProbe for SystemDoctorProbe<SudoCommandRunner<E>>
         path.try_exists()
     }
 
+    fn validate_existing_blocklist(&self, path: &Path) -> std::io::Result<bool> {
+        crate::blocklist_file::validate_existing_blocklist(path)
+    }
+
     fn cache_readiness(
         &self,
         path: &Path,

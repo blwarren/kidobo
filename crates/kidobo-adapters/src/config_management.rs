@@ -128,7 +128,7 @@ impl ConfigurationWriter for FileConfigurationManager {
                 write_private_string_atomic_with_limit(path, contents, CONFIG_READ_LIMIT).map_err(
                     |source| AppError::ConfigWrite {
                         path: path.to_path_buf(),
-                        source,
+                        source: source.into_io_error(),
                     },
                 )
             }

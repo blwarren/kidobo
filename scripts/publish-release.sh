@@ -194,6 +194,15 @@ if [[ -n "$(git status --porcelain)" ]]; then
     echo "publish-release requires a clean worktree" >&2
     exit 1
 fi
+mkdir -p -- "${artifact_root%/*}"
+if ! mkdir -- "${artifact_root}"; then
+    if [[ -e "${artifact_root}" || -L "${artifact_root}" ]]; then
+        echo "release artifact directory already exists: ${artifact_root}" >&2
+        echo "Wait for any active publisher to finish. For an abandoned pre-push attempt, preserve it elsewhere before retrying." >&2
+    fi
+    exit 1
+fi
+artifacts_created=true
 if [[ "$(git branch --show-current)" != "main" ]]; then
     echo "[release] switching to main"
     git switch main
@@ -218,10 +227,6 @@ if [[ -n "$(git ls-remote --tags origin "refs/tags/${release_tag}")" ]]; then
 fi
 if gh release view "${release_tag}" --repo "${github_repo}" >/dev/null 2>&1; then
     echo "GitHub release already exists: ${release_tag}" >&2
-    exit 1
-fi
-if [[ -e "${artifact_root}" ]]; then
-    echo "release artifact directory already exists: ${artifact_root}; preserve it elsewhere before starting a fresh release" >&2
     exit 1
 fi
 release_date="$(date -u +%F)"
@@ -310,8 +315,6 @@ if [[ "$(git write-tree)" != "${validated_tree}" ]] || ! git diff --quiet || [[ 
 fi
 
 echo "[release] packaging locally built artifacts"
-mkdir -p "${artifact_root}"
-artifacts_created=true
 ./scripts/package-release.sh "${candidate_binary}" "${release_tag}" "${artifact_root}"
 install -m 0644 "${release_notes_path}" "${release_notes_copy}"
 

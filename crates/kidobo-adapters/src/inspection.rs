@@ -20,6 +20,7 @@ use crate::blocklist_file::load_blocklist_networks;
 use crate::command_runner::{
     CommandExecutor, CommandRequest, CommandResult, SystemCommandExecutor,
 };
+use crate::ipset::is_unsupported_terse_option_result;
 use crate::iptables::{
     ChainAction, FirewallFamily, KIDOBO_CHAIN_NAME, KIDOBO_STAGING_CHAIN_NAME,
     is_supported_managed_reference, managed_block_rule, matches_reply_exemption,
@@ -157,13 +158,25 @@ impl<E: CommandExecutor> SystemLiveProbe<E> {
         if cancellation.is_cancelled() {
             return SetSnapshot::unknown("Inspection interrupted before managed-set header probe");
         }
-        let result = match self.run("ipset", &["list", &spec.set_name, "-terse"]) {
-            Ok(result) if result.status.success() => result,
-            Ok(result) => {
-                return SetSnapshot::unknown(probe_failure("ipset header inspection", &result));
-            }
+        let mut result = match self.run("ipset", &["list", &spec.set_name, "-terse"]) {
+            Ok(result) => result,
             Err(reason) => return SetSnapshot::unknown(reason),
         };
+        if !result.status.success() && is_unsupported_terse_option_result(&result) {
+            if cancellation.is_cancelled() {
+                return SetSnapshot::unknown("Inspection interrupted before managed-set listing");
+            }
+            result = match self.run("ipset", &["list", &spec.set_name]) {
+                Ok(result) => result,
+                Err(reason) => return SetSnapshot::unknown(reason),
+            };
+            if let Some(end) = result.stdout.find("\nMembers:") {
+                result.stdout.truncate(end);
+            }
+        }
+        if !result.status.success() {
+            return SetSnapshot::unknown(probe_failure("ipset header inspection", &result));
+        }
         parse_set_header(spec, &result.stdout)
     }
 

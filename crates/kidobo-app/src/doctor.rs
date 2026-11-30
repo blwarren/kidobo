@@ -96,6 +96,13 @@ pub trait DoctorProbe {
     /// Returns the filesystem failure when existence cannot be determined.
     fn path_exists(&self, path: &Path) -> std::io::Result<bool>;
 
+    /// Returns whether a valid local blocklist exists, using sync's line and size rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unreadable, oversized, or malformed blocklists.
+    fn validate_existing_blocklist(&self, path: &Path) -> std::io::Result<bool>;
+
     /// Inspects whether a cache directory exists or could plausibly be created.
     ///
     /// # Errors
@@ -290,7 +297,7 @@ fn push_path_checks(
     checks.push(file_check(
         "file_blocklist",
         &paths.blocklist_file,
-        probe.path_exists(&paths.blocklist_file),
+        probe.validate_existing_blocklist(&paths.blocklist_file),
     ));
     let temporary_bans_path = paths.temporary_bans_file();
     checks.push(match temporary_bans.load(&temporary_bans_path) {
@@ -511,6 +518,10 @@ mod tests {
         }
 
         fn path_exists(&self, _path: &Path) -> std::io::Result<bool> {
+            Ok(true)
+        }
+
+        fn validate_existing_blocklist(&self, _path: &Path) -> std::io::Result<bool> {
             Ok(true)
         }
 
