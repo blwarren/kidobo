@@ -5,6 +5,7 @@ use super::{
 };
 use serde_json::{Value, json};
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -29,6 +30,7 @@ pub(super) fn execute(
     config: &Config,
     run_id: &str,
     targets: &[&Distro],
+    admitted_parallelism: NonZeroUsize,
     tag: &str,
     published: bool,
     archive: Option<&Path>,
@@ -39,6 +41,7 @@ pub(super) fn execute(
         config,
         run_id,
         targets,
+        admitted_parallelism,
         tag,
         published,
         archive,
@@ -96,6 +99,7 @@ fn execute_inner(
     config: &Config,
     run_id: &str,
     targets: &[&Distro],
+    admitted_parallelism: NonZeroUsize,
     tag: &str,
     published: bool,
     archive: Option<&Path>,
@@ -123,18 +127,13 @@ fn execute_inner(
             .map(|t| &t.id)
             .collect::<Vec<_>>()
     );
-    let parallelism = runner.report.document["effective_parallelism"]
-        .as_u64()
-        .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or(config.max_parallel_vms)
-        .clamp(1, 2);
     let mut owned = Owned {
         owner: OWNER.into(),
         project: config.project.clone(),
         instances: vec![],
     };
     save_owned(runner, &owned)?;
-    for chunk in targets.chunks(parallelism) {
+    for chunk in targets.chunks(admitted_parallelism.get()) {
         if runner.cancelled.load(Ordering::Relaxed) {
             break;
         }

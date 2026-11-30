@@ -496,7 +496,6 @@ pub fn apply(
             changed_fields: Vec::new(),
         });
     }
-    Config::from_toml_str(&preview.candidate)?;
     dependencies.cancellation.check()?;
     let mode = if preview.creates_file() {
         ConfigurationWriteMode::CreateNew

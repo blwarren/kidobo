@@ -7,15 +7,13 @@ use crate::cli::presentation::{Presentation, Status, redact_urls};
 use crate::error::KidoboError;
 use kidobo_adapters::config::FileConfigRepository;
 use kidobo_adapters::inspection::{SystemLiveProbe, SystemSavedBanCountReader};
-use kidobo_adapters::lookup_sources::build_offline_lookup_registry;
 use kidobo_adapters::path::{SystemPathResolver, path_resolution_input_from_process};
-use kidobo_adapters::target_file::LookupTargetFileReader;
-use kidobo_adapters::temporary_bans::{FileTemporaryBanRepository, SystemClock};
+use kidobo_adapters::temporary_bans::SystemClock;
 use kidobo_app::inspection::{
     self, CheckDependencies, CheckRequest, CheckVerdict, FamilyInspection, OfflineMatch,
     StatusDependencies, Verification,
 };
-use kidobo_app::lookup::{self, LookupDependencies, LookupInput, LookupRequest};
+use kidobo_app::lookup::LookupInput;
 
 pub fn status(format: ReportFormat, io: &mut CliIo<'_>) -> Result<(), KidoboError> {
     let mut report = inspection::status(
@@ -291,29 +289,14 @@ fn render_check(report: &inspection::CheckReport, io: &mut CliIo<'_>) -> Result<
 
 fn offline_evidence(ip: IpAddr) -> Result<(Vec<OfflineMatch>, Vec<String>), KidoboError> {
     let mut matches = Vec::new();
-    let sources = build_offline_lookup_registry()?;
-    let outcome = lookup::execute(
-        &LookupRequest {
-            paths: path_resolution_input_from_process(None),
-            input: LookupInput::Single(ip.to_string()),
-        },
-        &LookupDependencies {
-            cancellation: &super::interrupt::SigintCancellation,
-            paths: &SystemPathResolver,
-            configs: &FileConfigRepository,
-            target_files: &LookupTargetFileReader,
-            sources: &sources,
-            clock: &SystemClock,
-            temporary_bans: &FileTemporaryBanRepository,
-        },
-        |_, entries| {
+    let outcome =
+        super::lookup::execute_offline(LookupInput::Single(ip.to_string()), |_, entries| {
             matches.extend(entries.iter().map(|entry| OfflineMatch {
                 source: entry.source_label.to_string(),
                 entry: entry.source_line.clone(),
             }));
-            Ok::<(), KidoboError>(())
-        },
-    )?;
+            Ok(())
+        })?;
     Ok((
         matches,
         outcome

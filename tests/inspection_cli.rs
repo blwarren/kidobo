@@ -333,6 +333,32 @@ fn check_verifies_membership_and_keeps_offline_matches_separate() {
 }
 
 #[test]
+fn check_keeps_verified_verdict_when_saved_source_evidence_fails() {
+    let fixture = Fixture::new(
+        Some(&config(true)),
+        Some("203.0.113.7\ninvalid-entry\n"),
+        Some("version = 1\n"),
+    );
+
+    let output = fixture.run(&["check", IPSET_MEMBERSHIP, "--format", "json"], &[]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = json_output(&output);
+    assert_eq!(report["verdict"], "blocked");
+    assert_eq!(report["family"]["membership"], "present");
+    assert_eq!(report["offline_matches"], serde_json::json!([]));
+    let offline_notices = report["offline_notices"]
+        .as_array()
+        .expect("offline notices");
+    assert_eq!(offline_notices.len(), 1);
+    let notice = offline_notices[0].as_str().expect("offline notice text");
+    assert!(
+        notice.starts_with("Offline evidence unavailable: "),
+        "{notice}"
+    );
+    assert!(notice.contains("invalid-entry"), "{notice}");
+}
+
+#[test]
 fn human_check_reports_one_verdict_one_live_summary_and_source_matches() {
     let fixture = Fixture::new(
         Some(&config(true)),

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Reduce peak memory use for large `lookup --file` batches and avoid formatting undisplayed rows
+  when listing saved bans.
+
 ### Fixed
 
 - Restore the timer's prior active and enabled state when host uninstall fails or is interrupted

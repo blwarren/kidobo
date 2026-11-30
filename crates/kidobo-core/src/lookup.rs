@@ -1,5 +1,6 @@
 //! Offline lookup of operator targets against canonical source entries.
 
+use std::cell::LazyCell;
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -154,59 +155,18 @@ fn same_source_entry(a: &LookupSourceEntry, b: &LookupSourceEntry) -> bool {
     a.source_label == b.source_label && a.source_line == b.source_line && a.cidr == b.cidr
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PreparedTarget<'a> {
-    raw: &'a str,
-    parsed: CanonicalCidr,
-}
-
-fn prepare_targets<S: AsRef<str>>(targets: &[S]) -> (Vec<PreparedTarget<'_>>, Vec<String>) {
-    let mut prepared = Vec::with_capacity(targets.len());
-    let mut invalid_targets = Vec::<&str>::new();
-
-    for target in targets {
-        let raw = target.as_ref();
-        match parse_target_strict(raw) {
-            Ok(parsed) => prepared.push(PreparedTarget { raw, parsed }),
-            Err(_) => invalid_targets.push(raw),
-        }
-    }
-
-    prepared.sort_unstable_by_key(|target| target.raw);
-    prepared.dedup_by(|left, right| left.raw == right.raw);
-
-    invalid_targets.sort_unstable();
-    invalid_targets.dedup();
-
-    (
-        prepared,
-        invalid_targets.into_iter().map(str::to_string).collect(),
-    )
-}
-
-fn target_matches<'a>(
-    target: PreparedTarget<'_>,
+fn target_matches<'a, T: Copy + Ord + Default>(
     sources: &'a [LookupSourceEntry],
-    v4_index: &IntervalIndex<u32>,
-    v6_index: &IntervalIndex<u128>,
+    index: &IntervalIndex<T>,
+    start: T,
+    end: T,
 ) -> Vec<&'a LookupSourceEntry> {
     let mut matched_sources = Vec::new();
-    let mut emit = |source_idx| {
+    index.visit_overlaps(start, end, |source_idx| {
         if let Some(source) = sources.get(source_idx) {
             matched_sources.push(source);
         }
-    };
-
-    match target.parsed {
-        CanonicalCidr::V4(cidr) => {
-            let interval = ipv4_to_interval(cidr);
-            v4_index.visit_overlaps(interval.start, interval.end, &mut emit);
-        }
-        CanonicalCidr::V6(cidr) => {
-            let interval = ipv6_to_interval(cidr);
-            v6_index.visit_overlaps(interval.start, interval.end, emit);
-        }
-    }
+    });
 
     matched_sources.sort_unstable_by(|left, right| compare_source_entries(left, right));
     matched_sources.dedup_by(|left, right| same_source_entry(left, right));
@@ -251,37 +211,64 @@ where
     S: AsRef<str>,
     F: FnMut(&str, &[&LookupSourceEntry]) -> Result<(), E>,
 {
-    let v4_index = IntervalIndex::new(sources.iter().enumerate().filter_map(
-        |(source_idx, source)| {
-            let CanonicalCidr::V4(cidr) = source.cidr else {
-                return None;
-            };
-            let interval = ipv4_to_interval(cidr);
-            Some(IndexedSource {
-                start: interval.start,
-                end: interval.end,
-                source_idx,
-            })
-        },
-    ));
-    let v6_index = IntervalIndex::new(sources.iter().enumerate().filter_map(
-        |(source_idx, source)| {
-            let CanonicalCidr::V6(cidr) = source.cidr else {
-                return None;
-            };
-            let interval = ipv6_to_interval(cidr);
-            Some(IndexedSource {
-                start: interval.start,
-                end: interval.end,
-                source_idx,
-            })
-        },
-    ));
-    let (prepared_targets, invalid_targets) = prepare_targets(targets);
+    let v4_index = LazyCell::new(|| {
+        IntervalIndex::new(
+            sources
+                .iter()
+                .enumerate()
+                .filter_map(|(source_idx, source)| {
+                    let CanonicalCidr::V4(cidr) = source.cidr else {
+                        return None;
+                    };
+                    let interval = ipv4_to_interval(cidr);
+                    Some(IndexedSource {
+                        start: interval.start,
+                        end: interval.end,
+                        source_idx,
+                    })
+                }),
+        )
+    });
+    let v6_index = LazyCell::new(|| {
+        IntervalIndex::new(
+            sources
+                .iter()
+                .enumerate()
+                .filter_map(|(source_idx, source)| {
+                    let CanonicalCidr::V6(cidr) = source.cidr else {
+                        return None;
+                    };
+                    let interval = ipv6_to_interval(cidr);
+                    Some(IndexedSource {
+                        start: interval.start,
+                        end: interval.end,
+                        source_idx,
+                    })
+                }),
+        )
+    });
 
-    for target in prepared_targets {
-        let matched_sources = target_matches(target, sources, &v4_index, &v6_index);
-        emit(target.raw, &matched_sources)?;
+    let mut raw_targets = targets.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+    raw_targets.sort_unstable();
+    raw_targets.dedup();
+
+    let mut invalid_targets = Vec::new();
+    for raw in raw_targets {
+        let matched_sources = match parse_target_strict(raw) {
+            Ok(CanonicalCidr::V4(cidr)) => {
+                let interval = ipv4_to_interval(cidr);
+                target_matches(sources, &v4_index, interval.start, interval.end)
+            }
+            Ok(CanonicalCidr::V6(cidr)) => {
+                let interval = ipv6_to_interval(cidr);
+                target_matches(sources, &v6_index, interval.start, interval.end)
+            }
+            Err(_) => {
+                invalid_targets.push(raw.to_string());
+                continue;
+            }
+        };
+        emit(raw, &matched_sources)?;
     }
 
     Ok(invalid_targets)

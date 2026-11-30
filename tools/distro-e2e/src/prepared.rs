@@ -1,5 +1,5 @@
 //! Fresh guest preparation through ordinary distro tools and bounded readiness checks.
-use super::{Config, Distro, OWNER, Result, Runner, read_text, strings};
+use super::{Config, Distro, OWNER, Result, Runner, contract, read_text, strings};
 use serde_json::{Value, json};
 use std::fs;
 use std::time::Instant;
@@ -124,18 +124,34 @@ fn readiness_seconds(runner: &Runner, deadline: Instant) -> Result<u64> {
     Ok(remaining.as_secs().clamp(1, 15))
 }
 
+fn provision_phase(
+    runner: &mut Runner,
+    vm: &str,
+    phase: &str,
+    extra_args: &[String],
+    seconds: u64,
+) -> Result<String> {
+    let mut args = strings(&["bash", "/opt/kidobo-e2e/provision.sh", phase]);
+    args.extend_from_slice(extra_args);
+    runner.guest_with_checks(
+        vm,
+        &args,
+        seconds,
+        Some(contract::Selection {
+            profile: "preparation",
+            phase,
+        }),
+    )
+}
+
 fn readiness_probe(
     runner: &mut Runner,
     vm: &str,
-    mode: &str,
+    phase: &str,
     deadline: Instant,
 ) -> Result<Option<String>> {
     let seconds = readiness_seconds(runner, deadline)?;
-    match runner.guest(
-        vm,
-        &strings(&["bash", "/opt/kidobo-e2e/provision.sh", mode]),
-        seconds,
-    ) {
+    match provision_phase(runner, vm, phase, &[], seconds) {
         Ok(value) => {
             readiness_seconds(runner, deadline)?;
             Ok(Some(value))
@@ -320,11 +336,7 @@ fn create_fresh_vm(
         )?;
     }
     if target.vendor_image.is_some() {
-        runner.guest(
-            vm,
-            &strings(&["bash", "/opt/kidobo-e2e/provision.sh", "--check-bootstrap"]),
-            30,
-        )?;
+        provision_phase(runner, vm, "--check-bootstrap", &[], 30)?;
     }
     Ok((source_fp, warnings))
 }
@@ -332,15 +344,9 @@ fn create_fresh_vm(
 fn prepare_guest(runner: &mut Runner, config: &Config, target: &Distro, vm: &str) -> Result<Value> {
     let (source_fp, mut warnings) = create_fresh_vm(runner, config, target, vm)?;
     runner.stage(&format!("{} | provisioning", target.id))?;
-    let mut args = strings(&[
-        "bash",
-        "/opt/kidobo-e2e/provision.sh",
-        "--prepare",
-        &target.family,
-        &target.selinux,
-    ]);
-    args.extend(target.packages.clone());
-    runner.guest(vm, &args, 4800)?;
+    let mut args = strings(&[&target.family, &target.selinux]);
+    args.extend_from_slice(&target.packages);
+    provision_phase(runner, vm, "--prepare", &args, 4800)?;
     runner.stage(&format!("{} | pre-reboot evidence", target.id))?;
     if let Some(warning) =
         crate::diagnostics::pre_reboot(runner, vm, &runner.evidence().join(&target.id))?
@@ -364,17 +370,9 @@ fn prepare_guest(runner: &mut Runner, config: &Config, target: &Distro, vm: &str
         std::time::Duration::from_secs(if relabel.trim() == "1" { 900 } else { 300 }),
         std::time::Duration::from_secs(2),
     )?;
-    runner.guest(
-        vm,
-        &strings(&["bash", "/opt/kidobo-e2e/provision.sh", "--check-kernel"]),
-        60,
-    )?;
+    provision_phase(runner, vm, "--check-kernel", &[], 60)?;
     runner.stage(&format!("{} | environment validation", target.id))?;
-    runner.guest(
-        vm,
-        &strings(&["bash", "/opt/kidobo-e2e/provision.sh", "--validate"]),
-        60,
-    )?;
+    provision_phase(runner, vm, "--validate", &[], 60)?;
     let preparation: Value = serde_json::from_str(&runner.guest(
         vm,
         &strings(&["cat", "/opt/kidobo-e2e/prepared/environment.json"]),

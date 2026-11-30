@@ -173,6 +173,15 @@ impl Runner {
         self.dir.join(".evidence")
     }
     fn command(&mut self, program: &str, args: &[String], seconds: u64) -> Result<String> {
+        self.command_with_checks(program, args, seconds, None)
+    }
+    fn command_with_checks(
+        &mut self,
+        program: &str,
+        args: &[String],
+        seconds: u64,
+        checks: Option<contract::Selection<'_>>,
+    ) -> Result<String> {
         let id = self.report.next_command_id();
         let line = self.report.emit(&format!(
             "[{} | command {id}] START {} {} (timeout {seconds}s)",
@@ -222,10 +231,11 @@ impl Runner {
             },
         )?;
         if error.is_none()
+            && let Some(checks) = checks
             && let Err(failure) = contract::validate(
                 &self.report.document,
                 id,
-                args,
+                checks,
                 &self.evidence().join("inputs/checks.json"),
             )
         {
@@ -306,6 +316,14 @@ impl Runner {
         })
     }
     fn incus(&mut self, args: &[String], seconds: u64) -> Result<String> {
+        self.incus_with_checks(args, seconds, None)
+    }
+    fn incus_with_checks(
+        &mut self,
+        args: &[String],
+        seconds: u64,
+        checks: Option<contract::Selection<'_>>,
+    ) -> Result<String> {
         // Raw API queries carry project scope in their URL and reject --project.
         let mut full = if args.first().is_some_and(|arg| arg == "query") {
             Vec::new()
@@ -314,7 +332,7 @@ impl Runner {
         };
         full.extend_from_slice(args);
         let program = self.incus_program.to_string_lossy().into_owned();
-        self.command(&program, &full, seconds)
+        self.command_with_checks(&program, &full, seconds, checks)
     }
     fn verify(&mut self, vm: &str) -> Result<()> {
         let output = self.incus(&strings(&["list", vm, "--format=json"]), 30)?;
@@ -392,10 +410,19 @@ impl Runner {
         Ok(())
     }
     fn guest(&mut self, vm: &str, args: &[String], seconds: u64) -> Result<String> {
+        self.guest_with_checks(vm, args, seconds, None)
+    }
+    fn guest_with_checks(
+        &mut self,
+        vm: &str,
+        args: &[String],
+        seconds: u64,
+        checks: Option<contract::Selection<'_>>,
+    ) -> Result<String> {
         self.verify(vm)?;
         let mut full = strings(&["exec", vm, "--mode=non-interactive", "--"]);
         full.extend_from_slice(args);
-        self.incus(&full, seconds)
+        self.incus_with_checks(&full, seconds, checks)
     }
     fn ready(&mut self, vm: &str) -> Result<()> {
         self.ready_with_timeout(vm, 300)
@@ -762,6 +789,25 @@ fn prerequisites(
     Ok(())
 }
 
+fn lifecycle_phase(
+    runner: &mut Runner,
+    vm: &str,
+    phase: &str,
+    tag: &str,
+    mode: &str,
+) -> Result<()> {
+    runner.guest_with_checks(
+        vm,
+        &strings(&["bash", "/opt/kidobo-e2e/lifecycle.sh", phase, tag, mode]),
+        600,
+        Some(contract::Selection {
+            profile: mode,
+            phase,
+        }),
+    )?;
+    Ok(())
+}
+
 fn application(
     runner: &mut Runner,
     vm: &str,
@@ -774,42 +820,19 @@ fn application(
         distro.id
     ))?;
     let mode = if published { "published" } else { "candidate" };
-    runner.guest(
-        vm,
-        &strings(&["bash", "/opt/kidobo-e2e/lifecycle.sh", "start", tag, mode]),
-        600,
-    )?;
+    lifecycle_phase(runner, vm, "start", tag, mode)?;
     if !published {
         runner.stage(&format!(
             "{} | application reboot and timer recovery",
             distro.id
         ))?;
         runner.reboot(vm)?;
-        runner.guest(
-            vm,
-            &strings(&[
-                "bash",
-                "/opt/kidobo-e2e/lifecycle.sh",
-                "after-reboot",
-                tag,
-                mode,
-            ]),
-            600,
-        )?;
+        lifecycle_phase(runner, vm, "after-reboot", tag, mode)?;
         runner.stage(&format!("{} | upgrade and preservation", distro.id))?;
-        runner.guest(
-            vm,
-            &strings(&["bash", "/opt/kidobo-e2e/lifecycle.sh", "upgrade", tag, mode]),
-            600,
-        )?;
+        lifecycle_phase(runner, vm, "upgrade", tag, mode)?;
     }
     runner.stage(&format!("{} | flush and uninstall", distro.id))?;
-    runner.guest(
-        vm,
-        &strings(&["bash", "/opt/kidobo-e2e/lifecycle.sh", "finish", tag, mode]),
-        600,
-    )?;
-    Ok(())
+    lifecycle_phase(runner, vm, "finish", tag, mode)
 }
 fn clean_after_run(
     dir: PathBuf,
@@ -1183,8 +1206,7 @@ fn execute(cli: Cli, config: &Config, run_id: &str, runner: &mut Runner) -> Resu
                 verify_baseline(runner, &baseline)?;
             }
             let _operation_lock = coordination::lock(runner)?;
-            let parallelism = coordination::preflight(runner, config)?;
-            runner.report.document["effective_parallelism"] = json!(parallelism);
+            let admitted_parallelism = coordination::preflight(runner, config)?;
             let targets = selected_targets(config, distro.as_deref(), required_only);
             if targets.is_empty() {
                 return Err("no matching distros".into());
@@ -1198,6 +1220,7 @@ fn execute(cli: Cli, config: &Config, run_id: &str, runner: &mut Runner) -> Resu
                 config,
                 run_id,
                 &targets,
+                admitted_parallelism,
                 &tag,
                 published,
                 test_archive.as_deref(),

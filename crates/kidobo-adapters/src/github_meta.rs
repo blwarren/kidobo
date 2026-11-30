@@ -10,10 +10,12 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::cache_generation::{
-    GenerationFile, GenerationFileLimit, StagedGeneration, generation_candidates,
-    generation_contents_match, prepare_online_generations, stage_generation,
+    GenerationCandidate, GenerationFile, GenerationFileLimit, StagedGeneration,
+    generation_candidates, prepare_online_generations, read_verified_generation, stage_generation,
 };
-use crate::cached_fetch::{read_optional_json_lossy, read_validated_bytes_lossy};
+use crate::cached_fetch::{
+    cache_hash_matches, parse_json_lossy, read_optional_json_lossy, read_validated_bytes_lossy,
+};
 use crate::hash::sha256_hex;
 use crate::http_client::{HttpClient, HttpResponse, max_http_body_bytes};
 use crate::http_fetch::{
@@ -154,7 +156,7 @@ struct CachePaths {
     cache_root: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct GithubMetaCache {
     networks: Option<Vec<CanonicalCidr>>,
     meta: Option<GithubMetaCacheMetadata>,
@@ -379,45 +381,17 @@ fn read_github_meta_cache(
 ) -> GithubMetaCache {
     let mut selected: Option<GithubMetaCache> = None;
     for candidate in generation_candidates(&paths.generation_store) {
-        if !generation_contents_match(
-            &candidate,
-            &[
-                GenerationFileLimit {
-                    name: GENERATION_RAW_FILE,
-                    read_limit: GITHUB_META_CACHE_READ_LIMIT,
-                },
-                GenerationFileLimit {
-                    name: GENERATION_META_FILE,
-                    read_limit: GITHUB_META_META_READ_LIMIT,
-                },
-                GenerationFileLimit {
-                    name: GENERATION_CATEGORY_FILE,
-                    read_limit: GITHUB_META_CATEGORY_READ_LIMIT,
-                },
-            ],
-        ) {
+        let Some(cache) = read_github_meta_generation(candidate, selection, github_meta_url) else {
             continue;
-        }
-        let generation_paths = CachePaths {
-            raw: candidate.directory.join(GENERATION_RAW_FILE),
-            metadata: candidate.directory.join(GENERATION_META_FILE),
-            category_sidecar: candidate.directory.join(GENERATION_CATEGORY_FILE),
-            generation_store: paths.generation_store.clone(),
-            cache_root: paths.cache_root.clone(),
         };
-        let mut cache =
-            read_github_meta_cache_files(&generation_paths, selection, github_meta_url, true);
-        if cache.networks.is_some() {
-            if let Some(primary) = &mut selected {
-                primary.previous.extend(cache.into_fallback_results());
-            } else {
-                cache.generation_id = Some(candidate.id);
-                selected = Some(cache);
-            }
+        if let Some(primary) = &mut selected {
+            primary.previous.extend(cache.into_fallback_results());
+        } else {
+            selected = Some(cache);
         }
     }
 
-    let legacy = read_github_meta_cache_files(paths, selection, github_meta_url, false);
+    let legacy = read_legacy_github_meta_cache(paths, selection, github_meta_url);
     if let Some(mut primary) = selected {
         primary.previous.extend(legacy.into_fallback_results());
         primary
@@ -426,75 +400,114 @@ fn read_github_meta_cache(
     }
 }
 
-fn read_github_meta_cache_files(
+fn read_github_meta_generation(
+    candidate: GenerationCandidate,
+    selection: &CategorySelection,
+    github_meta_url: &str,
+) -> Option<GithubMetaCache> {
+    let [raw, metadata_bytes, sidecar_bytes]: [Vec<u8>; 3] = read_verified_generation(
+        &candidate,
+        &[
+            GenerationFileLimit {
+                name: GENERATION_RAW_FILE,
+                read_limit: GITHUB_META_CACHE_READ_LIMIT,
+            },
+            GenerationFileLimit {
+                name: GENERATION_META_FILE,
+                read_limit: GITHUB_META_META_READ_LIMIT,
+            },
+            GenerationFileLimit {
+                name: GENERATION_CATEGORY_FILE,
+                read_limit: GITHUB_META_CATEGORY_READ_LIMIT,
+            },
+        ],
+    )?
+    .try_into()
+    .ok()?;
+    let meta = parse_json_lossy(
+        &metadata_bytes,
+        &candidate.directory.join(GENERATION_META_FILE),
+        "github meta cache file",
+    );
+    drop(metadata_bytes);
+    if !github_meta_cache_url_compatible(meta.as_ref(), github_meta_url, false) {
+        return None;
+    }
+    let meta = meta?;
+    let raw_is_valid = cache_hash_matches(
+        &raw,
+        &meta.sha256_raw,
+        &candidate.directory.join(GENERATION_RAW_FILE),
+        "github meta raw cache",
+        "raw body",
+    );
+    let sidecar = parse_json_lossy(
+        &sidecar_bytes,
+        &candidate.directory.join(GENERATION_CATEGORY_FILE),
+        "github meta cache file",
+    )?;
+    drop(sidecar_bytes);
+    let networks = parse_cached_github_networks(
+        raw_is_valid.then_some(raw.as_slice()),
+        Some(&sidecar),
+        selection,
+    )?;
+    Some(GithubMetaCache {
+        networks: Some(networks),
+        meta: Some(meta),
+        generation_id: Some(candidate.id),
+        previous: Vec::new(),
+    })
+}
+
+fn read_legacy_github_meta_cache(
     paths: &CachePaths,
     selection: &CategorySelection,
     github_meta_url: &str,
-    require_metadata: bool,
 ) -> GithubMetaCache {
-    let cached_meta = read_optional_json_lossy::<GithubMetaCacheMetadata>(
+    let meta = read_optional_json_lossy(
         &paths.metadata,
         GITHUB_META_META_READ_LIMIT,
         "github meta cache file",
     );
-    let cache_url_matches = match cached_meta.as_ref() {
-        Some(meta) => github_meta_cache_url_matches(meta, github_meta_url),
-        None => !require_metadata && github_meta_url == DEFAULT_GITHUB_META_URL,
-    };
-    if !cache_url_matches {
-        if cached_meta.is_some() {
-            warn!("github meta cache URL differs from configured URL; ignoring stale cache");
-        } else {
-            warn!("github meta cache metadata is missing for custom URL; ignoring stale cache");
-        }
+    if !github_meta_cache_url_compatible(meta.as_ref(), github_meta_url, true) {
+        return GithubMetaCache::default();
     }
-
-    let meta = if cache_url_matches { cached_meta } else { None };
-    let raw = if cache_url_matches {
-        read_validated_bytes_lossy(
-            &paths.raw,
-            GITHUB_META_CACHE_READ_LIMIT,
-            "github meta cache file",
-            meta.as_ref().map(|metadata| metadata.sha256_raw.as_str()),
-            "github meta raw cache",
-            "raw body",
-        )
-    } else {
-        None
-    };
-    let sidecar = if cache_url_matches {
-        read_optional_json_lossy::<GithubMetaCategorySidecar>(
-            &paths.category_sidecar,
-            GITHUB_META_CATEGORY_READ_LIMIT,
-            "github meta cache file",
-        )
-    } else {
-        None
-    };
-
-    let networks = if require_metadata && (meta.is_none() || sidecar.is_none()) {
-        None
-    } else if cache_scope_compatible(selection, sidecar.as_ref()) {
-        raw.as_deref().and_then(|contents| {
-            let networks = parse_and_extract_networks(contents, selection);
-            if networks.is_none() {
-                warn!("github meta cache is invalid JSON or category data; ignoring stale cache");
-            }
-            networks
-        })
-    } else {
-        if raw.is_some() {
-            warn!("github meta cache scope is incompatible with current category filter");
-        }
-        None
-    };
-
+    let raw = read_validated_bytes_lossy(
+        &paths.raw,
+        GITHUB_META_CACHE_READ_LIMIT,
+        "github meta cache file",
+        meta.as_ref().map(|metadata| metadata.sha256_raw.as_str()),
+        "github meta raw cache",
+        "raw body",
+    );
+    let sidecar = read_optional_json_lossy(
+        &paths.category_sidecar,
+        GITHUB_META_CATEGORY_READ_LIMIT,
+        "github meta cache file",
+    );
     GithubMetaCache {
-        networks,
+        networks: parse_cached_github_networks(raw.as_deref(), sidecar.as_ref(), selection),
         meta,
-        generation_id: None,
-        previous: Vec::new(),
+        ..GithubMetaCache::default()
     }
+}
+
+fn parse_cached_github_networks(
+    raw: Option<&[u8]>,
+    sidecar: Option<&GithubMetaCategorySidecar>,
+    selection: &CategorySelection,
+) -> Option<Vec<CanonicalCidr>> {
+    let raw = raw?;
+    if !cache_scope_compatible(selection, sidecar) {
+        warn!("github meta cache scope is incompatible with current category filter");
+        return None;
+    }
+    let networks = parse_and_extract_networks(raw, selection);
+    if networks.is_none() {
+        warn!("github meta cache is invalid JSON or category data; ignoring stale cache");
+    }
+    networks
 }
 
 impl GithubMetaCache {
@@ -802,8 +815,23 @@ fn cache_scope_compatible(
     }
 }
 
-fn github_meta_cache_url_matches(meta: &GithubMetaCacheMetadata, configured_url: &str) -> bool {
-    meta.url.trim() == configured_url.trim()
+fn github_meta_cache_url_compatible(
+    meta: Option<&GithubMetaCacheMetadata>,
+    configured_url: &str,
+    legacy: bool,
+) -> bool {
+    match meta {
+        Some(meta) if meta.url.trim() == configured_url.trim() => true,
+        None if legacy && configured_url == DEFAULT_GITHUB_META_URL => true,
+        Some(_) => {
+            warn!("github meta cache URL differs from configured URL; ignoring stale cache");
+            false
+        }
+        None => {
+            warn!("github meta cache metadata is missing for custom URL; ignoring stale cache");
+            false
+        }
+    }
 }
 
 impl CategorySelection {
@@ -868,7 +896,7 @@ mod tests {
         GithubMetaLoadResult, GithubMetaSource, load_github_meta_safelist,
         parse_and_extract_networks, prepare_github_meta_safelist, read_github_meta_for_preview,
     };
-    use crate::cache_generation::generation_candidates;
+    use crate::cache_generation::{GenerationFile, commit_generation, generation_candidates};
     use crate::hash::sha256_hex;
     use crate::http_cache::test_support::snapshot;
     use crate::http_client::test_support::CrossOriginRedirectFixture;
@@ -2469,6 +2497,63 @@ mod tests {
         assert_eq!(requests[0].if_none_match, None);
         assert_eq!(requests[1].if_none_match, None);
         assert_eq!(requests[1].if_modified_since, None);
+    }
+
+    #[test]
+    fn matching_generation_id_still_requires_valid_github_members() {
+        let raw = br#"{"api":["198.51.100.0/24"]}"#;
+        let sidecar = br#"{"mode":"all","categories":[]}"#;
+        for (sha256_raw, sidecar) in [
+            (sha256_hex(b"wrong"), sidecar.as_slice()),
+            (sha256_hex(raw), b"invalid JSON".as_slice()),
+        ] {
+            let temp = TempDir::new().expect("tempdir");
+            let mode = GithubMetaCategoryMode::All;
+            let env = BTreeMap::new();
+            load_github_meta_safelist(
+                &MockHttpClient::new(vec![Ok(network_response(br#"{"api":["192.0.2.0/24"]}"#))]),
+                temp.path(),
+                TEST_GITHUB_META_URL,
+                &mode,
+                &env,
+            )
+            .expect("seed valid previous generation");
+            let store = CachePaths::from_cache_dir(temp.path()).generation_store;
+            let previous = generation_candidates(&store).remove(0).id;
+            let metadata = serde_json::to_vec(&GithubMetaCacheMetadata {
+                url: TEST_GITHUB_META_URL.to_string(),
+                validator_scope: None,
+                etag: None,
+                last_modified: None,
+                sha256_raw,
+            })
+            .expect("metadata JSON");
+            commit_generation(
+                &store,
+                &[
+                    GenerationFile {
+                        name: super::GENERATION_RAW_FILE,
+                        contents: raw,
+                    },
+                    GenerationFile {
+                        name: super::GENERATION_META_FILE,
+                        contents: &metadata,
+                    },
+                    GenerationFile {
+                        name: super::GENERATION_CATEGORY_FILE,
+                        contents: sidecar,
+                    },
+                ],
+                Some(&previous),
+            )
+            .expect("commit generation with matching content ID");
+
+            let networks =
+                super::load_cached_github_meta_safelist(temp.path(), TEST_GITHUB_META_URL, &mode)
+                    .expect("read previous generation");
+            assert_eq!(networks.len(), 1);
+            assert_eq!(networks[0].to_string(), "192.0.2.0/24");
+        }
     }
 
     #[test]

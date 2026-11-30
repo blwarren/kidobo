@@ -18,7 +18,6 @@ clap_complete = "=4.6.11"
 criterion = "0.8"
 ctrlc = "3.4"
 env_logger = "0.11"
-fs2 = "0.4"
 kidobo-adapters = { path = "crates/kidobo-adapters" }
 kidobo-app = { path = "crates/kidobo-app" }
 kidobo-core = { path = "crates/kidobo-core" }
@@ -91,7 +90,6 @@ unicode-segmentation.workspace = true
 [dev-dependencies]
 url.workspace = true
 criterion.workspace = true
-fs2.workspace = true
 kidobo-core.workspace = true
 nix = { workspace = true, features = ["term"] }
 reqwest = { workspace = true, features = ["blocking", "rustls-no-provider"] }

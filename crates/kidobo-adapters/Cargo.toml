@@ -7,7 +7,6 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-fs2.workspace = true
 kidobo-app.workspace = true
 kidobo-core.workspace = true
 log.workspace = true

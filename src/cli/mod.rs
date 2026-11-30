@@ -8,6 +8,7 @@ mod flush;
 mod init;
 mod inspection;
 mod interrupt;
+mod lookup;
 mod mutation;
 pub(crate) mod presentation;
 mod preview;

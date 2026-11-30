@@ -11,9 +11,9 @@ use thiserror::Error;
 
 use crate::cache_generation::{
     GenerationCandidate, GenerationFile, GenerationFileLimit, StagedGeneration,
-    generation_candidates, generation_contents_match, prepare_online_generations, stage_generation,
+    generation_candidates, prepare_online_generations, read_verified_generation, stage_generation,
 };
-use crate::cached_fetch::{read_optional_json_lossy, read_validated_bytes_lossy};
+use crate::cached_fetch::{cache_hash_matches, parse_json_lossy, read_optional_json_lossy};
 use crate::hash::sha256_hex;
 use crate::http_client::{HttpClient, HttpResponse, MAX_HTTP_BODY_BYTES, max_http_body_bytes};
 use crate::http_fetch::{
@@ -631,11 +631,8 @@ fn read_remote_cache(
     feed_limits: RemoteFeedLimits,
 ) -> Result<LoadedRemoteCache, HttpCacheError> {
     for candidate in generation_candidates(&remote_generation_store(cache_dir, url)) {
-        if !remote_generation_contents_match(&candidate, raw_read_limit) {
-            continue;
-        }
         let Some(generation) =
-            read_validated_remote_generation(&candidate.directory, Some(url), raw_read_limit)
+            read_validated_remote_generation(&candidate, Some(url), raw_read_limit)
         else {
             continue;
         };
@@ -730,11 +727,8 @@ pub(crate) fn visit_offline_remote_generations(
 
     for (url_hash, store) in stores {
         for candidate in generation_candidates(&store) {
-            if !remote_generation_contents_match(&candidate, MAX_HTTP_BODY_BYTES) {
-                continue;
-            }
             let Some(generation) =
-                read_validated_remote_generation(&candidate.directory, None, MAX_HTTP_BODY_BYTES)
+                read_validated_remote_generation(&candidate, None, MAX_HTTP_BODY_BYTES)
             else {
                 continue;
             };
@@ -759,11 +753,12 @@ fn collect_offline_remote_generations(
     Ok(generations)
 }
 
-fn remote_generation_contents_match(
+fn read_validated_remote_generation(
     candidate: &GenerationCandidate,
+    expected_url: Option<&str>,
     raw_read_limit: usize,
-) -> bool {
-    generation_contents_match(
+) -> Option<ValidatedRemoteGeneration> {
+    let [raw, iplist, metadata_bytes]: [Vec<u8>; 3] = read_verified_generation(
         candidate,
         &[
             GenerationFileLimit {
@@ -779,20 +774,15 @@ fn remote_generation_contents_match(
                 read_limit: MAX_METADATA_READ_BYTES,
             },
         ],
-    )
-}
+    )?
+    .try_into()
+    .ok()?;
 
-fn read_validated_remote_generation(
-    directory: &Path,
-    expected_url: Option<&str>,
-    raw_read_limit: usize,
-) -> Option<ValidatedRemoteGeneration> {
-    let paths = CachePaths {
-        iplist_path: directory.join(GENERATION_IPLIST_FILE),
-        meta_path: directory.join(GENERATION_METADATA_FILE),
-        raw_path: directory.join(GENERATION_RAW_FILE),
-    };
-    let metadata = read_optional_metadata_lossy(&paths)?;
+    let directory = &candidate.directory;
+    let meta_path = directory.join(GENERATION_METADATA_FILE);
+    let metadata: RemoteCacheMetadata =
+        parse_json_lossy(&metadata_bytes, &meta_path, "remote metadata cache")?;
+    drop(metadata_bytes);
     if !cache_url_matches(&metadata.url, expected_url) {
         warn!(
             "remote cache generation URL is missing or differs from the configured URL: {}",
@@ -800,20 +790,23 @@ fn read_validated_remote_generation(
         );
         return None;
     }
-    read_validated_bytes_lossy(
-        &paths.raw_path,
-        raw_read_limit,
-        "remote raw cache generation",
-        Some(&metadata.sha256_raw),
+    if !cache_hash_matches(
+        &raw,
+        &metadata.sha256_raw,
+        &directory.join(GENERATION_RAW_FILE),
         "remote raw cache",
         "raw body",
-    )?;
-    let iplist = match read_to_string_with_limit(&paths.iplist_path, MAX_IPLIST_READ_BYTES) {
+    ) {
+        return None;
+    }
+    drop(raw);
+    let iplist_path = directory.join(GENERATION_IPLIST_FILE);
+    let iplist = match String::from_utf8(iplist) {
         Ok(iplist) => iplist,
         Err(error) => {
             warn!(
                 "failed to read remote iplist cache generation {}: {error}",
-                paths.iplist_path.display()
+                iplist_path.display()
             );
             return None;
         }
@@ -821,12 +814,12 @@ fn read_validated_remote_generation(
     if sha256_hex(iplist.as_bytes()) != metadata.sha256_iplist {
         warn!(
             "remote iplist cache hash mismatch for {}: ignoring generation",
-            paths.iplist_path.display()
+            iplist_path.display()
         );
         return None;
     }
     Some(ValidatedRemoteGeneration {
-        iplist_path: paths.iplist_path,
+        iplist_path,
         iplist,
         metadata,
     })
@@ -1026,7 +1019,7 @@ mod tests {
         fetch_iplist_with_cache, normalize_remote_text, prepare_iplist_with_cache,
         read_iplist_for_preview, read_iplist_for_preview_with_limit, remote_generation_store,
     };
-    use crate::cache_generation::generation_candidates;
+    use crate::cache_generation::{GenerationFile, commit_generation, generation_candidates};
     use crate::hash::sha256_hex;
     use crate::http_client::test_support::CrossOriginRedirectFixture;
     use crate::http_client::{
@@ -2049,6 +2042,82 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["203.0.113.0/24"]
         );
+    }
+
+    #[test]
+    fn matching_generation_id_still_requires_valid_remote_members() {
+        let url = "https://example.test/feed";
+        let raw = b"198.51.100.0/24\n";
+        let valid_iplist = b"198.51.100.0/24";
+        let invalid_utf8 = b"198.51.100.0/24\n# \xff";
+        for (iplist, sha256_raw, sha256_iplist) in [
+            (
+                valid_iplist.as_slice(),
+                sha256_hex(b"wrong"),
+                sha256_hex(valid_iplist),
+            ),
+            (
+                valid_iplist.as_slice(),
+                sha256_hex(raw),
+                sha256_hex(b"wrong"),
+            ),
+            (
+                invalid_utf8.as_slice(),
+                sha256_hex(raw),
+                sha256_hex(invalid_utf8),
+            ),
+        ] {
+            let temp = TempDir::new().expect("tempdir");
+            let env = BTreeMap::new();
+            let cache_dir = temp.path();
+            let prior = b"192.0.2.0/24";
+            fetch_iplist_with_cache(
+                &MockHttpClient::new(vec![Ok(network_response_for_test(prior))]),
+                url,
+                cache_dir,
+                &env,
+            )
+            .expect("seed valid previous generation");
+            let store = remote_generation_store(cache_dir, url);
+            let previous = generation_candidates(&store).remove(0).id;
+            let metadata = serde_json::to_vec(&RemoteCacheMetadata {
+                url: url.to_string(),
+                validator_scope: None,
+                etag: None,
+                last_modified: None,
+                sha256_raw,
+                sha256_iplist,
+            })
+            .expect("metadata JSON");
+            commit_generation(
+                &store,
+                &[
+                    GenerationFile {
+                        name: super::GENERATION_RAW_FILE,
+                        contents: raw,
+                    },
+                    GenerationFile {
+                        name: super::GENERATION_IPLIST_FILE,
+                        contents: iplist,
+                    },
+                    GenerationFile {
+                        name: super::GENERATION_METADATA_FILE,
+                        contents: &metadata,
+                    },
+                ],
+                Some(&previous),
+            )
+            .expect("commit generation with matching content ID");
+
+            let preview = read_iplist_for_preview(None, url, cache_dir, &env, 100)
+                .expect("read previous generation");
+            assert_eq!(preview.networks.len(), 1);
+            assert_eq!(preview.networks[0].to_string(), "192.0.2.0/24");
+            let offline = super::collect_offline_remote_generations(cache_dir)
+                .expect("enumerate offline generations");
+            assert_eq!(offline.len(), 1);
+            assert_eq!(offline[0].iplist.as_bytes(), prior);
+        }
     }
 
     #[test]

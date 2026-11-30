@@ -12,6 +12,7 @@ struct Fixture {
     temp: TestDir,
     runner: Runner,
     config: Config,
+    admitted_parallelism: NonZeroUsize,
 }
 
 impl Fixture {
@@ -383,11 +384,13 @@ else:
             temp,
             runner,
             config,
+            admitted_parallelism: NonZeroUsize::MIN,
         }
     }
 
     fn parallelism(&mut self, count: usize) {
         self.config.max_parallel_vms = count;
+        self.admitted_parallelism = NonZeroUsize::new(count).expect("nonzero admitted parallelism");
         fs::write(self.temp.path().join("state/limit"), count.to_string())
             .expect("configure fake resource bound");
     }
@@ -403,6 +406,7 @@ else:
             &self.config,
             RUN_ID,
             &targets,
+            self.admitted_parallelism,
             "v0.15.0",
             false,
             None,
@@ -460,8 +464,9 @@ else:
 }
 
 #[test]
-fn each_target_completes_its_lifecycle_before_the_next_target_is_created() {
+fn one_admitted_slot_serializes_target_lifecycles_even_when_two_are_requested() {
     let mut fixture = Fixture::new("success", true);
+    fixture.config.max_parallel_vms = 2;
     fixture.execute().expect("complete the fixture matrix");
     let events = fixture.events();
     for id in ["primary", "secondary"] {

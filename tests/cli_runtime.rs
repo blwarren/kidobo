@@ -8,7 +8,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fs2::FileExt;
 use kidobo_adapters::temporary_bans::{FileTemporaryBanRepository, TEMPORARY_BANS_READ_LIMIT};
 use kidobo_app::temporary_bans::TemporaryBanRepository;
 use tempfile::TempDir;
@@ -185,7 +184,7 @@ fn hold_lock(lock_path: &Path) -> std::fs::File {
         .open(lock_path)
         .expect("open lock file");
 
-    file.try_lock_exclusive().expect("hold lock");
+    file.try_lock().expect("hold lock");
     file
 }
 

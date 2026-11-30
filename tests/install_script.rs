@@ -2085,7 +2085,7 @@ fn uninstall_respects_a_lock_held_by_another_kidobo_command() {
     )
     .expect("write config");
     let lock = fs::File::create(root.join("cache/sync.lock")).expect("create lock");
-    fs2::FileExt::lock_exclusive(&lock).expect("hold process lock");
+    lock.lock().expect("hold process lock");
     let cleanup_log = temp.path().join("cleanup.log");
     let fake_bin = write_cleanup_fakes(&temp);
 

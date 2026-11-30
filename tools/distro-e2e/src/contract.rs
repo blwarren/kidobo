@@ -6,30 +6,17 @@ use std::path::Path;
 
 pub(super) const VERSION: u64 = 5;
 
+pub(super) struct Selection<'a> {
+    pub(super) profile: &'a str,
+    pub(super) phase: &'a str,
+}
+
 pub(super) fn validate(
     document: &Value,
     command: usize,
-    args: &[String],
+    Selection { profile, phase }: Selection<'_>,
     manifest_path: &Path,
 ) -> Result<()> {
-    let selection = args
-        .iter()
-        .position(|arg| arg == "/opt/kidobo-e2e/lifecycle.sh")
-        .map(|index| {
-            (
-                args.get(index + 3).map_or("", String::as_str),
-                args.get(index + 1).map_or("", String::as_str),
-            )
-        })
-        .or_else(|| {
-            args.iter()
-                .position(|arg| arg == "/opt/kidobo-e2e/provision.sh")
-                .and_then(|index| args.get(index + 1))
-                .map(|phase| ("preparation", phase.as_str()))
-        });
-    let Some((profile, phase)) = selection else {
-        return Ok(());
-    };
     let manifest: Value = serde_json::from_str(&read_text(manifest_path)?)?;
     if manifest["version"] != 1 {
         return Err("unsupported guest check manifest version".into());

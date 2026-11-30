@@ -1,7 +1,6 @@
 //! Read-only counterparts of built-in sync sources, returning data without cache work handles.
 
 use std::collections::BTreeSet;
-use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -140,7 +139,7 @@ fn remote(
         context.sync.cancellation.check()?;
         let results = read_chunk(context, chunk, client.as_ref());
         context.sync.cancellation.check()?;
-        for RemoteRead { url, result, .. } in results {
+        for RemoteRead { url, result } in results {
             let loaded = match result {
                 Ok(loaded) => loaded,
                 Err(ReadOnlyIplistError::CacheRead(source)) => {
@@ -191,7 +190,6 @@ fn remote(
 }
 
 struct RemoteRead<'a> {
-    index: usize,
     url: &'a str,
     result: Result<ReadOnlyIplist, ReadOnlyIplistError>,
 }
@@ -225,31 +223,25 @@ fn read_chunk_with<'a, F>(
 where
     F: Fn(&'a str) -> Result<ReadOnlyIplist, ReadOnlyIplistError> + Sync,
 {
-    let results = Mutex::new(Vec::new());
+    let mut results = Vec::new();
+    results.resize_with(urls.len(), || None);
     thread::scope(|scope| {
-        for (index, url) in urls.iter().copied().enumerate() {
+        for (url, result) in urls.iter().copied().zip(&mut results) {
             if cancellation.is_cancelled() {
                 break;
             }
-            let results = &results;
             let read = &read;
             scope.spawn(move || {
-                if cancellation.is_cancelled() {
-                    return;
+                if !cancellation.is_cancelled() {
+                    *result = Some(RemoteRead {
+                        url,
+                        result: read(url),
+                    });
                 }
-                let result = read(url);
-                results
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(RemoteRead { index, url, result });
             });
         }
     });
-    let mut results = results
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    results.sort_unstable_by_key(|read| read.index);
-    results
+    results.into_iter().flatten().collect()
 }
 
 fn github(

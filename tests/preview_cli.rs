@@ -11,7 +11,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fs2::FileExt;
 use kidobo_adapters::limited_io::{read_bytes_with_limit, read_to_string_with_limit};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -948,7 +947,7 @@ fn preview_requires_an_existing_uncontended_lock_without_creating_one() {
         .write(true)
         .open(contended.root.join("cache/sync.lock"))
         .expect("open sync lock");
-    lock.lock_exclusive().expect("hold sync lock");
+    lock.lock().expect("hold sync lock");
     let before = inventory(&contended.root);
     let output = contended.run(&["sync", "--dry-run"]);
     assert_eq!(output.status.code(), Some(1));

@@ -329,10 +329,18 @@ fn sync_store_ancestors(store_root: &Path, cache_root: &Path) -> io::Result<()> 
     Ok(())
 }
 
-pub(crate) fn generation_contents_match(
+fn generation_contents_match(
     candidate: &GenerationCandidate,
     files: &[GenerationFileLimit],
 ) -> bool {
+    read_verified_generation(candidate, files).is_some()
+}
+
+/// Reads bounded members in specification order and verifies their content ID.
+pub(crate) fn read_verified_generation(
+    candidate: &GenerationCandidate,
+    files: &[GenerationFileLimit],
+) -> Option<Vec<Vec<u8>>> {
     let mut contents = Vec::with_capacity(files.len());
     for generation_file in files {
         let path = candidate.directory.join(generation_file.name);
@@ -343,26 +351,27 @@ pub(crate) fn generation_contents_match(
                     "failed to read cache generation member {}: {error}",
                     path.display()
                 );
-                return false;
+                return None;
             }
         };
-        contents.push((generation_file.name, bytes));
+        contents.push(bytes);
     }
-    contents.sort_unstable_by_key(|(name, _)| *name);
+    let mut sorted_members = files.iter().zip(&contents).collect::<Vec<_>>();
+    sorted_members.sort_unstable_by_key(|(file, _)| file.name);
 
     let actual_id = generation_id_from_parts(
-        contents
-            .iter()
-            .map(|(name, contents)| (*name, contents.as_slice())),
+        sorted_members
+            .into_iter()
+            .map(|(file, contents)| (file.name, contents.as_slice())),
     );
     if actual_id != candidate.id {
         warn!(
             "cache generation content ID mismatch for {}: ignoring generation",
             candidate.directory.display()
         );
-        return false;
+        return None;
     }
-    true
+    Some(contents)
 }
 
 #[cfg(test)]
@@ -607,7 +616,7 @@ mod tests {
     use super::{
         CommitStage, GENERATIONS_DIRECTORY, GenerationFile, GenerationFileLimit, commit_generation,
         commit_generation_with_hook, generation_candidates, generation_contents_match,
-        prepare_online_generations, stage_generation,
+        prepare_online_generations, read_verified_generation, stage_generation,
     };
 
     fn commit(store: &std::path::Path, value: &[u8], previous: Option<&str>) -> String {
@@ -1114,16 +1123,43 @@ mod tests {
     #[test]
     fn generation_contents_must_match_the_manifest_id() {
         let temp = TempDir::new().expect("tempdir");
-        commit(temp.path(), b"original", None);
+        commit_generation(
+            temp.path(),
+            &[
+                GenerationFile {
+                    name: "payload",
+                    contents: b"original",
+                },
+                GenerationFile {
+                    name: "metadata",
+                    contents: b"{}",
+                },
+            ],
+            None,
+        )
+        .expect("commit generation");
         let candidate = generation_candidates(temp.path())
             .into_iter()
             .next()
             .expect("candidate");
-        let files = [GenerationFileLimit {
-            name: "payload",
-            read_limit: 16,
-        }];
+        let mut files = [
+            GenerationFileLimit {
+                name: "payload",
+                read_limit: 8,
+            },
+            GenerationFileLimit {
+                name: "metadata",
+                read_limit: 2,
+            },
+        ];
         assert!(generation_contents_match(&candidate, &files));
+        assert_eq!(
+            read_verified_generation(&candidate, &files),
+            Some(vec![b"original".to_vec(), b"{}".to_vec()])
+        );
+        files[0].read_limit = 7;
+        assert!(read_verified_generation(&candidate, &files).is_none());
+        files[0].read_limit = 8;
 
         std::fs::write(candidate.directory.join("payload"), b"modified").expect("corrupt");
 

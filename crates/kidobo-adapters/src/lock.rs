@@ -1,10 +1,9 @@
 //! Nonblocking process lock adapter.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use fs2::FileExt;
 use kidobo_app::AppError;
 use kidobo_app::paths::PathResolutionInput;
 use kidobo_app::ports::{FirewallTransactionLock, LockGuard, LockManager};
@@ -256,17 +255,9 @@ fn acquire_existing_shared(path: &Path) -> Result<FileLock, LockError> {
             ),
         });
     }
-    match FileExt::try_lock_shared(&file) {
-        Ok(()) => Ok(FileLock { file }),
-        Err(source) if source.kind() == io::ErrorKind::WouldBlock => Err(LockError::AlreadyHeld {
-            path: path.to_path_buf(),
-            source,
-        }),
-        Err(source) => Err(LockError::Acquire {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
+    file.try_lock_shared()
+        .map_err(|error| lock_error(path, error))?;
+    Ok(FileLock { file })
 }
 
 impl LockManager for FileLockManager {
@@ -325,16 +316,20 @@ pub fn acquire_non_blocking(path: &Path) -> Result<FileLock, LockError> {
 }
 
 fn try_lock_file(file: File, path: &Path) -> Result<FileLock, LockError> {
-    match file.try_lock_exclusive() {
-        Ok(()) => Ok(FileLock { file }),
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Err(LockError::AlreadyHeld {
+    file.try_lock().map_err(|error| lock_error(path, error))?;
+    Ok(FileLock { file })
+}
+
+fn lock_error(path: &Path, error: TryLockError) -> LockError {
+    match error {
+        TryLockError::WouldBlock => LockError::AlreadyHeld {
             path: path.to_path_buf(),
-            source: err,
-        }),
-        Err(err) => Err(LockError::Acquire {
+            source: io::Error::from_raw_os_error(nix::libc::EWOULDBLOCK),
+        },
+        TryLockError::Error(source) => LockError::Acquire {
             path: path.to_path_buf(),
-            source: err,
-        }),
+            source,
+        },
     }
 }
 
@@ -398,8 +393,8 @@ mod tests {
                 .expect("contention cause")
                 .downcast_ref::<io::Error>()
                 .expect("I/O cause")
-                .kind(),
-            io::ErrorKind::WouldBlock
+                .raw_os_error(),
+            Some(nix::libc::EWOULDBLOCK)
         );
         assert_eq!(
             err.to_string(),

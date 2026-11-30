@@ -2,7 +2,10 @@
 
 pub use kidobo_core::AddressFamily;
 use kidobo_core::config::{Config, FirewallAction};
-use kidobo_core::network::{CanonicalCidr, Ipv4Cidr, Ipv6Cidr};
+use kidobo_core::network::{
+    CanonicalCidr, Ipv4Cidr, Ipv6Cidr, split_by_family, subtract_safelist_ipv4,
+    subtract_safelist_ipv6,
+};
 use kidobo_core::sync::{EffectiveBlocklists, compute_effective_blocklists};
 
 use crate::AppError;
@@ -314,10 +317,6 @@ struct PendingPromotion {
 /// Returns an error when required paths, configuration, locking, sources, capacity preflight,
 /// atomic set replacement, or firewall activation fails. Best-effort source and disabled-family
 /// cleanup failures are reported as notices instead.
-#[expect(
-    clippy::too_many_lines,
-    reason = "keep locked configuration, required storage privacy, cache admission, and enforcement ordering visible together"
-)]
 pub fn execute(
     request: &PathResolutionInput,
     dependencies: &SyncDependencies<'_>,
@@ -375,8 +374,8 @@ pub fn execute(
     };
     start_stage(dependencies.observer, SyncStage::LoadSources);
     let LoadedSources {
-        mut candidates,
-        mut safelist,
+        candidates,
+        safelist,
         external_safelists,
         mut pending_promotions,
         mut summaries,
@@ -385,15 +384,10 @@ pub fn execute(
     dependencies.cancellation.check()?;
 
     start_stage(dependencies.observer, SyncStage::ComputeBlocklists);
-    candidates.sort_unstable();
-    candidates.dedup();
-    safelist.sort_unstable();
-    safelist.dedup();
+    let baseline = compute_operator_baseline(candidates, safelist, enforcement_plan.enable_ipv6);
     let effective = admit_external_safelists(
-        &candidates,
-        safelist,
+        baseline,
         external_safelists,
-        enforcement_plan.enable_ipv6,
         &mut pending_promotions,
         &mut summaries,
         dependencies.observer,
@@ -660,18 +654,18 @@ fn promote_pending_caches(
 }
 
 fn admit_external_safelists(
-    candidates: &[CanonicalCidr],
-    safelist: Vec<CanonicalCidr>,
+    mut effective: EffectiveBlocklists,
     external_safelists: Vec<LoadedExternalSafelist>,
-    enable_ipv6: bool,
     pending_promotions: &mut Vec<PendingPromotion>,
     summaries: &mut [SourceSummary],
     observer: &dyn SyncObserver,
 ) -> Result<EffectiveBlocklists, AppError> {
-    let mut admission = SafelistAdmission::new(candidates, safelist, enable_ipv6);
-
     for external in external_safelists {
-        let selection = admission.select(&external.primary.networks, &external.fallback);
+        let selection = select_external_safelist(
+            &mut effective,
+            &external.primary.networks,
+            &external.fallback,
+        );
         if matches!(selection, ExternalSafelistSelection::Primary) {
             pending_promotions.extend(external.pending_promotions.into_iter().map(|promotion| {
                 PendingPromotion {
@@ -714,7 +708,7 @@ fn admit_external_safelists(
         }
     }
 
-    Ok(admission.effective)
+    Ok(effective)
 }
 
 pub(crate) enum ExternalSafelistSelection<'a> {
@@ -723,68 +717,55 @@ pub(crate) enum ExternalSafelistSelection<'a> {
     Unavailable,
 }
 
-/// Retains the last admitted effective result while testing later exemptions against
-/// the families protected by the original operator-only baseline.
-pub(crate) struct SafelistAdmission<'a> {
-    candidates: &'a [CanonicalCidr],
-    safelist: Vec<CanonicalCidr>,
+pub(crate) fn compute_operator_baseline(
+    mut candidates: Vec<CanonicalCidr>,
+    mut safelist: Vec<CanonicalCidr>,
     enable_ipv6: bool,
-    protect_ipv4: bool,
-    protect_ipv6: bool,
-    pub(crate) effective: EffectiveBlocklists,
+) -> EffectiveBlocklists {
+    candidates.sort_unstable();
+    candidates.dedup();
+    safelist.sort_unstable();
+    safelist.dedup();
+    compute_effective_blocklists(&candidates, &safelist, enable_ipv6)
 }
 
-impl<'a> SafelistAdmission<'a> {
-    pub(crate) fn new(
-        candidates: &'a [CanonicalCidr],
-        safelist: Vec<CanonicalCidr>,
-        enable_ipv6: bool,
-    ) -> Self {
-        let effective = compute_effective_blocklists(candidates, &safelist, enable_ipv6);
-        Self {
-            candidates,
-            safelist,
-            enable_ipv6,
-            protect_ipv4: !effective.ipv4.is_empty(),
-            protect_ipv6: !effective.ipv6.is_empty(),
-            effective,
-        }
+pub(crate) fn select_external_safelist<'a>(
+    effective: &mut EffectiveBlocklists,
+    primary: &[CanonicalCidr],
+    fallback: &'a [SyncSourceBatch],
+) -> ExternalSafelistSelection<'a> {
+    if try_admit(effective, primary) {
+        ExternalSafelistSelection::Primary
+    } else if let Some(batch) = fallback
+        .iter()
+        .find(|batch| try_admit(effective, &batch.networks))
+    {
+        ExternalSafelistSelection::Fallback(batch)
+    } else {
+        ExternalSafelistSelection::Unavailable
     }
+}
 
-    pub(crate) fn select<'b>(
-        &mut self,
-        primary: &[CanonicalCidr],
-        fallback: &'b [SyncSourceBatch],
-    ) -> ExternalSafelistSelection<'b> {
-        if self.try_admit(primary) {
-            ExternalSafelistSelection::Primary
-        } else if let Some(batch) = fallback
-            .iter()
-            .find(|batch| self.try_admit(&batch.networks))
-        {
-            ExternalSafelistSelection::Fallback(batch)
-        } else {
-            ExternalSafelistSelection::Unavailable
-        }
+fn try_admit(effective: &mut EffectiveBlocklists, networks: &[CanonicalCidr]) -> bool {
+    if networks.is_empty() {
+        return true;
     }
-
-    fn try_admit(&mut self, networks: &[CanonicalCidr]) -> bool {
-        if networks.is_empty() {
-            return true;
-        }
-        let previous_len = self.safelist.len();
-        self.safelist.extend_from_slice(networks);
-        let proposed =
-            compute_effective_blocklists(self.candidates, &self.safelist, self.enable_ipv6);
-        if (self.protect_ipv4 && proposed.ipv4.is_empty())
-            || (self.protect_ipv6 && proposed.ipv6.is_empty())
-        {
-            self.safelist.truncate(previous_len);
-            return false;
-        }
-        self.effective = proposed;
-        true
+    let additions = split_by_family(networks);
+    let ipv4 = (!additions.ipv4.is_empty() && !effective.ipv4.is_empty())
+        .then(|| subtract_safelist_ipv4(&effective.ipv4, &additions.ipv4));
+    let ipv6 = (!additions.ipv6.is_empty() && !effective.ipv6.is_empty())
+        .then(|| subtract_safelist_ipv6(&effective.ipv6, &additions.ipv6));
+    // A rejected batch must leave both families available to the next fallback.
+    if ipv4.as_ref().is_some_and(Vec::is_empty) || ipv6.as_ref().is_some_and(Vec::is_empty) {
+        return false;
     }
+    if let Some(ipv4) = ipv4 {
+        effective.ipv4 = ipv4;
+    }
+    if let Some(ipv6) = ipv6 {
+        effective.ipv6 = ipv6;
+    }
+    true
 }
 
 fn ensure_within_capacity(spec: &ManagedSetSpec, entries: usize) -> Result<(), AppError> {
@@ -2665,30 +2646,41 @@ mod tests {
     fn successive_external_safelists_retain_the_last_admitted_result_for_both_families() {
         let candidates = [cidr("192.0.2.0/24"), cidr("2001:db8::/64")];
         let operator = cidr("192.0.2.0/26");
-        let mut admission = super::SafelistAdmission::new(&candidates, vec![operator], true);
         let first = cidr("192.0.2.64/26");
-        assert!(matches!(
-            admission.select(&[first], &[]),
-            super::ExternalSafelistSelection::Primary
-        ));
         let fallback = [SyncSourceBatch {
             networks: vec![cidr("2001:db8::/65")],
             notices: Vec::new(),
         }];
-        assert!(matches!(
-            admission.select(&[cidr("192.0.2.128/25")], &fallback),
-            super::ExternalSafelistSelection::Fallback(_)
-        ));
-        assert!(matches!(
-            admission.select(&[cidr("2001:db8:0:0:8000::/65")], &[]),
-            super::ExternalSafelistSelection::Unavailable
-        ));
-        let expected = kidobo_core::sync::compute_effective_blocklists(
-            &candidates,
-            &[operator, first, cidr("2001:db8::/65")],
-            true,
-        );
-        assert_eq!(admission.effective, expected);
+        for enable_ipv6 in [true, false] {
+            let mut effective =
+                super::compute_effective_blocklists(&candidates, &[operator], enable_ipv6);
+            assert!(matches!(
+                super::select_external_safelist(&mut effective, &[first], &[]),
+                super::ExternalSafelistSelection::Primary
+            ));
+            let rejected = [cidr("192.0.2.128/25"), cidr("2001:db8:0:0:8000::1")];
+            assert!(matches!(
+                super::select_external_safelist(&mut effective, &rejected, &fallback),
+                super::ExternalSafelistSelection::Fallback(_)
+            ));
+            let proposed = [cidr("192.0.2.128/26"), cidr("2001:db8:0:0:8000::/65")];
+            let selection = super::select_external_safelist(&mut effective, &proposed, &[]);
+            let mut admitted = vec![operator, first, fallback[0].networks[0]];
+            if enable_ipv6 {
+                assert!(matches!(
+                    selection,
+                    super::ExternalSafelistSelection::Unavailable
+                ));
+            } else {
+                assert!(matches!(
+                    selection,
+                    super::ExternalSafelistSelection::Primary
+                ));
+                admitted.extend(proposed);
+            }
+            let expected = super::compute_effective_blocklists(&candidates, &admitted, enable_ipv6);
+            assert_eq!(effective, expected);
+        }
     }
 
     #[test]

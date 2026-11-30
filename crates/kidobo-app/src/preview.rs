@@ -15,8 +15,8 @@ use crate::source::{
     SyncSourceBatch, SyncSourceContext, SyncSourceDescriptor, classify_source_failure,
 };
 use crate::sync::{
-    EnforcementPlan, ExternalSafelistSelection, PreparedSyncEntries, SafelistAdmission,
-    SourceSummary, prepare_sync_entries,
+    EnforcementPlan, ExternalSafelistSelection, PreparedSyncEntries, SourceSummary,
+    compute_operator_baseline, prepare_sync_entries, select_external_safelist,
 };
 use crate::temporary_bans::{Clock, kernel_timeout_notice};
 
@@ -215,8 +215,8 @@ pub fn execute(
         allow_network: request.allow_network,
     };
     let LoadedSources {
-        mut candidates,
-        mut safelist,
+        candidates,
+        safelist,
         external_safelists,
         mut summaries,
         mut notices,
@@ -228,15 +228,10 @@ pub fn execute(
         notices.push(kernel_timeout_notice());
     }
     dependencies.cancellation.check()?;
-    candidates.sort_unstable();
-    candidates.dedup();
-    safelist.sort_unstable();
-    safelist.dedup();
+    let baseline = compute_operator_baseline(candidates, safelist, config.ipset.enable_ipv6);
     let effective = admit_external_safelists(
-        &candidates,
-        safelist,
+        baseline,
         external_safelists,
-        config.ipset.enable_ipv6,
         &mut summaries,
         &mut notices,
         dependencies.cancellation,
@@ -328,18 +323,19 @@ fn load_sources(
 }
 
 fn admit_external_safelists(
-    candidates: &[CanonicalCidr],
-    safelist: Vec<CanonicalCidr>,
+    mut effective: EffectiveBlocklists,
     external_safelists: Vec<ExternalSafelist>,
-    enable_ipv6: bool,
     summaries: &mut [SourceSummary],
     notices: &mut Vec<Notice>,
     cancellation: &dyn Cancellation,
 ) -> Result<EffectiveBlocklists, AppError> {
-    let mut admission = SafelistAdmission::new(candidates, safelist, enable_ipv6);
     for external in external_safelists {
         cancellation.check()?;
-        let selection = admission.select(&external.primary.networks, &external.fallback);
+        let selection = select_external_safelist(
+            &mut effective,
+            &external.primary.networks,
+            &external.fallback,
+        );
         if matches!(selection, ExternalSafelistSelection::Primary) {
             continue;
         }
@@ -363,7 +359,7 @@ fn admit_external_safelists(
             }
         }
     }
-    Ok(admission.effective)
+    Ok(effective)
 }
 
 #[cfg(test)]

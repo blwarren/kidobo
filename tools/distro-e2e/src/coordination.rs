@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
+use std::num::NonZeroUsize;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -82,7 +83,7 @@ fn acquire(directory: &Path, key: &str) -> Result<File> {
     Ok(lock)
 }
 
-pub(super) fn preflight(runner: &mut Runner, config: &Config) -> Result<usize> {
+pub(super) fn preflight(runner: &mut Runner, config: &Config) -> Result<NonZeroUsize> {
     let project: Value = serde_json::from_str(&runner.incus(
         &strings(&["query", &format!("/1.0/projects/{}", config.project)]),
         30,
@@ -103,7 +104,7 @@ pub(super) fn preflight(runner: &mut Runner, config: &Config) -> Result<usize> {
         config.max_parallel_vms,
     )?;
     runner.report.document["requested_parallelism"] = json!(config.max_parallel_vms);
-    runner.report.document["effective_parallelism"] = json!(effective);
+    runner.report.document["effective_parallelism"] = json!(effective.get());
     runner.report.emit(&format!(
         "VM concurrency: requested {}, admitted {effective}; 1 GiB host memory headroom",
         config.max_parallel_vms
@@ -196,13 +197,10 @@ pub(super) fn memory_bytes(value: &str) -> Result<u64> {
         .ok_or_else(|| "invalid VM memory size".into())
 }
 
-fn memory_slots(available: u64, per_vm: u64, requested: usize) -> Result<usize> {
+fn memory_slots(available: u64, per_vm: u64, requested: usize) -> Result<NonZeroUsize> {
     let slots = available.saturating_sub(1024_u64.pow(3)) / per_vm;
-    let effective = requested.min(usize::try_from(slots)?);
-    if effective == 0 {
-        return Err("insufficient memory for one VM plus 1 GiB headroom".into());
-    }
-    Ok(effective)
+    NonZeroUsize::new(requested.min(usize::try_from(slots)?))
+        .ok_or_else(|| "insufficient memory for one VM plus 1 GiB headroom".into())
 }
 
 #[cfg(test)]
@@ -391,8 +389,8 @@ fi
     #[test]
     fn memory_preflight_preserves_headroom_and_falls_back_to_one() {
         let gib = 1024_u64.pow(3);
-        assert_eq!(memory_slots(9 * gib, 4 * gib, 2).expect("two"), 2);
-        assert_eq!(memory_slots(8 * gib, 4 * gib, 2).expect("one"), 1);
+        assert_eq!(memory_slots(9 * gib, 4 * gib, 2).expect("two").get(), 2);
+        assert_eq!(memory_slots(8 * gib, 4 * gib, 2).expect("one").get(), 1);
         assert!(
             memory_slots(4 * gib, 4 * gib, 2)
                 .expect_err("headroom")

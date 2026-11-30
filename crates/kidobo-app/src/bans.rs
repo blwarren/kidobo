@@ -128,21 +128,30 @@ pub fn execute(
     let mut sources = dependencies.reader.read(&paths)?;
     dependencies.cancellation.check()?;
     let mut records = Vec::new();
+    let limit = request.limit.unwrap_or(usize::MAX);
+    let mut total = 0;
 
     if !request.asn_only {
         if request.lifetime != BanLifetimeFilter::Temporary {
             sources.local.sort_unstable();
             sources.local.dedup();
-            for target in sources.local {
+            total += sources.local.len();
+            for target in sources.local.into_iter().take(limit) {
                 records.push(record(target.to_string(), BanKind::Ip, None, cutoff));
             }
         }
         if request.lifetime != BanLifetimeFilter::Permanent {
-            for (target, expiry) in &sources.temporary.ips {
+            total += sources.temporary.ips.len();
+            for (target, expiry) in sources
+                .temporary
+                .ips
+                .into_iter()
+                .take(limit - records.len())
+            {
                 records.push(record(
                     target.to_string(),
                     BanKind::Ip,
-                    Some(*expiry),
+                    Some(expiry),
                     cutoff,
                 ));
             }
@@ -152,12 +161,19 @@ pub fn execute(
     if request.lifetime != BanLifetimeFilter::Temporary {
         config.asn.banned.sort_unstable();
         config.asn.banned.dedup();
-        for asn in config.asn.banned {
+        total += config.asn.banned.len();
+        for asn in config.asn.banned.into_iter().take(limit - records.len()) {
             records.push(record(format!("AS{asn}"), BanKind::Asn, None, cutoff));
         }
     }
     if request.lifetime != BanLifetimeFilter::Permanent {
-        for (asn, expiry) in sources.temporary.asns {
+        total += sources.temporary.asns.len();
+        for (asn, expiry) in sources
+            .temporary
+            .asns
+            .into_iter()
+            .take(limit - records.len())
+        {
             records.push(record(
                 format!("AS{asn}"),
                 BanKind::Asn,
@@ -167,10 +183,6 @@ pub fn execute(
         }
     }
     dependencies.cancellation.check()?;
-    let total = records.len();
-    if let Some(limit) = request.limit {
-        records.truncate(limit);
-    }
     Ok(BanListOutcome {
         omitted: total - records.len(),
         records,
@@ -361,11 +373,14 @@ mod tests {
     #[test]
     fn display_limit_reports_total_and_omitted_after_filtering() {
         let mut request = request();
-        request.limit = Some(3);
-        let limited = run(&request, &FixedClock(Cell::new(0)));
-        assert_eq!(limited.records.len(), 3);
-        assert_eq!(limited.total, 8);
-        assert_eq!(limited.omitted, 5);
+        let all = run(&request, &FixedClock(Cell::new(0))).records;
+        for limit in 0..=all.len() + 1 {
+            request.limit = Some(limit);
+            let limited = run(&request, &FixedClock(Cell::new(0)));
+            assert_eq!(limited.records, all[..limit.min(all.len())]);
+            assert_eq!(limited.total, all.len());
+            assert_eq!(limited.omitted, all.len().saturating_sub(limit));
+        }
         request.asn_only = true;
         request.lifetime = BanLifetimeFilter::Temporary;
         request.limit = Some(1);

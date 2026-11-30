@@ -32,8 +32,15 @@ where
     T: DeserializeOwned,
 {
     let bytes = read_optional_bytes_lossy(path, read_limit, description)?;
+    parse_json_lossy(&bytes, path, description)
+}
 
-    match serde_json::from_slice::<T>(&bytes) {
+pub(crate) fn parse_json_lossy<T: DeserializeOwned>(
+    bytes: &[u8],
+    path: &Path,
+    description: &str,
+) -> Option<T> {
+    match serde_json::from_slice(bytes) {
         Ok(parsed) => Some(parsed),
         Err(err) => {
             warn!(
@@ -59,18 +66,30 @@ pub fn read_validated_bytes_lossy(
 ) -> Option<Vec<u8>> {
     let bytes = read_optional_bytes_lossy(path, read_limit, description)?;
 
-    if let Some(expected_sha256) = expected_sha256 {
-        let actual_hash = sha256_hex(&bytes);
-        if actual_hash != expected_sha256 {
-            warn!(
-                "{mismatch_subject} hash mismatch for {}: ignoring cached {ignored_label}",
-                path.display()
-            );
-            return None;
-        }
+    if expected_sha256.is_some_and(|expected| {
+        !cache_hash_matches(&bytes, expected, path, mismatch_subject, ignored_label)
+    }) {
+        return None;
     }
 
     Some(bytes)
+}
+
+pub(crate) fn cache_hash_matches(
+    bytes: &[u8],
+    expected_sha256: &str,
+    path: &Path,
+    mismatch_subject: &str,
+    ignored_label: &str,
+) -> bool {
+    if sha256_hex(bytes) == expected_sha256 {
+        return true;
+    }
+    warn!(
+        "{mismatch_subject} hash mismatch for {}: ignoring cached {ignored_label}",
+        path.display()
+    );
+    false
 }
 
 #[cfg(test)]

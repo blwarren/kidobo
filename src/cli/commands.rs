@@ -11,13 +11,7 @@ use crate::cli::flush::run_flush_command;
 use crate::cli::init::run_init_command;
 use crate::cli::sync::run_sync_command;
 use crate::error::KidoboError;
-use kidobo_adapters::config::FileConfigRepository;
-use kidobo_adapters::lookup_sources::build_offline_lookup_registry;
-use kidobo_adapters::path::{SystemPathResolver, path_resolution_input_from_process};
-use kidobo_adapters::target_file::LookupTargetFileReader;
-use kidobo_app::lookup::{
-    self, LookupDependencies, LookupInput, LookupRequest, LookupSourceEntry, LookupSummary,
-};
+use kidobo_app::lookup::{LookupInput, LookupSourceEntry, LookupSummary};
 
 pub fn dispatch_with(command: Command, io: &mut CliIo<'_>) -> Result<(), KidoboError> {
     match command {
@@ -129,14 +123,6 @@ fn run_lookup_command(
         (None, Some(path)) => LookupInput::File(path),
         _ => return Ok(()),
     };
-    let request = LookupRequest {
-        paths: path_resolution_input_from_process(None),
-        input,
-    };
-    let paths = SystemPathResolver;
-    let configs = FileConfigRepository;
-    let target_files = LookupTargetFileReader;
-    let sources = build_offline_lookup_registry()?;
     let mut renderer = LookupRenderer {
         format,
         view: io.presentation(),
@@ -144,19 +130,8 @@ fn run_lookup_command(
         unmatched_targets: Vec::new(),
         output: io.stdout,
     };
-    let outcome = lookup::execute(
-        &request,
-        &LookupDependencies {
-            cancellation: &crate::cli::interrupt::SigintCancellation,
-            paths: &paths,
-            configs: &configs,
-            target_files: &target_files,
-            sources: &sources,
-            clock: &kidobo_adapters::temporary_bans::SystemClock,
-            temporary_bans: &kidobo_adapters::temporary_bans::FileTemporaryBanRepository,
-        },
-        |target, matches| renderer.emit(target, matches),
-    )?;
+    let outcome =
+        super::lookup::execute_offline(input, |target, matches| renderer.emit(target, matches))?;
 
     for notice in &outcome.notices {
         warn!("{}", notice.message);
