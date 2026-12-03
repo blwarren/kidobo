@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use kidobo_core::config::FirewallBackend;
 use serde::Serialize;
 
 use crate::AppError;
@@ -158,58 +159,63 @@ pub fn execute(
     let paths_result = dependencies
         .paths
         .resolve(request, ConfigRequirement::Required);
-    let ipv6_mode = match &paths_result {
+    let (backend, ipv6_mode) = match &paths_result {
         Ok(paths) => match dependencies.configs.load(&paths.config_file) {
             Ok(config) => {
                 checks.push(ok_check(
                     "config_parse",
                     format!("config parsed: {}", paths.config_file.display()),
                 ));
-                if config.ipset.enable_ipv6 {
+                let ipv6_mode = if config.ipset.enable_ipv6 {
                     Ipv6Mode::Enabled
                 } else {
                     Ipv6Mode::Disabled
-                }
+                };
+                (config.firewall.backend, ipv6_mode)
             }
             Err(error) => {
                 checks.push(fail_check(
                     "config_parse",
                     format!("failed to parse {}: {error}", paths.config_file.display()),
                 ));
-                Ipv6Mode::Unknown
+                (FirewallBackend::Iptables, Ipv6Mode::Unknown)
             }
         },
         Err(error) => {
             checks.push(fail_check("config_parse", error.to_string()));
-            Ipv6Mode::Unknown
+            (FirewallBackend::Iptables, Ipv6Mode::Unknown)
         }
     };
 
     let mut available = BTreeMap::new();
-    for (check_name, binary) in [
-        ("binary_sudo", "sudo"),
-        ("binary_bgpq4", "bgpq4"),
-        ("binary_ipset", "ipset"),
-        ("binary_iptables", "iptables"),
-    ] {
+    let firewall_binaries: &[(&str, &str)] = match backend {
+        FirewallBackend::Iptables => &[("binary_ipset", "ipset"), ("binary_iptables", "iptables")],
+        FirewallBackend::Nftables => &[("binary_nft", "nft")],
+    };
+    for (check_name, binary) in [("binary_sudo", "sudo"), ("binary_bgpq4", "bgpq4")]
+        .into_iter()
+        .chain(firewall_binaries.iter().copied())
+    {
         dependencies.cancellation.check()?;
         available.insert(
             binary,
             push_binary_check(&mut checks, dependencies.probes, check_name, binary),
         );
     }
-    let ip6_available = if let Some(reason) = ipv6_skip_reason(ipv6_mode) {
-        checks.push(skip_check("binary_ip6tables", reason));
-        false
-    } else {
-        push_binary_check(
-            &mut checks,
-            dependencies.probes,
-            "binary_ip6tables",
-            "ip6tables",
-        )
-    };
-    available.insert("ip6tables", ip6_available);
+    if backend == FirewallBackend::Iptables {
+        let ip6_available = if let Some(reason) = ipv6_skip_reason(ipv6_mode) {
+            checks.push(skip_check("binary_ip6tables", reason));
+            false
+        } else {
+            push_binary_check(
+                &mut checks,
+                dependencies.probes,
+                "binary_ip6tables",
+                "ip6tables",
+            )
+        };
+        available.insert("ip6tables", ip6_available);
+    }
 
     push_path_checks(
         &mut checks,
@@ -218,13 +224,22 @@ pub fn execute(
         dependencies.temporary_bans,
     );
     dependencies.cancellation.check()?;
-    push_sudo_checks(
-        &mut checks,
-        ipv6_mode,
-        &available,
-        dependencies.probes,
-        dependencies.cancellation,
-    )?;
+    match backend {
+        FirewallBackend::Iptables => push_iptables_sudo_checks(
+            &mut checks,
+            ipv6_mode,
+            &available,
+            dependencies.probes,
+            dependencies.cancellation,
+        )?,
+        FirewallBackend::Nftables => checks.push(sudo_check(
+            "sudo_probe_nft",
+            "nft",
+            &["-j", "list", "tables"],
+            &available,
+            dependencies.probes,
+        )),
+    }
     dependencies.cancellation.check()?;
     Ok(DoctorReport::from_checks(checks))
 }
@@ -349,7 +364,7 @@ fn file_check(name: &'static str, path: &Path, exists: std::io::Result<bool>) ->
     }
 }
 
-fn push_sudo_checks(
+fn push_iptables_sudo_checks(
     checks: &mut Vec<DoctorCheck>,
     ipv6_mode: Ipv6Mode,
     available: &BTreeMap<&str, bool>,
@@ -455,7 +470,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    use kidobo_core::config::Config;
+    use kidobo_core::config::{Config, FirewallBackend};
 
     use super::{
         CacheReadiness, DoctorCheckStatus, DoctorDependencies, DoctorOverall, DoctorProbe,
@@ -487,11 +502,13 @@ mod tests {
         }
     }
 
-    struct Configs;
+    struct Configs(FirewallBackend);
     impl ConfigRepository for Configs {
         fn load(&self, _path: &Path) -> Result<Config, AppError> {
-            Config::from_toml_str("[ipset]\nset_name='kidobo'\nenable_ipv6=false\n")
-                .map_err(AppError::from)
+            let mut config =
+                Config::from_toml_str("[ipset]\nset_name='kidobo'\nenable_ipv6=false\n")?;
+            config.firewall.backend = self.0;
+            Ok(config)
         }
     }
 
@@ -554,7 +571,7 @@ mod tests {
             &DoctorDependencies {
                 cancellation: &crate::ports::NoCancellation,
                 paths: &Paths,
-                configs: &Configs,
+                configs: &Configs(FirewallBackend::Iptables),
                 temporary_bans: &TemporaryBansRepository,
                 probes: &probes,
             },
@@ -589,5 +606,35 @@ mod tests {
                 "iptables",
             ]
         );
+    }
+
+    #[test]
+    fn native_doctor_probes_nft_without_requiring_legacy_firewall_tools() {
+        let probes = Probes::default();
+        let report = execute(
+            &request(),
+            &DoctorDependencies {
+                cancellation: &crate::ports::NoCancellation,
+                paths: &Paths,
+                configs: &Configs(FirewallBackend::Nftables),
+                temporary_bans: &TemporaryBansRepository,
+                probes: &probes,
+            },
+        )
+        .expect("native doctor report");
+
+        assert_eq!(report.overall, DoctorOverall::Ok);
+        assert_eq!(
+            *probes.0.lock().expect("probes"),
+            ["find:sudo", "find:bgpq4", "find:nft", "nft"]
+        );
+        for name in ["binary_nft", "sudo_probe_nft"] {
+            assert!(
+                report
+                    .checks
+                    .iter()
+                    .any(|check| { check.name == name && check.status == DoctorCheckStatus::Ok })
+            );
+        }
     }
 }

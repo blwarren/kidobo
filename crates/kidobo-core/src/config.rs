@@ -169,6 +169,8 @@ impl From<AsnCacheStaleAfterSecs> for u32 {
 /// Complete validated Kidobo configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// Firewall backend selection.
+    pub firewall: FirewallConfig,
     /// Managed ipset and firewall settings.
     pub ipset: IpsetConfig,
     /// Networks carved out of the effective blocklist.
@@ -177,6 +179,25 @@ pub struct Config {
     pub remote: RemoteConfig,
     /// ASN source and cache settings.
     pub asn: AsnConfig,
+}
+
+/// Firewall implementation settings shared by the command workflows.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FirewallConfig {
+    /// Firewall implementation used by Kidobo.
+    pub backend: FirewallBackend,
+}
+
+/// Firewall implementation selected by configuration.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FirewallBackend {
+    /// Manage iptables-family chains and ipsets.
+    #[default]
+    Iptables,
+    /// Manage nftables tables and native sets.
+    Nftables,
 }
 
 /// Managed ipset and firewall settings.
@@ -291,6 +312,7 @@ pub enum ConfigError {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
+    firewall: Option<FirewallConfig>,
     ipset: Option<RawIpsetConfig>,
     safe: Option<RawSafeConfig>,
     remote: Option<RawRemoteConfig>,
@@ -357,6 +379,7 @@ impl Config {
         let asn = parse_asn(raw.asn.unwrap_or_default())?;
 
         Ok(Self {
+            firewall: raw.firewall.unwrap_or_default(),
             ipset,
             safe,
             remote,
@@ -542,8 +565,8 @@ mod tests {
     use crate::network::{CanonicalCidr, Ipv4Cidr};
 
     use super::{
-        AsnCacheStaleAfterSecs, Config, ConfigError, FirewallAction, GithubMetaCategoryMode,
-        HashsizePow2, MaxElem, RemoteTimeoutSecs,
+        AsnCacheStaleAfterSecs, Config, ConfigError, FirewallAction, FirewallBackend,
+        GithubMetaCategoryMode, HashsizePow2, MaxElem, RemoteTimeoutSecs,
     };
     use crate::config_validation::validate_ipset_set_name;
 
@@ -571,6 +594,7 @@ mod tests {
     fn parses_minimal_config_and_applies_defaults() {
         let config = Config::from_toml_str("[ipset]\nset_name = 'kidobo'\n").expect("parse");
 
+        assert_eq!(config.firewall.backend, FirewallBackend::Iptables);
         assert_eq!(config.ipset.set_name, "kidobo");
         assert_eq!(config.ipset.set_name_v6, "kidobo-v6");
         assert!(config.ipset.enable_ipv6);
@@ -590,6 +614,21 @@ mod tests {
         assert_eq!(config.remote.timeout_secs.get(), 30);
         assert_eq!(config.asn.banned.len(), 0);
         assert_eq!(config.asn.cache_stale_after_secs.get(), 86_400);
+    }
+
+    #[test]
+    fn firewall_backend_is_explicit_and_rejects_unknown_values() {
+        let config = Config::from_toml_str(
+            "[firewall]\nbackend = 'nftables'\n[ipset]\nset_name = 'existing'\nmaxelem = 25\n",
+        )
+        .expect("native config");
+        assert_eq!(config.firewall.backend, FirewallBackend::Nftables);
+        assert_eq!(config.ipset.maxelem.get(), 25);
+        for value in ["auto", "nft"] {
+            let unknown =
+                format!("[firewall]\nbackend = '{value}'\n[ipset]\nset_name = 'kidobo'\n");
+            Config::from_toml_str(&unknown).expect_err("unknown firewall backend");
+        }
     }
 
     #[test]

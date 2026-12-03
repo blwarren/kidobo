@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Opt in to native nftables enforcement with `firewall.backend = "nftables"`.
+  Sync verifies the new firewall wiring for all enabled families before removing the old backend's rules.
+
 ### Changed
 
 - Reduce peak memory use for large `lookup --file` batches and avoid formatting undisplayed rows

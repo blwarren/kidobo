@@ -32,7 +32,7 @@ requests, typed outcomes, focused capability ports, and internal source registri
 adapters or Clap.
 
 `kidobo-adapters` implements ports with bounded filesystem and HTTP reads, atomic writes, cache formats,
-locks, bgpq4, ipset, iptables, and systemd. Adapter errors are mapped to application port errors at the
+locks, bgpq4, ipset, iptables, nftables, and systemd. Adapter errors are mapped to application port errors at the
 boundary.
 
 Within the adapters, `http_client` owns bounded HTTP transport, TLS initialization, request timeouts,
@@ -133,7 +133,8 @@ The application sync use case explicitly preserves this order:
 5. Admit externally controlled safelists without allowing them to empty a
    nonempty enabled-family baseline. Reuse the selected family-separated effective
    lists for capacity checks and enforcement.
-6. Validate both enabled-family capacities before either swap.
+6. Validate both enabled-family capacities before either swap. On nftables,
+   check both generated batches before promoting caches or applying either batch.
 7. Promote every accepted staged cache manifest; any promotion failure aborts.
 8. Atomically replace IPv6, then IPv4.
 9. Activate and normalize fail-closed firewall wiring.
@@ -148,7 +149,7 @@ per-family replacements remain separate transactions; a later failure can
 leave one family updated. Pruning expired records is best effort and occurs
 only after all enforcement work succeeds.
 
-The enforcement adapter retains the 31-character ipset name constraint, the existing temporary-set
+The iptables enforcement adapter retains the 31-character ipset name constraint, the existing temporary-set
 suffix, restore-and-swap replacement, per-set atomicity, and best-effort temporary-set destruction.
 IPv4 and IPv6 stay separate; their replacements are not one transaction. Establish new enforcement
 before deleting old copies, even if a partial failure leaves duplicates. A successful sync leaves one
@@ -175,6 +176,13 @@ jump at position 1 and removes the staging jump and chain. Cleanup handles both 
 prior activation cannot leave unmanaged
 artifacts. Tests use recording ports and scripted command runners; development validation must never invoke
 live firewall or systemd mutations.
+
+The native nftables adapter installs the sets and wiring into separate Kidobo-owned
+IPv4 and IPv6 tables. One transaction replaces each family's entire table, with
+one jump from its input hook and the same ordered reply exemption and source ban.
+The namespace lock serializes backend switches. The runtime receipt records
+properties needed for cleanup after an interrupted handoff. Kidobo verifies
+destination enforcement in all enabled families before removing the old wiring.
 
 The CLI signal handler supplies the application cancellation port. Workflows check it between operations,
 source workers stop taking new work and join active requests, and prompt input polls for cancellation.

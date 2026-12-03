@@ -47,11 +47,11 @@ test_asn_resolver() {
   local resolver_path="$ROOT/asn-bin:$PATH"
   PATH="$resolver_path" kidobo ban --asn AS13335
   grep -Fq 13335 "$CONFIG" || fail 'ASN ban did not update config'
-  if ipset test "$SET4" 203.0.113.80 >/dev/null 2>&1 || ipset test "$SET6" 2001:db8::80 >/dev/null 2>&1; then fail 'ASN ban changed enforcement before sync'; fi
+  if member_of_managed_set ip 203.0.113.80 >/dev/null 2>&1 || member_of_managed_set ip6 2001:db8::80 >/dev/null 2>&1; then fail 'ASN ban changed enforcement before sync'; fi
   PATH="$resolver_path" kidobo sync
   assert_live_rules
-  ipset test "$SET4" 203.0.113.80 || fail 'ASN IPv4 prefix was not enforced'
-  ipset test "$SET6" 2001:db8::80 || fail 'ASN IPv6 prefix was not enforced'
+  member_of_managed_set ip 203.0.113.80 || fail 'ASN IPv4 prefix was not enforced'
+  member_of_managed_set ip6 2001:db8::80 || fail 'ASN IPv6 prefix was not enforced'
   grep -Eiq '^!gas13335$' "$STATE/irr-protocol.log" || fail 'packaged resolver did not request IPv4 prefixes'
   grep -Eiq '^!6as13335$' "$STATE/irr-protocol.log" || fail 'packaged resolver did not request IPv6 prefixes'
   [[ ! -s "$STATE/irr.error" ]] || fail 'packaged resolver used an unsupported IRRd request'
@@ -61,10 +61,10 @@ test_asn_resolver() {
   grep -Fxq "$(printf '203.0.113.80\tasn:AS13335\t203.0.113.80/32')" "$STATE/asn-lookup-v4.tsv" || fail 'offline ASN IPv4 lookup was incorrect'
   grep -Fxq "$(printf '2001:db8::80\tasn:AS13335\t2001:db8::80/128')" "$STATE/asn-lookup-v6.tsv" || fail 'offline ASN IPv6 lookup was incorrect'
   PATH="$resolver_path" kidobo unban --asn AS13335 --yes
-  ipset test "$SET4" 203.0.113.80 || fail 'ASN unban changed IPv4 enforcement before sync'
-  ipset test "$SET6" 2001:db8::80 || fail 'ASN unban changed IPv6 enforcement before sync'
+  member_of_managed_set ip 203.0.113.80 || fail 'ASN unban changed IPv4 enforcement before sync'
+  member_of_managed_set ip6 2001:db8::80 || fail 'ASN unban changed IPv6 enforcement before sync'
   sync_and_assert
-  if ipset test "$SET4" 203.0.113.80 >/dev/null 2>&1 || ipset test "$SET6" 2001:db8::80 >/dev/null 2>&1; then fail 'ASN prefixes remain after unban and sync'; fi
+  if member_of_managed_set ip 203.0.113.80 >/dev/null 2>&1 || member_of_managed_set ip6 2001:db8::80 >/dev/null 2>&1; then fail 'ASN prefixes remain after unban and sync'; fi
   e2e_check_pass 'real packaged resolver queried both families; exact offline results match; ASN membership changed only after sync'
 }
 
@@ -92,6 +92,9 @@ urls = ["http://127.0.0.1:$SOURCE_PORT/feed.txt"]
 [asn]
 banned = []
 EOF
+  if [[ ${firewall_backend:-iptables} == nftables ]]; then
+    printf '\n[firewall]\nbackend = "nftables"\n' >> "$CONFIG"
+  fi
 }
 
 assert_target_version() {
@@ -144,15 +147,56 @@ assert_init_artifacts() {
 }
 
 sets_snapshot() {
-  {
-    ipset save
-    iptables-save | sed -E -e 's/\[[0-9]+:[0-9]+\]//g' -e '/^#/d'
-    ip6tables-save | sed -E -e 's/\[[0-9]+:[0-9]+\]//g' -e '/^#/d'
-  } > "$STATE/firewall.snapshot"
+  firewall_snapshot > "$STATE/firewall.snapshot" || fail 'could not capture firewall snapshot'
   sha256sum "$STATE/firewall.snapshot" | awk '{print $1}'
 }
 
+firewall_snapshot() {
+  if [[ ${firewall_backend:-iptables} == nftables ]]; then
+    nft --stateless list ruleset
+  else
+    ipset save || return
+    iptables-save | sed -E -e 's/\[[0-9]+:[0-9]+\]//g' -e '/^#/d' || return
+    ip6tables-save | sed -E -e 's/\[[0-9]+:[0-9]+\]//g' -e '/^#/d'
+  fi
+}
+
+managed_set() {
+  local family=$1
+  if [[ ${firewall_backend:-iptables} == nftables ]]; then
+    nft --terse list set "$family" kidobo blocked_sources
+  elif [[ "$family" == ip ]]; then
+    ipset list "$SET4"
+  else
+    ipset list "$SET6"
+  fi
+}
+
+member_of_managed_set() {
+  local family=$1 address=$2 set_name=$SET4 output status=0
+  if [[ ${firewall_backend:-iptables} == nftables ]]; then
+    output=$(LC_ALL=C nft get element "$family" kidobo blocked_sources '{' "$address" '}' 2>&1) || status=$?
+    if [[ "$status" == 1 && "$output" == *'No such file or directory'* ]]; then
+      managed_set "$family" >/dev/null || fail "could not verify $family set after failed element query"
+      return 1
+    fi
+    [[ "$status" == 0 ]] || fail "could not query $family membership for $address: $output"
+    return 0
+  fi
+  if [[ "$family" == ip6 ]]; then set_name=$SET6; fi
+  ipset test "$set_name" "$address"
+}
+
 ensure_unrelated_sentinels() {
+  if [[ ${firewall_backend:-iptables} == nftables ]]; then
+    nft --file - <<'NFT'
+add table inet kidobo_e2e_unrelated
+add chain inet kidobo_e2e_unrelated sentinel { type filter hook input priority 5; policy accept; }
+add set inet kidobo_e2e_unrelated addresses { type ipv4_addr; }
+add element inet kidobo_e2e_unrelated addresses { 192.0.2.239 }
+NFT
+    return
+  fi
   ipset create E2E-UNRELATED hash:ip -exist
   ipset add E2E-UNRELATED 192.0.2.239 -exist
   iptables -N E2E-UNRELATED-SENTINEL 2>/dev/null || true
@@ -180,8 +224,13 @@ assert_managed_rules() {
 
 assert_live_rules() {
   local profile=${1:-candidate}
-  assert_managed_rules iptables "$SET4" "$profile"
-  assert_managed_rules ip6tables "$SET6" "$profile"
+  if [[ ${firewall_backend:-iptables} == nftables ]]; then
+    native_drop_packets ip >/dev/null || fail 'native IPv4 input path or ordered managed rules are invalid'
+    native_drop_packets ip6 >/dev/null || fail 'native IPv6 input path or ordered managed rules are invalid'
+  else
+    assert_managed_rules iptables "$SET4" "$profile"
+    assert_managed_rules ip6tables "$SET6" "$profile"
+  fi
   assert_unrelated_sentinels
 }
 
@@ -190,13 +239,50 @@ sync_and_assert() {
   assert_live_rules
 }
 
+with_only_native_tools() (
+  # The lifecycle phase owns cleanup and diagnostics with the full tool path.
+  trap - EXIT
+  local directory="$ROOT/native-bin" utility path real_sudo
+  install -d -m 0755 "$directory" || fail 'could not create the native-only tool directory'
+  for utility in awk bash cat cut dirname grep id mktemp nft readlink realpath rm sed stat systemctl; do
+    path=$(command -v "$utility") || fail "required native-only fixture tool is unavailable: $utility"
+    ln -sf "$path" "$directory/$utility" || fail "could not expose $utility in the native-only tool directory"
+  done
+  real_sudo=$(command -v sudo) || fail 'sudo is unavailable for the native-only fixture'
+  # Keep real noninteractive sudo, with the same PATH constraint on its child.
+  printf '#!/bin/bash\n[[ "$1" == -n ]] || exit 97\nshift\ntool=$(command -v -- "$1") || exit 127\n[[ "$tool" == "$PATH/"* ]] || exit 127\nshift\nexec %q -n PATH="$PATH" "$tool" "$@"\n' "$real_sudo" > "$directory/sudo" || fail 'could not write native-only sudo wrapper'
+  chmod 0755 "$directory/sudo" || fail 'could not make native-only sudo wrapper executable'
+  export PATH="$directory"
+  local absent='output=$(command -v ipset iptables ip6tables iptables-legacy ip6tables-legacy iptables-nft ip6tables-nft); [[ -z "$output" ]]'
+  bash -c "$absent" || fail 'native-only tool directory exposes an iptables tool'
+  sudo -n bash -c "$absent" || fail 'native-only sudo command resolves an iptables tool'
+  "$@"
+)
+
+assert_native_peer_blocked() {
+  local address=$1 report="$STATE/check-$1.json" status=0
+  with_only_native_tools /usr/local/bin/kidobo check "$address" --format json > "$report" || status=$?
+  if [[ "$status" == 0 ]] && python3 - "$report" "$address" <<'PY'
+import json
+import sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    report = json.load(source)
+if report["target"] != sys.argv[2] or report["verdict"] != "blocked":
+    raise SystemExit("native check report did not verify the blocked peer")
+PY
+  then
+    return 0
+  fi
+  printf 'Native check report for %s (exit status %s):\n' "$address" "$status" >&9
+  cat -- "$report" >&9
+  fail "native check did not verify the blocked peer $address"
+}
+
 readonly_state_snapshot() {
   {
     sha256sum "$CONFIG" "$BLOCKLIST" /var/lib/kidobo/temporary-bans.toml
     find /var/cache/kidobo -type f -print0 | sort -z | xargs -0 -r sha256sum
-    ipset save
-    iptables-save | sed -E -e 's/\[[0-9]+:[0-9]+\]//g' -e '/^#/d'
-    ip6tables-save | sed -E -e 's/\[[0-9]+:[0-9]+\]//g' -e '/^#/d'
+    firewall_snapshot
   } > "$1"
 }
 
@@ -281,7 +367,7 @@ test_uninstall_failure_preserves_runtime() {
   systemctl is-active --quiet kidobo-sync.timer || fail 'failed uninstall did not restore the active timer'
   [[ -x /usr/local/bin/kidobo && -s "$CONFIG" && -s "$BLOCKLIST" ]] || fail 'failed uninstall removed runtime files or binary'
   [[ "$(sha256sum /usr/local/bin/kidobo | awk '{print $1}')" == "$before_hash" ]] || fail 'failed uninstall changed binary bytes'
-  ipset list "$SET4" >/dev/null && ipset list "$SET6" >/dev/null || fail 'failed uninstall removed managed ipsets'
+  managed_set ip >/dev/null && managed_set ip6 >/dev/null || fail 'failed uninstall removed managed sets'
   [[ "$(sets_snapshot)" == "$before_firewall" ]] || fail 'failed uninstall changed live firewall enforcement'
   probe_pair blocked
   cp -p "$STATE/finish-config.good.toml" "$CONFIG"
@@ -301,8 +387,8 @@ run_after_reboot_phase() {
   systemctl is-enabled --quiet kidobo-sync.timer || fail 'timer lost enabled state across reboot'
   systemctl is-active --quiet kidobo-sync.timer || fail 'timer is not active after reboot'
   wait_for_timer_run
-  ipset test "$SET4" 198.51.100.44 || fail 'boot sync lost cached remote IPv4 entry'
-  ipset test "$SET6" 2001:db8::44 || fail 'boot sync lost cached remote IPv6 entry'
+  member_of_managed_set ip 198.51.100.44 || fail 'boot sync lost cached remote IPv4 entry'
+  member_of_managed_set ip6 2001:db8::44 || fail 'boot sync lost cached remote IPv6 entry'
   kidobo lookup 198.51.100.44 --format tsv > "$STATE/reboot-remote-lookup.tsv"
   grep -Fxq "$(printf '198.51.100.44\thttp://127.0.0.1:%s/feed.txt\t198.51.100.44/32' "$SOURCE_PORT")" "$STATE/reboot-remote-lookup.tsv" || fail 'boot offline lookup lost remote cache'
   kidobo doctor > "$STATE/doctor-after-reboot.json"

@@ -48,6 +48,21 @@
         "IPv6 traffic to fd42:6b69:646f:626f::1": 5
       }
     },
+    "native": {
+      "start": {
+        "native sync without iptables tools": 1,
+        "reply-only conntrack direction": 1
+      },
+      "after-reboot": {},
+      "upgrade": {
+        "backend migration and rollback": 1,
+        "IPv4 control traffic to 198.18.77.1": 5,
+        "IPv6 control traffic to fd42:6b69:646f:626f::1": 5,
+        "IPv4 traffic to 198.18.77.1": 5,
+        "IPv6 traffic to fd42:6b69:646f:626f::1": 5
+      },
+      "finish": {}
+    },
     "published": {
       "start": {
         "installation and initialization": 1,

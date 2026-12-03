@@ -46,8 +46,8 @@ examples and guidance on interpreting verdicts.
 Running `kidobo` without a subcommand is compatible with `kidobo status` and
 opens the read-only status view. `status` and `check` use versioned JSON when
 `--format json` is selected; their reports identify `schema_version: 1`. Status
-separates configured feed count from validated live `ipset` header entry
-counts. On Unix, a configuration path containing invalid UTF-8 uses a display string in
+separates configured feed count from verified live set entry counts. On Unix,
+a configuration path containing invalid UTF-8 uses a display string in
 `configuration_path` and includes the exact native bytes in `configuration_path_bytes`.
 Paths representable as UTF-8 omit the byte array. `last_successful_sync` remains `null` until Kidobo has a persisted
 success receipt. Missing observations remain null or `unknown`; they are not
@@ -135,9 +135,10 @@ stdout without loading configuration or invoking system tools.
 Full `flush` asks for confirmation on an interactive terminal. Declining exits
 successfully without cleanup. `flush --yes` skips that prompt; noninteractive
 full flush remains available and warns about the removal unless `--yes` is
-provided. `flush --cache-only` remains confirmation-free and does not change
-firewall or ipset state. Full flush and host uninstall check `ipset`, `iptables`,
-and `ip6tables` before cleanup, including on IPv4-only configurations.
+provided. `flush --cache-only` remains confirmation-free and preserves live
+enforcement. Full flush and host uninstall check the selected backend's tools
+and any tools needed to clean up an interrupted switch. On iptables this includes
+`ip6tables` even for IPv4-only configurations.
 
 ## Machine-readable lookup output
 
@@ -170,6 +171,8 @@ The release archive `kidobo-vX.Y.Z-linux-x86_64.tar.gz` contains a static
 See [lifecycle coverage](e2e.md#coverage-and-outcomes) for distributions used
 to test firewall enforcement, systemd, upgrades, and uninstall.
 
-The installer requires Bash and its documented command-line tools. Firewall
-operations require `ipset` and `iptables`/`ip6tables`, ASN refresh requires
-`bgpq4`, and the supplied timer requires systemd.
+The installer requires Bash and its documented command-line tools. The default
+firewall backend requires `ipset` and `iptables`/`ip6tables`. The native
+nftables backend requires `nft`, with the previous backend's tools needed until
+a switch completes. ASN refresh requires `bgpq4`, and the supplied timer
+requires systemd.

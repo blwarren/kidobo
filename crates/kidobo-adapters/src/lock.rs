@@ -160,10 +160,13 @@ fn acquire_system_firewall_lock() -> Result<FileLock, LockError> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
     let netns_path = Path::new("/proc/self/ns/net");
-    let namespace = fs::metadata(netns_path).map_err(|source| LockError::OpenFile {
-        path: netns_path.to_path_buf(),
-        source,
-    })?;
+    let name = format!(
+        "firewall-{}.lock",
+        firewall_namespace_key().map_err(|source| LockError::OpenFile {
+            path: netns_path.to_path_buf(),
+            source,
+        })?
+    );
     let directory_path = Path::new("/run/kidobo");
     match fs::DirBuilder::new().mode(0o700).create(directory_path) {
         Ok(()) => {}
@@ -192,7 +195,6 @@ fn acquire_system_firewall_lock() -> Result<FileLock, LockError> {
         )));
     }
 
-    let name = format!("firewall-{}-{}.lock", namespace.dev(), namespace.ino());
     let path = directory_path.join(&name);
     let open_error = |source| LockError::OpenFile {
         path: path.clone(),
@@ -214,6 +216,13 @@ fn acquire_system_firewall_lock() -> Result<FileLock, LockError> {
         )));
     }
     try_lock_file(file, &path)
+}
+
+pub(crate) fn firewall_namespace_key() -> io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let namespace = fs::metadata("/proc/self/ns/net")?;
+    Ok(format!("{}-{}", namespace.dev(), namespace.ino()))
 }
 
 /// Opens only an existing regular lock file, without creating or hardening filesystem state.

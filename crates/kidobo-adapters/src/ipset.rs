@@ -223,6 +223,27 @@ fn inspect_ipset(
         })
 }
 
+pub(crate) fn is_managed_migration_set(
+    runner: &dyn IpsetCommandRunner,
+    name: &str,
+    ipv6: bool,
+) -> Result<bool, String> {
+    let Some(info) = inspect_ipset(runner, name).map_err(|err| err.to_string())? else {
+        return Ok(false);
+    };
+    let expected = if ipv6 {
+        IpsetFamily::Inet6
+    } else {
+        IpsetFamily::Inet
+    };
+    if info.set_type != "hash:net" || info.family != expected {
+        return Err(format!(
+            "cannot verify the old Kidobo ipset {name} for cleanup"
+        ));
+    }
+    Ok(true)
+}
+
 fn parse_ipset_info(stdout: &str) -> Result<IpsetSetInfo, String> {
     let set_type = stdout
         .lines()

@@ -16,6 +16,7 @@ readonly TEST_NS=kidobo-e2e HOST_IF=ke2eh0 PEER_IF=ke2ep0
 readonly V4_HOST=198.18.77.1 V4_PEER=198.18.77.2 V4_CONTROL=198.18.77.3
 readonly V6_HOST=fd42:6b69:646f:626f::1 V6_PEER=fd42:6b69:646f:626f::2 V6_CONTROL=fd42:6b69:646f:626f::3
 readonly TRAFFIC_PORT=39471 HTTP_PORT=39472 BAD_HTTP_PORT=39473 SOURCE_PORT=39474 IRR_PORT=39475
+readonly SESSION_PORT=39476
 readonly CONFIG=/etc/kidobo/config.toml BLOCKLIST=/var/lib/kidobo/blocklist.txt
 readonly SET4=kidobo-e2e SET6=kidobo-e2e-v6
 
@@ -28,11 +29,17 @@ source "$ROOT/lib/upgrade.sh"
 [[ -f "$MARKER" ]] || fail "missing guest ownership marker $MARKER"
 cmp -s "$MARKER" <(printf '%s\n' "$MARKER_CONTENT") || fail "invalid guest ownership marker content in $MARKER"
 [[ ! -e /run/systemd/container ]] || fail 'refusing to run inside a container; E2E requires a VM'
-[[ $# -eq 3 ]] || fail 'usage: lifecycle.sh PHASE TAG MODE(candidate|published)'
-phase=$1 tag=$2 mode=$3
+[[ $# -eq 4 ]] || fail 'usage: lifecycle.sh PHASE TAG MODE(candidate|published) BACKEND(iptables|nftables)'
+phase=$1 tag=$2 mode=$3 firewall_backend=$4
 [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z][0-9A-Za-z.-]*)?$ ]] || fail "invalid release tag: $tag"
 [[ "$mode" == candidate || "$mode" == published ]] || fail "invalid mode: $mode"
-e2e_plan_checks "$phase" "$mode"
+case "$firewall_backend" in
+  iptables) check_profile=$mode ;;
+  nftables) [[ "$mode" == candidate ]] || fail 'native backend requires a candidate'; check_profile=native ;;
+  *) fail "invalid firewall backend: $firewall_backend" ;;
+esac
+readonly requested_backend=$firewall_backend
+e2e_plan_checks "$phase" "$check_profile"
 installer="$RELEASE/installer.sh"
 [[ -x "$installer" ]] || fail "missing executable installer $installer"
 install_target() {
@@ -69,13 +76,19 @@ start_phase() {
 
   # Runtime sync fetches a real local HTTP source and blocks both address families.
   ensure_unrelated_sentinels
+  if [[ "$firewall_backend" == nftables ]]; then
+    e2e_check_start 'native sync without iptables tools' 'native sync succeeds with nft as the only accessible firewall command'
+    with_only_native_tools /usr/local/bin/kidobo sync
+    assert_live_rules
+    e2e_check_pass 'native IPv4/IPv6 wiring installed on first sync with iptables and ipset absent from PATH'
+  fi
   e2e_check_start 'HTTP sync and repeated firewall activation' 'both families blocked; HTTP source members enforced; exact managed wiring and unrelated sentinels preserved'
   sync_and_assert
   # Repeated synchronization must preserve the exact managed wiring and unrelated rules.
   sync_and_assert
   probe_pair blocked
-  ipset list "$SET4" | grep -Fq 198.51.100.44 || fail 'HTTP IPv4 source was not enforced'
-  ipset list "$SET6" | grep -Fq 2001:db8::44 || fail 'HTTP IPv6 source was not enforced'
+  member_of_managed_set ip 198.51.100.44 || fail 'HTTP IPv4 source was not enforced'
+  member_of_managed_set ip6 2001:db8::44 || fail 'HTTP IPv6 source was not enforced'
   e2e_check_pass 'two syncs preserved exact wiring; IPv4/IPv6 probes blocked; source members 198.51.100.44 and 2001:db8::44 present'
 
   if [[ "$mode" == published ]]; then
@@ -114,6 +127,7 @@ start_phase() {
   sync_and_assert
   probe_pair blocked
   e2e_check_pass 'IPv4/IPv6 probes allowed with safelists, blocked after safelist removal and sync'
+  if [[ "$firewall_backend" == nftables ]]; then test_conntrack_directions; fi
 
   # Exercise a temporary source edit, offline lookup, sync boundary, and removal.
   e2e_check_start 'temporary ban and unban sync boundary' 'source and offline lookup update immediately; enforcement changes only on sync'
@@ -121,27 +135,27 @@ start_phase() {
   grep -Fq '203.0.113.77/32' /var/lib/kidobo/temporary-bans.toml || fail 'temporary ban was not persisted'
   kidobo lookup 203.0.113.77 --format tsv > "$STATE/temporary-lookup.tsv"
   grep -Fq 203.0.113.77 "$STATE/temporary-lookup.tsv" || fail 'offline lookup missed the temporary ban'
-  if ipset list "$SET4" | grep -Fq 203.0.113.77; then fail 'temporary ban changed enforcement before sync'; fi
+  if member_of_managed_set ip 203.0.113.77 >/dev/null; then fail 'temporary ban changed enforcement before sync'; fi
   sync_and_assert
-  ipset list "$SET4" | grep -Fq 203.0.113.77 || fail 'sync did not enforce the temporary ban'
+  member_of_managed_set ip 203.0.113.77 >/dev/null || fail 'sync did not enforce the temporary ban'
   kidobo unban 203.0.113.77 --yes
   if grep -Fq 203.0.113.77 /var/lib/kidobo/temporary-bans.toml; then fail 'unban retained the temporary ban'; fi
-  ipset list "$SET4" | grep -Fq 203.0.113.77 || fail 'unban changed enforcement before sync'
+  member_of_managed_set ip 203.0.113.77 >/dev/null || fail 'unban changed enforcement before sync'
   sync_and_assert
-  if ipset list "$SET4" | grep -Fq 203.0.113.77; then fail 'sync retained the removed temporary ban'; fi
+  if member_of_managed_set ip 203.0.113.77 >/dev/null; then fail 'sync retained the removed temporary ban'; fi
   e2e_check_pass '203.0.113.77 persisted and found offline; live membership changed only after each sync'
 
   e2e_check_start 'permanent ban and unban sync boundary' 'blocklist updates immediately; enforcement changes only on sync'
   kidobo ban 203.0.113.78
   grep -Fq '203.0.113.78' "$BLOCKLIST" || fail 'permanent ban was not persisted'
-  if ipset list "$SET4" | grep -Fq 203.0.113.78; then fail 'permanent ban changed enforcement before sync'; fi
+  if member_of_managed_set ip 203.0.113.78 >/dev/null; then fail 'permanent ban changed enforcement before sync'; fi
   sync_and_assert
-  ipset list "$SET4" | grep -Fq 203.0.113.78 || fail 'sync did not enforce the permanent ban'
+  member_of_managed_set ip 203.0.113.78 >/dev/null || fail 'sync did not enforce the permanent ban'
   kidobo unban 203.0.113.78 --yes
   if grep -Fq '203.0.113.78' "$BLOCKLIST"; then fail 'unban retained the permanent ban'; fi
-  ipset list "$SET4" | grep -Fq 203.0.113.78 || fail 'unban changed enforcement before sync'
+  member_of_managed_set ip 203.0.113.78 >/dev/null || fail 'unban changed enforcement before sync'
   sync_and_assert
-  if ipset list "$SET4" | grep -Fq 203.0.113.78; then fail 'sync retained the removed permanent ban'; fi
+  if member_of_managed_set ip 203.0.113.78 >/dev/null; then fail 'sync retained the removed permanent ban'; fi
   e2e_check_pass '203.0.113.78 added/removed in blocklist; live membership changed only after each sync'
 
   test_asn_resolver
@@ -152,6 +166,10 @@ start_phase() {
   readonly_state_snapshot "$STATE/readonly-before"
   kidobo doctor > "$STATE/doctor.json"
   kidobo lookup "$V4_PEER" --format tsv > "$STATE/lookup.tsv"
+  if [[ "$firewall_backend" == nftables ]]; then
+    assert_native_peer_blocked "$V4_PEER"
+    assert_native_peer_blocked "$V6_PEER"
+  fi
   readonly_state_snapshot "$STATE/readonly-after"
   cmp -s "$STATE/readonly-before" "$STATE/readonly-after" || fail 'doctor or lookup changed runtime state'
   e2e_check_pass "cmp $STATE/readonly-before $STATE/readonly-after exited 0; source, cache and firewall state match"
@@ -229,16 +247,24 @@ finish_phase() {
   # Reapply enforcement before the successful installer uninstall path.
   e2e_check_start 'successful uninstall removes managed runtime' 'reapplied enforcement verified; uninstall removes binary, data, cache, units and wiring; unrelated sentinels retained'
   sync_and_assert
-  ipset list "$SET4" >/dev/null || fail 'sync did not restore managed IPv4 set'
-  ipset list "$SET6" >/dev/null || fail 'sync did not restore managed IPv6 set'
+  managed_set ip >/dev/null || fail 'sync did not restore managed IPv4 set'
+  managed_set ip6 >/dev/null || fail 'sync did not restore managed IPv6 set'
   probe_pair blocked
   defer_timer_until_configuration_is_ready
   wait_for_sync_service_idle
-  "$installer" --uninstall
+  if [[ "$firewall_backend" == nftables ]]; then
+    with_only_native_tools "$installer" --uninstall
+  else
+    "$installer" --uninstall
+  fi
   clear_timer_deferral
   probe_pair allowed
   assert_no_managed_runtime
   assert_unrelated_sentinels
+  if [[ "$firewall_backend" == nftables ]]; then
+    assert_legacy_enforcement_absent
+    firewall_backend=iptables assert_unrelated_sentinels
+  fi
   e2e_check_pass 'binary/data/cache/units/sets/chains absent; timer inactive; IPv4/IPv6 allowed; unrelated sentinels retained'
   stop_fixture "$STATE/http-source.pid" "$ROOT/traffic.py source $ROOT/fixtures/feed.txt $SOURCE_PORT"
   printf 'finished tag=%s\n' "$tag" > "$STATE/finished"

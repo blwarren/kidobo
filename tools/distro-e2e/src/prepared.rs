@@ -345,6 +345,9 @@ fn prepare_guest(runner: &mut Runner, config: &Config, target: &Distro, vm: &str
     let (source_fp, mut warnings) = create_fresh_vm(runner, config, target, vm)?;
     runner.stage(&format!("{} | provisioning", target.id))?;
     let mut args = strings(&[&target.family, &target.selinux]);
+    if runner.firewall_backend == super::FirewallBackend::Nftables {
+        args.push("--native-nftables".into());
+    }
     args.extend_from_slice(&target.packages);
     provision_phase(runner, vm, "--prepare", &args, 4800)?;
     runner.stage(&format!("{} | pre-reboot evidence", target.id))?;

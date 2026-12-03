@@ -14,10 +14,16 @@ pub fn run_flush_command(
     yes: bool,
     io: &mut CliIo<'_>,
 ) -> Result<(), KidoboError> {
-    run_flush_with(cache_only, yes, io, &mut || execute_flush(cache_only))
+    run_flush_with(cache_only, yes, io, &mut || {
+        execute_flush(cache_only, false)
+    })
 }
 
-fn execute_flush(cache_only: bool) -> Result<FlushOutcome, KidoboError> {
+pub fn run_flush_preflight() -> Result<(), KidoboError> {
+    execute_flush(false, true).map(|_| ())
+}
+
+fn execute_flush(cache_only: bool, preflight: bool) -> Result<FlushOutcome, KidoboError> {
     let request = FlushRequest {
         paths: path_resolution_input_from_process(None),
         cache_only,
@@ -26,19 +32,20 @@ fn execute_flush(cache_only: bool) -> Result<FlushOutcome, KidoboError> {
     let configs = FileConfigRepository;
     let locks = FileLockManager;
     let firewall_lock = SystemFirewallTransactionLock::new(&request.paths);
-    let backend = SystemFlushBackend::default();
-    flush::execute(
-        &request,
-        &FlushDependencies {
-            cancellation: &crate::cli::interrupt::SigintCancellation,
-            paths: &paths,
-            configs: &configs,
-            locks: &locks,
-            firewall_lock: &firewall_lock,
-            backend: &backend,
-        },
-    )
-    .map_err(KidoboError::from)
+    let backend = SystemFlushBackend::default().with_input(&request.paths);
+    let dependencies = FlushDependencies {
+        cancellation: &crate::cli::interrupt::SigintCancellation,
+        paths: &paths,
+        configs: &configs,
+        locks: &locks,
+        firewall_lock: &firewall_lock,
+        backend: &backend,
+    };
+    if preflight {
+        flush::preflight(&request.paths, &dependencies)?;
+        return Ok(FlushOutcome::default());
+    }
+    flush::execute(&request, &dependencies).map_err(KidoboError::from)
 }
 
 fn run_flush_with(
@@ -51,7 +58,7 @@ fn run_flush_with(
         if io.interactive() {
             let view = io.presentation();
             view.heading(io.stdout, "Remove Kidobo enforcement")?;
-            view.paragraph(io.stdout, "Full flush removes Kidobo's managed firewall rules, ipsets, and remote cache. Saved bans and configuration remain.")?;
+            view.paragraph(io.stdout, "Full flush removes managed firewall rules, address sets, and remote cache. Saved bans and configuration remain.")?;
             view.paragraph(
                 io.stdout,
                 "An enabled sync timer may recreate enforcement on its next run.",
@@ -63,7 +70,7 @@ fn run_flush_with(
         } else {
             writeln!(
                 io.stderr,
-                "Warning: full flush removes Kidobo's managed firewall rules, ipsets, and remote cache. Use --yes to acknowledge this in scripts."
+                "Warning: full flush removes Kidobo's managed firewall rules, address sets, and remote cache. Use --yes to acknowledge this in scripts."
             )?;
         }
     }

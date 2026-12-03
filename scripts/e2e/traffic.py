@@ -17,6 +17,86 @@ from pathlib import Path
 SERVER_BIND_TIMEOUT_SECONDS = 5.0
 FIXTURE_RESPONSE = b"kidobo-e2e\n"
 PROBE_TIMEOUT_SECONDS = 1.0
+SESSION_DEADLINE_SECONDS = 60
+
+
+def established_related(value: object) -> bool:
+    """Recognize both symbolic flags and the numeric conntrack mask."""
+    if isinstance(value, dict):
+        value = value.get("set")
+    return value == 6 or (
+        isinstance(value, list) and sorted(value) == ["established", "related"]
+    )
+
+
+def native_drop_packets(family: str) -> int:
+    """Check the exact native input policy independently of Kidobo's inspection."""
+    if family not in {"ip", "ip6"}:
+        raise ValueError("expected ip or ip6")
+    objects = json.load(sys.stdin)["nftables"]
+    chains = [item["chain"] for item in objects if "chain" in item]
+    chains_by_name = {chain["name"]: chain for chain in chains}
+    if len(chains) != 2 or set(chains_by_name) != {"INPUT", "kidobo_input"}:
+        raise ValueError("expected exactly the managed input and regular chains")
+    base = chains_by_name["INPUT"]
+    if (base["type"], base["hook"], base["prio"], base["policy"]) != (
+        "filter",
+        "input",
+        -1,
+        "accept",
+    ) or "hook" in chains_by_name["kidobo_input"]:
+        raise ValueError("unexpected native input hook, priority or policy")
+    rules = [item["rule"] for item in objects if "rule" in item]
+    by_chain = {
+        name: [rule for rule in rules if rule.get("chain") == name]
+        for name in chains_by_name
+    }
+    (jump,) = by_chain["INPUT"]
+    if jump["expr"] != [{"jump": {"target": "kidobo_input"}}] or (
+        jump.get("comment") != "kidobo:managed-input:v1"
+    ):
+        raise ValueError("expected exactly one labeled input jump")
+    reply, drop = by_chain["kidobo_input"]
+    returns = reply["expr"]
+    if len(returns) != 3 or returns[-1] != {"return": None}:
+        raise ValueError("expected ordered reply exemption followed by the source drop")
+    state, direction = (expression["match"] for expression in returns[:2])
+    state_selector = {"ct": {"key": "state"}}
+    if state["op"] == "!=" and state["right"] == 0:
+        left, flags = state["left"]["&"]
+    else:
+        left, flags = state["left"], state["right"]
+        if state["op"] not in {"in", "=="} or (state["op"] == "==" and flags == 6):
+            raise ValueError("unexpected conntrack state comparison")
+    if (
+        left != state_selector
+        or not established_related(flags)
+        or direction["op"] != "=="
+        or direction["left"] != {"ct": {"key": "direction"}}
+        or direction["right"] not in ("reply", 1)
+    ):
+        raise ValueError("reply exemption is not restricted to tracked replies")
+    source, counter, verdict = drop["expr"]
+    source = source["match"]
+    if (
+        verdict != {"drop": None}
+        or source["op"] not in {"==", "in"}
+        or source["left"] != {"payload": {"protocol": family, "field": "saddr"}}
+        or source["right"] not in ("@blocked_sources", {"set": "blocked_sources"})
+    ):
+        raise ValueError("unexpected source-set drop rule")
+    sets = [item["set"] for item in objects if "set" in item]
+    (managed_set,) = sets
+    if (
+        managed_set["name"] != "blocked_sources"
+        or managed_set["type"] != ("ipv4_addr" if family == "ip" else "ipv6_addr")
+        or "interval" not in managed_set["flags"]
+    ):
+        raise ValueError("unexpected native interval set")
+    packets = counter["counter"]["packets"]
+    if not isinstance(packets, int) or packets < 0:
+        raise ValueError("invalid drop counter")
+    return packets
 
 
 def source_handler(feed: Path) -> type[BaseHTTPRequestHandler]:
@@ -114,6 +194,57 @@ def probe(
         return 20, observation
     observation["outcome"] = "allowed"
     return 0, observation
+
+
+def session_server(address: str, port: int, ready: Path) -> None:
+    """Echo two requests on one TCP connection."""
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as server:
+        server.settimeout(SESSION_DEADLINE_SECONDS)
+        server.bind((address, port))
+        server.listen(1)
+        ready.write_text("ready\n", encoding="utf-8")
+        connection, _ = server.accept()
+        with connection:
+            connection.settimeout(SESSION_DEADLINE_SECONDS)
+            for _ in range(2):
+                if connection.recv(1) != b"x":
+                    raise ValueError(
+                        "established session ended before its echo request"
+                    )
+                connection.sendall(b"x")
+
+
+def session_probe(
+    address: str, port: int, source: str, ready: Path, retry: Path
+) -> int:
+    """Prove the connection exchanged packets before testing it again after sync."""
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as connection:
+        connection.settimeout(PROBE_TIMEOUT_SECONDS)
+        connection.bind((source, 0))
+        connection.connect((address, port))
+        connection.sendall(b"x")
+        if connection.recv(1) != b"x":
+            raise ValueError("first established session response did not match")
+        ready.write_text("ready\n", encoding="utf-8")
+        deadline = time.monotonic() + SESSION_DEADLINE_SECONDS
+        while not retry.exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    "firewall sync did not release established-session probe"
+                )
+            time.sleep(0.05)
+        connection.sendall(b"x")
+        try:
+            response = connection.recv(1)
+        except socket.timeout:
+            print("established session timed out after sync")
+            return 10
+        if response != b"x":
+            raise ValueError("second established session response did not match")
+        print("established session exchanged data after sync")
+        return 0
 
 
 def irr_handler(log: Path, error_file: Path) -> type[socketserver.StreamRequestHandler]:
@@ -236,6 +367,16 @@ def main() -> int:
     if len(sys.argv) < 2:
         raise SystemExit(usage)
     mode = sys.argv[1]
+    if mode == "nft-drop-packets" and len(sys.argv) == 3:
+        print(native_drop_packets(sys.argv[2]))
+        return 0
+    if mode == "session-server" and len(sys.argv) == 5:
+        address, port, ready = sys.argv[2:]
+        session_server(address, int(port), Path(ready))
+        return 0
+    if mode == "session-probe" and len(sys.argv) == 7:
+        address, port, source, ready, retry = sys.argv[2:]
+        return session_probe(address, int(port), source, Path(ready), Path(retry))
     if mode == "baseline-firewall" and len(sys.argv) >= 5:
         return baseline_firewall(Path(sys.argv[2]), sys.argv[3], sys.argv[4:])
     if mode == "baseline-download" and len(sys.argv) >= 5:

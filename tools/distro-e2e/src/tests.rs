@@ -936,6 +936,7 @@ fn runner(dir: &Path) -> Runner {
         report: Report::open(dir).expect("open test report"),
         command_poll_interval: Duration::from_millis(1),
         ignore_cancellation: false,
+        firewall_backend: crate::FirewallBackend::default(),
     }
 }
 

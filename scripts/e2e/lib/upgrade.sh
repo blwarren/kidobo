@@ -94,7 +94,7 @@ test_candidate_temporary_reinstall() {
   kidobo lookup "$target" --format tsv > "$STATE/reinstall-temporary-lookup.tsv"
   grep -Fxq "$(printf '%s\ttemporary:blocklist\t%s/32' "$target" "$target")" "$STATE/reinstall-temporary-lookup.tsv" || fail 'candidate reinstall lost the active temporary lookup'
   sync_and_assert
-  ipset test "$SET4" "$target" || fail 'reinstalled candidate did not enforce temporary ban'
+  member_of_managed_set ip "$target" || fail 'reinstalled candidate did not enforce temporary ban'
   e2e_check_pass 'nonempty temporary file preserved byte-for-byte; exact offline lookup and enforcement passed'
 }
 
@@ -112,6 +112,11 @@ run_upgrade_phase() {
   defer_timer_until_configuration_is_ready
   wait_for_sync_service_idle
   "$installer" --uninstall
+  if [[ ${requested_backend:-iptables} == nftables ]]; then
+    assert_native_enforcement_absent
+    firewall_backend=iptables
+    ensure_unrelated_sentinels
+  fi
   # Uninstall removes the deferral directory, so establish it again before old init.
   clear_timer_deferral
   defer_timer_until_configuration_is_ready
@@ -174,23 +179,24 @@ run_upgrade_phase() {
   assert_remote_lookup upgraded-remote-v4 198.51.100.44 198.51.100.44/32
   assert_remote_lookup upgraded-remote-v6 2001:db8::44 2001:db8::44/128
   sync_and_assert
-  ipset test "$SET4" 198.51.100.44 || fail 'offline upgraded sync lost old remote IPv4 cache'
-  ipset test "$SET6" 2001:db8::44 || fail 'offline upgraded sync lost old remote IPv6 cache'
+  member_of_managed_set ip 198.51.100.44 || fail 'offline upgraded sync lost old remote IPv4 cache'
+  member_of_managed_set ip6 2001:db8::44 || fail 'offline upgraded sync lost old remote IPv6 cache'
   if [[ "$preserved_temporary" != - ]]; then
-    ipset test "$SET4" 203.0.113.79 || fail 'offline upgraded sync lost the baseline-generated temporary ban'
+    member_of_managed_set ip 203.0.113.79 || fail 'offline upgraded sync lost the baseline-generated temporary ban'
   fi
   probe_pair blocked
   start_source_fixture
   # Initialize only after proving binary-only upgrade compatibility, including missing temporary state.
   kidobo init
   test_candidate_temporary_reinstall
+  if [[ ${requested_backend:-iptables} == nftables ]]; then test_backend_switch; fi
   restore_boot_timer
   kidobo doctor > "$STATE/doctor-after-upgrade.json"
   printf 'upgrade phase passed: baseline %s -> target %s with baseline-generated files and cache retained\n' "$baseline_tag" "$tag"
   e2e_check_pass "baseline=$baseline_tag target=$tag; old files/cache preserved; exact IPv4/IPv6 lookup and enforcement succeeded with source stopped"
 }
 
-assert_enforcement_absent() {
+assert_legacy_enforcement_absent() {
   if ipset list "$SET4" >/dev/null 2>&1 || ipset list "$SET6" >/dev/null 2>&1; then fail 'managed ipset remains after cleanup'; fi
   if ipset save | grep -Eq '^create kidobo-e2e(-v6)?-[[:xdigit:]]{8} '; then fail 'temporary managed ipset remains after cleanup'; fi
   if iptables -C INPUT -j kidobo-input >/dev/null 2>&1 || ip6tables -C INPUT -j kidobo-input >/dev/null 2>&1; then fail 'managed firewall jump remains after cleanup'; fi
@@ -198,6 +204,47 @@ assert_enforcement_absent() {
      iptables -S kidobo-input-stage >/dev/null 2>&1 || ip6tables -S kidobo-input-stage >/dev/null 2>&1; then
     fail 'managed firewall chain remains after cleanup'
   fi
+}
+
+assert_native_enforcement_absent() {
+  local tables
+  tables=$(nft list tables) || fail 'cannot list tables to verify native cleanup'
+  if grep -Eq '^table (ip|ip6) kidobo$' <<< "$tables"; then fail 'managed native table remains after cleanup'; fi
+}
+
+assert_enforcement_absent() {
+  if [[ ${firewall_backend:-iptables} == nftables ]]; then
+    assert_native_enforcement_absent
+  else
+    assert_legacy_enforcement_absent
+  fi
+}
+
+test_backend_switch() {
+  e2e_check_start 'backend migration and rollback' 'sync changes backends in both directions, preserving blocks, sources, and unrelated rules'
+  local base="$STATE/switch-config.toml" backend
+  awk '
+    /^\[/ { firewall = ($0 == "[firewall]") }
+    !firewall { print }
+  ' "$CONFIG" > "$base"
+  sha256sum "$BLOCKLIST" /var/lib/kidobo/temporary-bans.toml > "$STATE/switch-state.sha256"
+  for backend in nftables iptables nftables; do
+    cat "$base" > "$CONFIG"
+    printf '\n[firewall]\nbackend = "%s"\n' "$backend" >> "$CONFIG"
+    firewall_backend=$backend
+    sync_and_assert
+    if [[ "$backend" == nftables ]]; then
+      assert_legacy_enforcement_absent
+    else
+      assert_native_enforcement_absent
+    fi
+    firewall_backend=iptables assert_unrelated_sentinels
+    firewall_backend=nftables assert_unrelated_sentinels
+    member_of_managed_set ip 203.0.113.79 || fail "backend switch to $backend lost temporary enforcement"
+    sha256sum -c "$STATE/switch-state.sha256" || fail "backend switch to $backend changed saved sources"
+    probe_pair blocked
+  done
+  e2e_check_pass 'iptables to nftables to iptables to nftables completed; old objects absent, sentinels intact, and both probes blocked after every switch'
 }
 
 assert_no_managed_runtime() {
@@ -213,6 +260,11 @@ assert_no_managed_runtime() {
 }
 
 assert_unrelated_sentinels() {
+  if [[ ${firewall_backend:-iptables} == nftables ]]; then
+    nft --terse list chain inet kidobo_e2e_unrelated sentinel >/dev/null || fail 'cleanup removed unrelated native chain'
+    nft get element inet kidobo_e2e_unrelated addresses '{' 192.0.2.239 '}' >/dev/null || fail 'cleanup removed unrelated native set element'
+    return
+  fi
   ipset list E2E-UNRELATED | grep -Fq 192.0.2.239 || fail 'cleanup removed/changed unrelated ipset'
   iptables -C INPUT -j E2E-UNRELATED-SENTINEL || fail 'cleanup removed unrelated IPv4 firewall wiring'
   ip6tables -C INPUT -j E2E-UNRELATED-SENTINEL || fail 'cleanup removed unrelated IPv6 firewall wiring'

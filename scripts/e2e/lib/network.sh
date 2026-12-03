@@ -65,8 +65,17 @@ setup_namespace() {
   ip netns exec "$TEST_NS" ip -6 route add default via "$V6_HOST"
 }
 
+native_drop_packets() {
+  nft --json --terse list table "$1" kidobo | python3 "$ROOT/traffic.py" nft-drop-packets "$1"
+}
+
 managed_drop_packets() {
-  local binary=$1 set_name=$2
+  local family=$1 binary=iptables set_name=$SET4
+  if [[ ${firewall_backend:-iptables} == nftables ]]; then
+    native_drop_packets "$family"
+    return
+  fi
+  if [[ "$family" == ip6 ]]; then binary=ip6tables; set_name=$SET6; fi
   "$binary" -w 5 -L kidobo-input -n -v -x | awk -v set_name="$set_name" '
     $3 == "DROP" && index($0, "match-set " set_name " src") { count++; packets=$1 }
     END { if (count != 1 || packets !~ /^[0-9]+$/) exit 1; print packets }'
@@ -106,8 +115,8 @@ probe_pair() {
   local expectation=$1 before4=0 before6=0 after4=0 after6=0 pid4 pid6
   local prefix="$STATE/probe-$phase"
   if [[ "$expectation" == blocked ]]; then
-    before4=$(managed_drop_packets iptables "$SET4") || fail 'cannot read intended IPv4 DROP counter'
-    before6=$(managed_drop_packets ip6tables "$SET6") || fail 'cannot read intended IPv6 DROP counter'
+    before4=$(managed_drop_packets ip) || fail 'cannot read intended IPv4 DROP counter'
+    before6=$(managed_drop_packets ip6) || fail 'cannot read intended IPv6 DROP counter'
   fi
   (
     probe_raw "$V4_HOST" "$V4_CONTROL" "$prefix-v4-control.json"
@@ -120,8 +129,8 @@ probe_pair() {
   wait "$pid4" || fail 'IPv4 probe worker failed'
   wait "$pid6" || fail 'IPv6 probe worker failed'
   if [[ "$expectation" == blocked ]]; then
-    after4=$(managed_drop_packets iptables "$SET4") || fail 'cannot read intended IPv4 DROP counter after probe'
-    after6=$(managed_drop_packets ip6tables "$SET6") || fail 'cannot read intended IPv6 DROP counter after probe'
+    after4=$(managed_drop_packets ip) || fail 'cannot read intended IPv4 DROP counter after probe'
+    after6=$(managed_drop_packets ip6) || fail 'cannot read intended IPv6 DROP counter after probe'
   fi
   probe_observation 'IPv4 control' "$V4_HOST" "$V4_CONTROL" allowed "$prefix-v4-control.json"
   probe_observation 'IPv6 control' "$V6_HOST" "$V6_CONTROL" allowed "$prefix-v6-control.json"
@@ -131,10 +140,73 @@ probe_pair() {
 
 probe() {
   local family=$1 address=$2 expectation=$3 output="$STATE/probe-single.json" before=0 after=0
-  local source=$V4_PEER binary=iptables set_name=$SET4
-  if [[ "$family" == IPv6 ]]; then source=$V6_PEER; binary=ip6tables; set_name=$SET6; fi
-  if [[ "$expectation" == blocked ]]; then before=$(managed_drop_packets "$binary" "$set_name"); fi
+  local source=$V4_PEER version=ip
+  if [[ "$family" == IPv6 ]]; then source=$V6_PEER; version=ip6; fi
+  if [[ "$expectation" == blocked ]]; then before=$(managed_drop_packets "$version"); fi
   probe_raw "$address" "$source" "$output"
-  if [[ "$expectation" == blocked ]]; then after=$(managed_drop_packets "$binary" "$set_name"); fi
+  if [[ "$expectation" == blocked ]]; then after=$(managed_drop_packets "$version"); fi
   probe_observation "$family" "$address" "$source" "$expectation" "$output" "$before" "$after"
 }
+
+wait_for_sessions() {
+  local deadline=$((SECONDS + 10)) path
+  for path in "$@"; do
+    until [[ -s "$path" ]]; do
+      (( SECONDS < deadline )) || fail "TCP session did not publish readiness: $path"
+      sleep 0.05
+    done
+  done
+}
+
+test_conntrack_directions() (
+  local directory="$STATE/conntrack" pair before4 before6 after4 after6 status
+  local -a addresses=("$V4_HOST" "$V6_HOST" "$V4_PEER" "$V6_PEER")
+  local -a sources=("$V4_PEER" "$V6_PEER" "$V4_HOST" "$V6_HOST")
+  local -a server_pids=() client_pids=() ready=() server_side=() client_side=()
+  trap 'status=$?; e2e_report_exit "$status"; for pid in "${client_pids[@]}" "${server_pids[@]}"; do kill "$pid" 2>/dev/null || true; done' EXIT
+  e2e_check_start 'reply-only conntrack direction' 'open IPv4/IPv6 sessions; ban peer; server-initiated sessions keep receiving replies and client-initiated sessions hit DROP'
+  install -d -m 0755 "$directory"
+  write_config "$V4_PEER" "$V6_PEER"
+  sync_and_assert
+  for pair in 0 1 2 3; do
+    server_side=()
+    if (( pair >= 2 )); then server_side=(ip netns exec "$TEST_NS"); fi
+    "${server_side[@]}" python3 "$ROOT/traffic.py" session-server "${addresses[$pair]}" "$SESSION_PORT" "$directory/server-$pair.ready" > "$directory/server-$pair.log" 2>&1 9>&- &
+    server_pids+=("$!")
+    ready+=("$directory/server-$pair.ready")
+  done
+  wait_for_sessions "${ready[@]}"
+  ready=()
+  for pair in 0 1 2 3; do
+    client_side=()
+    if (( pair < 2 )); then client_side=(ip netns exec "$TEST_NS"); fi
+    "${client_side[@]}" python3 "$ROOT/traffic.py" session-probe "${addresses[$pair]}" "$SESSION_PORT" "${sources[$pair]}" "$directory/client-$pair.ready" "$directory/retry" > "$directory/client-$pair.log" 2>&1 9>&- &
+    client_pids+=("$!")
+    ready+=("$directory/client-$pair.ready")
+  done
+  wait_for_sessions "${ready[@]}"
+  write_config
+  sync_and_assert
+  before4=$(managed_drop_packets ip)
+  before6=$(managed_drop_packets ip6)
+  touch "$directory/retry"
+  for pair in 0 1 2 3; do
+    status=0
+    wait "${client_pids[$pair]}" || status=$?
+    if (( pair < 2 )); then
+      [[ "$status" == 10 ]] || fail "client-initiated session $pair did not time out under the ban (status=$status)"
+    else
+      [[ "$status" == 0 ]] || fail "server-initiated session $pair did not receive its reply under the ban (status=$status)"
+    fi
+  done
+  after4=$(managed_drop_packets ip)
+  after6=$(managed_drop_packets ip6)
+  (( after4 > before4 && after6 > before6 )) || fail 'existing client-initiated sessions did not hit both DROP rules'
+  e2e_check_pass "both server-initiated sessions exchanged data; inbound sessions timed out and increased DROP counters ($before4->$after4, $before6->$after6)"
+  trap - EXIT
+  for pair in 0 1 2 3; do
+    # The blocked clients cannot deliver their final payload or FIN to these servers.
+    if (( pair < 2 )); then kill "${server_pids[$pair]}" 2>/dev/null || true; fi
+    wait "${server_pids[$pair]}" 2>/dev/null || true
+  done
+)

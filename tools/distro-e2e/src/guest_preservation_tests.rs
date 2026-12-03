@@ -3,6 +3,133 @@ use std::fs;
 use std::process::Command;
 
 #[test]
+fn native_wiring_fixture_demands_the_reply_direction_before_counting_drop_packets() {
+    use serde_json::json;
+    let temp = TestDir::new();
+    let fixture = temp.path().join("traffic.py");
+    let input = temp.path().join("ruleset.json");
+    fs::write(&fixture, include_str!("../../../scripts/e2e/traffic.py")).expect("write fixture");
+    let mut rules = json!({"nftables":[
+        {"chain":{"name":"INPUT", "type":"filter", "hook":"input", "prio":-1,"policy":"accept"}},
+        {"chain":{"name":"kidobo_input"}},
+        {"set":{"name":"blocked_sources","type":"ipv4_addr","flags":["interval"]}},
+        {"rule":{"chain":"INPUT","comment":"kidobo:managed-input:v1","expr":[{"jump":{"target":"kidobo_input"}}]}},
+        {"rule":{"chain":"kidobo_input","expr":[
+            {"match":{"op":"!=","left":{"&":[{"ct":{"key":"state"}},6]},"right":0}},
+            {"match":{"op":"==","left":{"ct":{"key":"direction"}},"right":"reply"}},
+            {"return":null}
+        ]}},
+        {"rule":{"chain":"kidobo_input","expr":[
+            {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@blocked_sources"}},
+            {"counter":{"packets":2,"bytes":240}},{"drop":null}
+        ]}}
+    ]});
+    for direction in ["reply", "original"] {
+        rules["nftables"][4]["rule"]["expr"][1]["match"]["right"] = json!(direction);
+        fs::write(&input, rules.to_string()).expect("write ruleset");
+        let result = Command::new("python3")
+            .args([
+                "-c",
+                "import runpy, sys; print(runpy.run_path(sys.argv[1])['native_drop_packets']('ip'))",
+            ])
+            .arg(&fixture)
+            .stdin(fs::File::open(&input).expect("provide ruleset"))
+            .output().expect("exercise native wiring parser");
+        if direction == "reply" {
+            assert!(result.status.success(), "{result:?}");
+            assert_eq!(result.stdout, b"2\n");
+        } else {
+            assert!(!result.status.success());
+            assert!(
+                String::from_utf8_lossy(&result.stderr)
+                    .contains("reply exemption is not restricted to tracked replies")
+            );
+        }
+    }
+}
+
+#[test]
+fn native_check_failure_preserves_json_and_copies_it_to_the_transcript() {
+    let runtime = include_str!("../../../scripts/e2e/lib/runtime.sh");
+    let temp = TestDir::new();
+    for (status, verdict) in [(0, "blocked"), (1, "unknown"), (0, "not_blocked")] {
+        let output = Command::new("bash")
+            .args([
+                "-c",
+                &format!(
+                    r#"
+set -euo pipefail
+exec 9>&2
+{runtime}
+with_only_native_tools() {{
+  printf '{{"target":"%s","verdict":"%s"}}\n' "$3" "$VERDICT"
+  return "$STATUS"
+}}
+fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
+assert_native_peer_blocked 198.18.77.2
+"#
+                ),
+            ])
+            .env("STATE", temp.path())
+            .env("STATUS", status.to_string())
+            .env("VERDICT", verdict)
+            .output()
+            .expect("exercise native check with a recorded CLI response");
+        let saved = read_text(&temp.path().join("check-198.18.77.2.json")).expect("saved report");
+        assert!(saved.contains(verdict));
+        if verdict == "blocked" {
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stderr, b"");
+        } else {
+            assert_eq!(output.status.code(), Some(1));
+            let transcript = String::from_utf8_lossy(&output.stderr);
+            assert!(transcript.contains(&format!("exit status {status}")));
+            assert!(transcript.contains(&saved));
+        }
+    }
+}
+
+#[test]
+fn native_only_command_failure_leaves_cleanup_to_the_guest_phase() {
+    let runtime = include_str!("../../../scripts/e2e/lib/runtime.sh");
+    let temp = TestDir::new();
+    super::tests::executable(&temp.path().join("nft"), "#!/bin/sh\nexit 0\n");
+    super::tests::executable(
+        &temp.path().join("sudo"),
+        "#!/bin/bash\n[[ $1 == -n && $2 == PATH=* ]] || exit 91\nexport \"$2\"\nshift 2\nexec \"$@\"\n",
+    );
+    let output = Command::new("bash")
+        .args([
+            "-c",
+            &format!(
+                r#"
+set -euo pipefail
+export PATH="$ROOT:$PATH"
+exec 9>&2
+{runtime}
+fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
+owner=$BASHPID
+trap 'printf "cleanup owner=%s caller=%s status=%s\n" "$owner" "$BASHPID" "$?" >&2' EXIT
+with_only_native_tools /bin/false
+"#
+            ),
+        ])
+        .env("ROOT", temp.path())
+        .output()
+        .expect("exercise the restricted command with inert binaries");
+    assert_eq!(output.status.code(), Some(1));
+    let transcript = String::from_utf8_lossy(&output.stderr);
+    let fields: Vec<_> = transcript.split_whitespace().collect();
+    assert_eq!(fields.len(), 4, "{transcript}");
+    assert_eq!(fields[0], "cleanup");
+    assert_eq!(
+        fields[1].strip_prefix("owner="),
+        fields[2].strip_prefix("caller=")
+    );
+    assert_eq!(fields[3], "status=1");
+}
+
+#[test]
 fn failed_uninstall_observes_enforcement_before_any_repair() {
     let function = include_str!("../../../scripts/e2e/lib/runtime.sh")
         .replace("/usr/local/bin/kidobo", "${TARGET}")
@@ -95,6 +222,7 @@ kidobo() {{
 install_target() {{ if [[ "$SCENARIO" == lost-file ]]; then printf 'version = 1\n' > "$TEMPORARY"; fi; }}
 sync_and_assert() {{ if [[ "$SCENARIO" != lost-enforcement ]]; then printf enforced > "$ROOT/membership"; fi; }}
 ipset() {{ [[ "$1" == test && "$2" == set4 && "$3" == 203.0.113.79 && -f "$ROOT/membership" ]]; }}
+member_of_managed_set() {{ [[ "$1" == ip ]] && ipset test "$SET4" "$2"; }}
 test_candidate_temporary_reinstall
 "#)])
             .env("ROOT", root)
@@ -188,6 +316,7 @@ stop_fixture() {{ :; }}
 assert_target_version() {{ :; }}
 sync_and_assert() {{ :; }}
 ipset() {{ :; }}
+member_of_managed_set() {{ :; }}
 probe_pair() {{ :; }}
 test_candidate_temporary_reinstall() {{ :; }}
 restore_boot_timer() {{ :; }}

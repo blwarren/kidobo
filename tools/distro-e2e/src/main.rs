@@ -1,5 +1,5 @@
 //! Host orchestrator: privileged application commands can only cross a verified Incus VM boundary.
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -56,11 +56,31 @@ enum Action {
         required_only: bool,
         #[arg(long)]
         keep_failed: bool,
+        /// Select the firewall backend for a candidate lifecycle.
+        #[arg(long, value_enum, default_value = "iptables")]
+        firewall_backend: FirewallBackend,
     },
     Clean {
         run_id: String,
     },
 }
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+enum FirewallBackend {
+    #[default]
+    Iptables,
+    Nftables,
+}
+
+impl FirewallBackend {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Iptables => "iptables",
+            Self::Nftables => "nftables",
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -124,6 +144,7 @@ struct Runner {
     report: Report,
     command_poll_interval: Duration,
     ignore_cancellation: bool,
+    firewall_backend: FirewallBackend,
 }
 fn safe_name(value: &str) -> bool {
     !value.is_empty()
@@ -148,6 +169,7 @@ impl Runner {
             report,
             command_poll_interval: Duration::from_millis(100),
             ignore_cancellation: false,
+            firewall_backend: FirewallBackend::default(),
         })
     }
     fn worker(
@@ -163,6 +185,7 @@ impl Runner {
             report: self.report.worker(target, sink)?,
             command_poll_interval: self.command_poll_interval,
             ignore_cancellation: false,
+            firewall_backend: self.firewall_backend,
         })
     }
     fn stage(&mut self, name: &str) -> Result<()> {
@@ -816,12 +839,24 @@ fn lifecycle_phase(
     tag: &str,
     mode: &str,
 ) -> Result<()> {
+    let backend = runner.firewall_backend;
     runner.guest_with_checks(
         vm,
-        &strings(&["bash", "/opt/kidobo-e2e/lifecycle.sh", phase, tag, mode]),
+        &strings(&[
+            "bash",
+            "/opt/kidobo-e2e/lifecycle.sh",
+            phase,
+            tag,
+            mode,
+            backend.name(),
+        ]),
         600,
         Some(contract::Selection {
-            profile: mode,
+            profile: if backend == FirewallBackend::Nftables {
+                "native"
+            } else {
+                mode
+            },
             phase,
         }),
     )?;
@@ -970,12 +1005,13 @@ fn run(cli: Cli) -> Result<()> {
     let _evidence_lock = coordination::lock_evidence(&dir)?;
     let mut runner = Runner::open(dir, &config, PathBuf::from("incus"), cancelled)?;
     let is_images = matches!(&cli.action, Action::Images { .. });
-    let (tag, archive, targets) = match &cli.action {
+    let (tag, archive, targets, firewall_backend) = match &cli.action {
         Action::Run {
             tag,
             archive,
             distro,
             required_only,
+            firewall_backend,
             ..
         } => (
             tag.as_str(),
@@ -984,14 +1020,18 @@ fn run(cli: Cli) -> Result<()> {
                 .into_iter()
                 .map(|d| d.id.clone())
                 .collect::<Vec<_>>(),
+            Some(*firewall_backend),
         ),
-        _ => ("setup", None, Vec::new()),
+        _ => ("setup", None, Vec::new(), None),
     };
     runner.report.document["validation_contract"] = json!(contract::VERSION);
     runner.report.document["run_id"] = json!(run_id);
     runner.report.document["tag"] = json!(tag);
     runner.report.document["archive"] = json!(archive);
     runner.report.document["targets"] = json!(targets);
+    if let Some(backend) = firewall_backend {
+        runner.report.document["firewall_backend"] = json!(backend);
+    }
     runner.report.document["status"] = json!("running");
     runner.report.save()?;
     if is_images {
@@ -1001,7 +1041,7 @@ fn run(cli: Cli) -> Result<()> {
         ))?;
     } else {
         runner.report.progress(&format!(
-            "E2E run {run_id}: release={tag} archive={archive:?} targets={targets:?}; results: {}",
+            "E2E run {run_id}: release={tag} archive={archive:?} backend={firewall_backend:?} targets={targets:?}; results: {}",
             runner.dir.display()
         ))?;
     }
@@ -1102,7 +1142,12 @@ fn execute(cli: Cli, config: &Config, run_id: &str, runner: &mut Runner) -> Resu
             distro,
             required_only,
             keep_failed,
+            firewall_backend,
         } => {
+            if published && firewall_backend == FirewallBackend::Nftables {
+                return Err("native nftables coverage requires a candidate archive".into());
+            }
+            runner.firewall_backend = firewall_backend;
             runner.report.document["coverage"] = json!(if published {
                 "Published smoke lane; candidate post-install reboot, upgrade, and candidate-only checks are not run"
             } else {

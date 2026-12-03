@@ -100,7 +100,10 @@ def stop(vm):
 
 
 def markers(profile, phase):
-    checks = json.loads((state / "checks.json").read_text())["profiles"][profile][phase]
+    profiles = json.loads((state / "checks.json").read_text())["profiles"]
+    checks = profiles[profile][phase]
+    if profile == "native":
+        checks = profiles["candidate"][phase] | checks
     for name, count in checks.items():
         for _ in range(count):
             print(f"E2E_CHECK\t{name}\tSTART\tfixture expectation", file=sys.stderr)
@@ -239,6 +242,7 @@ elif operation == "exec":
                 markers("preparation", phase)
                 raise SystemExit(0)
             if phase == "--prepare":
+                assert ("--native-nftables" in guest) == (scenario == "native-lifecycle"), guest
                 event("dependencies", vm)
                 if scenario in {"concurrent", "interrupt-both"} and not vm.endswith("-tertiary"):
                     barrier(vm, scenario == "interrupt-both")
@@ -286,7 +290,8 @@ elif operation == "exec":
             if phase == "start" and scenario == "application-failure" and vm.endswith("-secondary"):
                 raise SystemExit(71)
             if not (phase == "start" and scenario == "missing-checks"):
-                markers(guest[4], phase)
+                assert guest[5] == ("nftables" if scenario == "native-lifecycle" else "iptables"), guest
+                markers("native" if guest[5] == "nftables" else guest[4], phase)
         else:
             raise AssertionError(guest)
     else:
@@ -358,6 +363,7 @@ else:
             report,
             command_poll_interval: Duration::from_millis(1),
             ignore_cancellation: false,
+            firewall_backend: crate::FirewallBackend::default(),
         };
         let config = Config {
             project: "test-project".into(),
@@ -464,6 +470,32 @@ else:
             self.runner.report.document["results"]
         );
         outcome
+    }
+}
+
+#[test]
+fn opt_in_native_run_uses_native_preparation_and_assertions_without_qualifying_release() {
+    let mut fixture = Fixture::new("native-lifecycle", true);
+    fixture.runner.firewall_backend = crate::FirewallBackend::Nftables;
+    fixture.execute().expect("native candidate lifecycle");
+    let report = &fixture.runner.report.document;
+    assert_eq!(report["all_selected_targets_passed"], true);
+    assert_eq!(report["release_gate_passed"], false);
+    for id in ["primary", "secondary"] {
+        assert_eq!(fixture.result(id)["firewall_backend"], "nftables");
+        let report = read_text(
+            &fixture
+                .runner
+                .dir
+                .join("targets")
+                .join(id)
+                .join("results.json"),
+        )
+        .expect("target report");
+        assert!(
+            report.contains("backend migration and rollback"),
+            "{report}"
+        );
     }
 }
 

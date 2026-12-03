@@ -169,6 +169,17 @@ verify_running_kernel() {
   local actual module
   actual=$(uname -r)
   printf 'running_kernel=%s\n' "$actual"
+  if [[ -f "$PREPARED/native-nftables" ]]; then
+    nft --check --file - <<'NFT'
+create table ip kidobo_e2e_probe
+create chain ip kidobo_e2e_probe input { type filter hook input priority -1; policy accept; }
+add rule ip kidobo_e2e_probe input ct direction reply ct state established,related return
+create table ip6 kidobo_e2e_probe
+create chain ip6 kidobo_e2e_probe input { type filter hook input priority -1; policy accept; }
+add rule ip6 kidobo_e2e_probe input ct direction reply ct state established,related return
+NFT
+    return
+  fi
   for module in ip_set xt_set ip_set_hash_net; do
     modprobe "$module" || fail "required module $module cannot be loaded for running kernel $actual"
   done
@@ -243,6 +254,11 @@ environment = {
     'iptables_backend': subprocess.check_output(['iptables', '--version'], text=True).strip(),
     'ip6tables_backend': subprocess.check_output(['ip6tables', '--version'], text=True).strip(),
 }
+if (prepared / 'native-nftables').is_file():
+    environment['firewall_backend'] = 'nftables'
+    environment['nftables_version'] = subprocess.check_output(['nft', '--version'], text=True).strip()
+else:
+    environment['firewall_backend'] = 'iptables'
 (prepared / 'environment.json').write_text(json.dumps(environment, indent=2) + '\n')
 PYTHON
 }
@@ -350,6 +366,11 @@ provision_main() {
       fi
       [[ "$selinux" == enforcing || "$selinux" == image-default ]] || fail "unsupported SELinux requirement: $selinux"
       install -d -m 0755 "$PREPARED"
+      if [[ ${1:-} == --native-nftables ]]; then
+        shift
+        set -- "$@" nftables
+        touch "$PREPARED/native-nftables"
+      fi
       e2e_check_start 'guest route and DNS readiness' 'guest has an IPv4 default route and can resolve its distro repository host'
       wait_for_network "$family"
       e2e_check_pass 'guest IPv4 route and distro repository DNS ready'

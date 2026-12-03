@@ -1,33 +1,62 @@
-//! Production ipset and iptables implementation of the sync enforcement port.
+//! Production iptables and nftables implementations of the sync enforcement port.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::OsStr;
 
 use kidobo_app::AppError;
+use kidobo_app::paths::PathResolutionInput;
 use kidobo_app::source::Notice;
 use kidobo_app::sync::{EnforcementBackend, EnforcementPlan, ManagedSetSpec};
 use kidobo_core::AddressFamily;
-use kidobo_core::config::{FirewallAction, IPSET_NAME_MAX_LEN};
+use kidobo_core::config::{FirewallAction, FirewallBackend, IPSET_NAME_MAX_LEN};
 use kidobo_core::network::CanonicalCidr;
 
-use crate::command_runner::{SudoCommandRunner, SystemCommandExecutor};
+use crate::command_runner::{
+    CommandResult, CommandRunnerError, SudoCommandRunner, SystemCommandExecutor,
+};
 use crate::ipset::{
     IpsetCommandRunner, IpsetFamily, IpsetSetSpec, atomic_replace_ipset_values,
     ensure_ipset_exists, is_missing_set_result,
 };
 use crate::iptables::{
     ChainAction, FirewallFamily, cleanup_firewall_wiring, ensure_firewall_artifacts_for_families,
-    ensure_firewall_wiring_for_families,
+    ensure_firewall_wiring_for_families, verify_activated_wiring,
 };
+use crate::{firewall_migration, nftables};
 
-/// Enforcement backend using injected ipset and firewall command runners.
-#[derive(Debug)]
+/// Firewall enforcement using injected command runners.
 pub struct CommandEnforcementBackend<R> {
     runner: R,
+    input: Option<PathResolutionInput>,
+    ipv4: RefCell<Option<nftables::PreparedBatch>>,
+    ipv6: RefCell<Option<nftables::PreparedBatch>>,
+    switching: Cell<bool>,
 }
 
 impl<R> CommandEnforcementBackend<R> {
     #[must_use]
     /// Creates an enforcement backend around the supplied runner.
     pub fn new(runner: R) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            input: None,
+            ipv4: RefCell::new(None),
+            ipv6: RefCell::new(None),
+            switching: Cell::new(false),
+        }
+    }
+
+    /// Supplies the runtime context used for namespace-scoped backend transitions.
+    #[must_use]
+    pub fn with_input(mut self, input: &PathResolutionInput) -> Self {
+        self.input = Some(input.clone());
+        self
+    }
+}
+
+impl<R: IpsetCommandRunner> CommandEnforcementBackend<R> {
+    fn nft(&self, args: &[&OsStr]) -> Result<CommandResult, CommandRunnerError> {
+        self.runner.run_os("nft", args)
     }
 }
 
@@ -46,6 +75,9 @@ where
     R: IpsetCommandRunner + crate::iptables::FirewallCommandRunner,
 {
     fn ensure_artifacts(&self, plan: &EnforcementPlan) -> Result<(), AppError> {
+        if plan.backend == FirewallBackend::Nftables {
+            return Ok(());
+        }
         ensure_ipset_exists(&self.runner, &to_ipset_spec(&plan.ipv4)).map_err(map_ipset_error)?;
         if plan.enable_ipv6 {
             ensure_ipset_exists(&self.runner, &to_ipset_spec(&plan.ipv6))
@@ -55,27 +87,113 @@ where
             .map_err(map_firewall_error)
     }
 
+    fn preflight(
+        &self,
+        plan: &EnforcementPlan,
+        ipv4: &[CanonicalCidr],
+        ipv6: &[CanonicalCidr],
+    ) -> Result<(), AppError> {
+        if plan.backend == FirewallBackend::Nftables {
+            let first = if plan.enable_ipv6 {
+                Some(
+                    nftables::prepare(|args| self.nft(args), &plan.ipv6, plan.chain_action, ipv6)
+                        .map_err(map_native_error)?,
+                )
+            } else {
+                None
+            };
+            let second =
+                nftables::prepare(|args| self.nft(args), &plan.ipv4, plan.chain_action, ipv4)
+                    .map_err(map_native_error)?;
+            *self.ipv6.borrow_mut() = first;
+            *self.ipv4.borrow_mut() = Some(second);
+        }
+        if let Some(input) = &self.input {
+            let switching = firewall_migration::prepare(&self.runner, input, plan.backend)
+                .map_err(map_migration_error)?;
+            self.switching.set(switching);
+        } else if plan.backend == FirewallBackend::Nftables {
+            return Err(map_migration_error(
+                "missing nftables runtime context".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn replace_set(
         &self,
+        plan: &EnforcementPlan,
         spec: &ManagedSetSpec,
         entries: &[CanonicalCidr],
     ) -> Result<(), AppError> {
+        if plan.backend == FirewallBackend::Nftables {
+            let batch = match spec.family {
+                AddressFamily::Ipv4 => self.ipv4.take(),
+                AddressFamily::Ipv6 => self.ipv6.take(),
+            }
+            .ok_or_else(|| {
+                map_migration_error("missing validated nftables transaction".to_owned())
+            })?;
+            return batch.apply(|args| self.nft(args)).map_err(map_native_error);
+        }
         atomic_replace_ipset_values(&self.runner, &to_ipset_spec(spec), entries)
             .map_err(map_ipset_error)
     }
 
     fn activate(&self, plan: &EnforcementPlan) -> Result<(), AppError> {
-        ensure_firewall_wiring_for_families(
-            &self.runner,
-            &plan.ipv4.set_name,
-            &plan.ipv6.set_name,
-            plan.enable_ipv6,
-            to_chain_action(plan.chain_action),
-        )
-        .map_err(map_firewall_error)
+        if plan.backend == FirewallBackend::Iptables {
+            ensure_firewall_wiring_for_families(
+                &self.runner,
+                &plan.ipv4.set_name,
+                &plan.ipv6.set_name,
+                plan.enable_ipv6,
+                to_chain_action(plan.chain_action),
+            )
+            .map_err(map_firewall_error)?;
+        }
+        if let Some(input) = &self.input
+            && self.switching.get()
+        {
+            for spec in std::iter::once(&plan.ipv4).chain(plan.enable_ipv6.then_some(&plan.ipv6)) {
+                match plan.backend {
+                    FirewallBackend::Nftables => {
+                        nftables::verify(|args| self.nft(args), spec, plan.chain_action)
+                            .map_err(map_native_error)?;
+                    }
+                    FirewallBackend::Iptables => {
+                        let family = match spec.family {
+                            AddressFamily::Ipv4 => FirewallFamily::Ipv4,
+                            AddressFamily::Ipv6 => FirewallFamily::Ipv6,
+                        };
+                        verify_activated_wiring(
+                            &self.runner,
+                            family,
+                            &spec.set_name,
+                            to_chain_action(plan.chain_action),
+                        )
+                        .map_err(map_firewall_error)?;
+                    }
+                }
+            }
+            firewall_migration::cleanup_residue(&self.runner, input, plan.backend).map_err(
+                |err| map_migration_error(format!("backend switch cleanup incomplete: {err}")),
+            )?;
+        }
+        Ok(())
     }
 
     fn cleanup_disabled_ipv6(&self, plan: &EnforcementPlan) -> Vec<Notice> {
+        if plan.backend == FirewallBackend::Nftables {
+            return nftables::remove(|args| self.nft(args), AddressFamily::Ipv6)
+                .err()
+                .map(|error| {
+                    Notice::warning(format!(
+                        "disabled IPv6 firewall cleanup failed softly: {error}"
+                    ))
+                })
+                .into_iter()
+                .collect();
+        }
         let mut notices = Vec::new();
         if let Err(error) = cleanup_firewall_wiring(&self.runner, FirewallFamily::Ipv6) {
             notices.push(Notice::warning(format!(
@@ -153,13 +271,25 @@ fn map_firewall_error(error: crate::iptables::FirewallError) -> AppError {
     }
 }
 
+fn map_native_error(error: nftables::NftError) -> AppError {
+    AppError::Firewall {
+        source: Box::new(error),
+    }
+}
+
+fn map_migration_error(error: String) -> AppError {
+    AppError::Firewall {
+        source: Box::new(std::io::Error::other(error)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
 
     use kidobo_app::sync::{EnforcementBackend, EnforcementPlan, ManagedSetSpec};
     use kidobo_core::AddressFamily;
-    use kidobo_core::config::FirewallAction;
+    use kidobo_core::config::{FirewallAction, FirewallBackend};
 
     use super::CommandEnforcementBackend;
     use crate::command_runner::{CommandResult, CommandRunnerError, ProcessStatus};
@@ -309,6 +439,7 @@ mod tests {
                     fail_firewall,
                 });
                 let notices = backend.cleanup_disabled_ipv6(&EnforcementPlan {
+                    backend: FirewallBackend::Iptables,
                     ipv4: set(AddressFamily::Ipv4, "kidobo"),
                     ipv6: set(AddressFamily::Ipv6, "kidobo-v6"),
                     enable_ipv6: false,
@@ -362,6 +493,7 @@ mod tests {
     fn disabled_ipv6_cleanup_never_destroys_shared_ipv4_set_name() {
         let backend = CommandEnforcementBackend::new(Runner(RefCell::new(Vec::new())));
         let notices = backend.cleanup_disabled_ipv6(&EnforcementPlan {
+            backend: FirewallBackend::Iptables,
             ipv4: set(AddressFamily::Ipv4, "shared"),
             ipv6: set(AddressFamily::Ipv6, "shared"),
             enable_ipv6: false,

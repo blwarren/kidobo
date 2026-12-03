@@ -1,7 +1,7 @@
 //! Bounded direct read-only probes for Kidobo's managed firewall and saved state.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -10,15 +10,15 @@ use kidobo_app::inspection::{
     FamilyInspection, LiveProbe, Membership, SavedBanCountReader, SavedBanCounts, TimerInspection,
     Verification,
 };
-use kidobo_app::paths::ResolvedPaths;
+use kidobo_app::paths::{PathResolutionInput, ResolvedPaths};
 use kidobo_app::ports::Cancellation;
 use kidobo_app::sync::{AddressFamily, ManagedSetSpec};
 use kidobo_app::temporary_bans::TemporaryBanRepository;
-use kidobo_core::config::FirewallAction;
+use kidobo_core::config::{FirewallAction, FirewallBackend};
 
 use crate::blocklist_file::load_blocklist_networks;
 use crate::command_runner::{
-    CommandExecutor, CommandRequest, CommandResult, SystemCommandExecutor,
+    CommandExecutor, CommandRequest, CommandResult, CommandRunnerError, SystemCommandExecutor,
 };
 use crate::ipset::is_unsupported_terse_option_result;
 use crate::iptables::{
@@ -75,13 +75,24 @@ impl SavedBanCountReader for SystemSavedBanCountReader {
 #[derive(Debug)]
 pub struct SystemLiveProbe<E = SystemCommandExecutor> {
     executor: E,
+    input: Option<PathResolutionInput>,
 }
 
 impl<E> SystemLiveProbe<E> {
     #[must_use]
     /// Creates a live probe around an injected bounded command executor.
     pub fn new(executor: E) -> Self {
-        Self { executor }
+        Self {
+            executor,
+            input: None,
+        }
+    }
+
+    #[must_use]
+    /// Enables read-only inspection of pending backend switches in the runtime namespace.
+    pub fn with_input(mut self, input: &PathResolutionInput) -> Self {
+        self.input = Some(input.clone());
+        self
     }
 }
 
@@ -169,13 +180,20 @@ impl<E: CommandExecutor> SystemLiveProbe<E> {
     }
 
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandResult, String> {
-        self.executor
-            .execute(&CommandRequest {
-                program: OsString::from(program),
-                args: args.iter().map(OsString::from).collect(),
-                timeout: PROBE_TIMEOUT,
-            })
+        self.run_command(program, args.iter().map(OsString::from))
             .map_err(|error| error.to_string())
+    }
+
+    fn run_command(
+        &self,
+        program: &str,
+        args: impl Iterator<Item = OsString>,
+    ) -> Result<CommandResult, CommandRunnerError> {
+        self.executor.execute(&CommandRequest {
+            program: OsString::from(program),
+            args: args.collect(),
+            timeout: PROBE_TIMEOUT,
+        })
     }
 
     fn inspect_set(&self, spec: &ManagedSetSpec, cancellation: &dyn Cancellation) -> SetSnapshot {
@@ -259,24 +277,13 @@ impl<E: CommandExecutor> SystemLiveProbe<E> {
             (Membership::Unknown, probe_failure("ipset test", &result))
         }
     }
-}
-
-impl<E: CommandExecutor> LiveProbe for SystemLiveProbe<E> {
-    fn inspect_family(
+    fn inspect_iptables_family(
         &self,
         spec: &ManagedSetSpec,
         action: FirewallAction,
         target: Option<IpAddr>,
         cancellation: &dyn Cancellation,
     ) -> Result<FamilyInspection, AppError> {
-        cancellation.check()?;
-        if target.is_some_and(|target| target.is_ipv4() != (spec.family == AddressFamily::Ipv4)) {
-            return Ok(FamilyInspection::unknown(
-                spec.family,
-                Some(&spec.set_name),
-                "Address and managed-set families do not match",
-            ));
-        }
         let before = self.inspect_round(spec, action, target, cancellation)?;
         let mut inspection = FamilyInspection::unknown(
             spec.family,
@@ -335,6 +342,142 @@ impl<E: CommandExecutor> LiveProbe for SystemLiveProbe<E> {
             inspection.detail = "Unable to verify selected-address membership".to_string();
         }
         Ok(inspection)
+    }
+
+    fn probe_nft(&self, args: &[&OsStr]) -> Result<CommandResult, CommandRunnerError> {
+        self.run_command("nft", args.iter().map(OsString::from))
+    }
+
+    fn migration_evidence(
+        &self,
+        backend: FirewallBackend,
+        family: AddressFamily,
+    ) -> Option<String> {
+        let input = self.input.as_ref()?;
+        match crate::firewall_migration::pending(input, backend) {
+            Ok(true) => {
+                return Some(
+                    "A firewall backend switch needs a successful kidobo sync".to_string(),
+                );
+            }
+            Err(error) if backend == FirewallBackend::Nftables => {
+                return Some(format!(
+                    "Unable to verify firewall migration state: {error}"
+                ));
+            }
+            Ok(false) | Err(_) => {}
+        }
+        if backend != FirewallBackend::Nftables {
+            return None;
+        }
+        match self.previous_iptables_present(input, family) {
+            Ok(true) => Some(
+                "Previous iptables wiring is still present. Run kidobo sync to finish switching"
+                    .to_string(),
+            ),
+            Ok(false) => None,
+            Err(error) => Some(format!(
+                "Unable to rule out previous iptables wiring: {error}"
+            )),
+        }
+    }
+
+    fn previous_iptables_present(
+        &self,
+        input: &PathResolutionInput,
+        family: AddressFamily,
+    ) -> Result<bool, String> {
+        if crate::nftables::legacy_compat_present(|args| self.probe_nft(args), family)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(true);
+        }
+        let ipv6 = family == AddressFamily::Ipv6;
+        if crate::firewall_migration::native_active(input)?
+            || !crate::firewall_migration::legacy_filter_present(input, ipv6)?
+        {
+            return Ok(false);
+        }
+        let program = if ipv6 {
+            "ip6tables-legacy"
+        } else {
+            "iptables-legacy"
+        };
+        let result = self.run(program, &["-S"])?;
+        if !result.status.success() {
+            return Err(probe_failure(program, &result));
+        }
+        if !result
+            .stdout
+            .lines()
+            .any(|line| line.starts_with("-P INPUT "))
+        {
+            return Err(format!(
+                "{program} returned a filter listing without an INPUT policy"
+            ));
+        }
+        for line in result.stdout.lines() {
+            if matches!(line, "-N kidobo-input" | "-N kidobo-input-stage") {
+                return Ok(true);
+            }
+            if line.starts_with("-A ")
+                && refers_to_managed_chain(line)
+                    .ok_or_else(|| format!("{program} returned an unparseable filter rule"))?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl<E: CommandExecutor> LiveProbe for SystemLiveProbe<E> {
+    fn inspect_family(
+        &self,
+        backend: FirewallBackend,
+        spec: &ManagedSetSpec,
+        action: FirewallAction,
+        target: Option<IpAddr>,
+        cancellation: &dyn Cancellation,
+    ) -> Result<FamilyInspection, AppError> {
+        cancellation.check()?;
+        let set_name = match backend {
+            FirewallBackend::Iptables => &spec.set_name,
+            FirewallBackend::Nftables => crate::nftables::SET_NAME,
+        };
+        if target.is_some_and(|target| target.is_ipv4() != (spec.family == AddressFamily::Ipv4)) {
+            return Ok(FamilyInspection::unknown(
+                spec.family,
+                Some(set_name),
+                "Address and managed-set families do not match",
+            ));
+        }
+        let unknown_during_migration = |detail: String| {
+            let mut unknown = FamilyInspection::unknown(spec.family, Some(set_name), detail);
+            unknown.membership = target.map(|_| Membership::Unknown);
+            unknown
+        };
+        let migration_before = self.migration_evidence(backend, spec.family);
+        cancellation.check()?;
+        if let Some(detail) = migration_before {
+            return Ok(unknown_during_migration(detail));
+        }
+        let observation = match backend {
+            FirewallBackend::Iptables => {
+                self.inspect_iptables_family(spec, action, target, cancellation)
+            }
+            FirewallBackend::Nftables => crate::nftables::inspect(
+                |args| self.probe_nft(args),
+                spec,
+                action,
+                target,
+                cancellation,
+            ),
+        }?;
+        cancellation.check()?;
+        let migration_after = self.migration_evidence(backend, spec.family);
+        cancellation.check()?;
+        Ok(migration_after.map_or(observation, unknown_during_migration))
     }
 
     fn inspect_timer(&self, cancellation: &dyn Cancellation) -> Result<TimerInspection, AppError> {
@@ -722,7 +865,13 @@ mod tests {
             steps.extend(round(&spec, Some(target), 17, &rules, response(0, "", "")));
             let probe = SystemLiveProbe::new(ScriptedExecutor::new(steps));
             let result = probe
-                .inspect_family(&spec, FirewallAction::Drop, Some(target), &NoCancellation)
+                .inspect_family(
+                    FirewallBackend::Iptables,
+                    &spec,
+                    FirewallAction::Drop,
+                    Some(target),
+                    &NoCancellation,
+                )
                 .expect("inspection");
             assert_eq!(result.enforcement, Verification::Verified);
             assert_eq!(result.membership, Some(Membership::Present));
@@ -755,7 +904,13 @@ mod tests {
             ));
             let probe = SystemLiveProbe::new(ScriptedExecutor::new(steps));
             let result = probe
-                .inspect_family(&spec, FirewallAction::Drop, Some(target), &NoCancellation)
+                .inspect_family(
+                    FirewallBackend::Iptables,
+                    &spec,
+                    FirewallAction::Drop,
+                    Some(target),
+                    &NoCancellation,
+                )
                 .expect("inspection");
             assert_eq!(result.membership, Some(expected));
             assert_eq!(result.stable, expected != Membership::Unknown);
@@ -786,7 +941,13 @@ mod tests {
             steps.push(step("iptables", &["-S"], response(0, &wiring(&spec), "")));
             let probe = SystemLiveProbe::new(ScriptedExecutor::new(steps));
             let result = probe
-                .inspect_family(&spec, FirewallAction::Drop, None, &NoCancellation)
+                .inspect_family(
+                    FirewallBackend::Iptables,
+                    &spec,
+                    FirewallAction::Drop,
+                    None,
+                    &NoCancellation,
+                )
                 .expect("partial inspection");
             assert_eq!(result.set_state, Verification::Unknown);
             assert_eq!(result.enforcement, Verification::Unknown);
@@ -810,6 +971,7 @@ mod tests {
         let probe = SystemLiveProbe::new(ScriptedExecutor::new(steps));
         let result = probe
             .inspect_family(
+                FirewallBackend::Iptables,
                 &spec,
                 FirewallAction::Drop,
                 Some("203.0.113.7".parse().expect("IP")),
@@ -967,7 +1129,13 @@ mod tests {
             steps.extend(round(&spec, Some(target), count, &rules, second_membership));
             let probe = SystemLiveProbe::new(ScriptedExecutor::new(steps));
             let result = probe
-                .inspect_family(&spec, FirewallAction::Drop, Some(target), &NoCancellation)
+                .inspect_family(
+                    FirewallBackend::Iptables,
+                    &spec,
+                    FirewallAction::Drop,
+                    Some(target),
+                    &NoCancellation,
+                )
                 .expect("inspection");
             assert_eq!(result.enforcement, Verification::Unknown);
             assert!(!result.stable);
@@ -1000,8 +1168,13 @@ mod tests {
         }
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let probe = SystemLiveProbe::new(CancellingExecutor(std::sync::Arc::clone(&cancelled)));
-        let result =
-            probe.inspect_family(&spec(false), FirewallAction::Drop, None, cancelled.as_ref());
+        let result = probe.inspect_family(
+            FirewallBackend::Iptables,
+            &spec(false),
+            FirewallAction::Drop,
+            None,
+            cancelled.as_ref(),
+        );
         assert!(matches!(result, Err(AppError::Interrupted)));
     }
 

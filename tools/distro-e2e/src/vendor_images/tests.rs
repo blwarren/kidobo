@@ -60,6 +60,7 @@ fn runner(root: &Path) -> Runner {
         report,
         command_poll_interval: Duration::from_millis(1),
         ignore_cancellation: false,
+        firewall_backend: crate::FirewallBackend::default(),
     }
 }
 

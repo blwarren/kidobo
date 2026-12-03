@@ -506,6 +506,7 @@ fn summary(document: &Value) -> String {
         "configured_required_targets",
         "advisory_targets",
         "coverage",
+        "firewall_backend",
         "validation_contract",
         "requested_parallelism",
         "effective_parallelism",

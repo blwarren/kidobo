@@ -234,7 +234,9 @@ fn execute_inner(
     runner.report.document["warnings"] = json!(summary.warnings);
     runner.report.document["all_selected_targets_passed"] =
         json!(summary.all_selected_targets_passed);
-    runner.report.document["release_gate_passed"] = json!(summary.release_gate_passed);
+    runner.report.document["release_gate_passed"] = json!(
+        runner.firewall_backend == super::FirewallBackend::Iptables && summary.release_gate_passed
+    );
     runner.report.document["platforms"] = json!(summary.platforms);
     runner.report.document["active_targets"] = json!([]);
     runner.report.save()?;
@@ -422,6 +424,7 @@ printf '%s\n' '=== kidobo service journal ==='; journalctl -u kidobo-sync.servic
         "seconds": trial.started.elapsed().as_secs_f64(), "image": target.image,
         "vendor_image": target.vendor_image,
         "preparation":trial.preparation, "validation_contract":crate::contract::VERSION,
+        "firewall_backend":runner.firewall_backend,
         "image_fingerprint": image_fingerprint, "diagnostic_errors": diagnostic_errors,
         "diagnostic_warnings": diagnostic_warnings,
     });

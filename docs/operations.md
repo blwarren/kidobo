@@ -1,7 +1,7 @@
 # Operating Kidobo
 
-Kidobo runs one-shot commands. `sync` applies saved sources to firewall and
-ipset enforcement; `flush` removes managed enforcement. Run the commands below
+Kidobo runs one-shot commands. `sync` applies saved sources to the selected
+firewall backend. `flush` removes managed enforcement. Run the commands below
 on the intended Linux host with the required privileges. For configuration keys
 and paths, see [Configuration](configuration.md).
 
@@ -76,9 +76,10 @@ After reviewing the report and resolving failures, apply the changes:
 sudo kidobo sync
 ```
 
-Repeat sync after source or configuration changes. A successful sync replaces
-the enabled families' sets and leaves one managed `INPUT` jump per enabled
-family at position 1. Use [status and check](#inspect-live-state-and-saved-bans)
+Repeat sync after source or configuration changes. On iptables, sync leaves
+one managed `INPUT` jump per enabled family at position 1. On native nftables,
+each enabled family gets a dedicated `kidobo` table with one jump from its
+input hook to the managed rules. Use [status and check](#inspect-live-state-and-saved-bans)
 to verify the result.
 
 Kidobo exempts tracked `ESTABLISHED,RELATED` traffic in the reply direction
@@ -100,6 +101,21 @@ this policy. Upgrading the binary alone does not change live rules. Until sync
 succeeds, `status` and `check` report legacy wiring as unknown and request sync.
 An established-traffic exemption without the reply-direction restriction is also
 reported as unknown. Missing connection-tracking support causes sync to fail visibly.
+
+### Switch firewall backends
+
+Set `backend = "nftables"` under `[firewall]`, install the distro's `nft`
+command, and run `sudo kidobo sync`. The timer also applies this choice on
+its next scheduled sync. Keep the previous backend's tools available until
+the first successful sync. Kidobo verifies the new enforcement for every
+enabled family before removing the previous rules. An interrupted switch
+or incomplete cleanup can leave both backends enforcing. Correct the reported
+failure and rerun sync to finish the switch.
+
+To switch back, set `backend = "iptables"`, restore its tools, and run sync
+with `nft` still available for cleanup. Keep Kidobo's native tables out of
+external firewall persistence scripts. The Kidobo timer rebuilds them after
+reboot. If a host firewall reload removes them, rerun Kidobo sync.
 
 ## Preview a sync
 

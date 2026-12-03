@@ -397,32 +397,52 @@ uninstall_scoped_artifacts() (
     remove_path "${TARGET_PATH}" "binary"
 )
 
-run_config_aware_flush() {
+run_installed_kidobo() {
     if [[ ! -x "${TARGET_PATH}" ]]; then
-        echo "${BINARY_NAME} binary not found at ${TARGET_PATH}; skipping flush command"
+        echo "${BINARY_NAME} binary not found at ${TARGET_PATH}"
         return 1
     fi
 
+    if [[ -n "${KIDOBO_ROOT_OVERRIDE}" || "${EUID}" -eq 0 ]]; then
+        "${TARGET_PATH}" "$@"
+    elif has_cmd sudo; then
+        sudo -n "${TARGET_PATH}" "$@"
+    else
+        "${TARGET_PATH}" "$@"
+    fi
+}
+
+run_config_aware_flush() {
     echo "running ${BINARY_NAME} flush"
     # --uninstall authorizes cleanup; older binaries need plain flush without a TTY prompt.
-    if [[ -n "${KIDOBO_ROOT_OVERRIDE}" ]]; then
-        if "${TARGET_PATH}" flush </dev/null; then
-            return 0
-        fi
-    elif [[ "${EUID}" -eq 0 ]]; then
-        if "${TARGET_PATH}" flush </dev/null; then
-            return 0
-        fi
-    elif has_cmd sudo; then
-        if sudo -n "${TARGET_PATH}" flush </dev/null; then
-            return 0
-        fi
-    elif "${TARGET_PATH}" flush </dev/null; then
+    if run_installed_kidobo flush </dev/null; then
         return 0
     fi
 
     echo "${BINARY_NAME} flush failed; no direct firewall cleanup was attempted" >&2
     return 1
+}
+
+check_uninstall_cleanup_tools() {
+    local diagnostic status=0
+    diagnostic=$(run_installed_kidobo flush --preflight </dev/null 2>&1) || status=$?
+    if [[ "${status}" -eq 0 ]]; then
+        return 0
+    fi
+    if [[ "${status}" -ne 2 || "${diagnostic}" != *"unexpected argument '--preflight' found"* ]]; then
+        printf 'uninstall aborted: %s\n' "${diagnostic}" >&2
+        return 1
+    fi
+
+    local tool version_argument
+    for tool in ipset iptables ip6tables; do
+        version_argument="-V"
+        if [[ "${tool}" == ipset ]]; then version_argument=version; fi
+        if ! run_with_optional_sudo "${tool}" "${version_argument}" >/dev/null; then
+            echo "uninstall aborted: full flush requires ${tool}; restore it before uninstall" >&2
+            return 1
+        fi
+    done
 }
 
 read_systemd_unit_state() {
@@ -562,15 +582,7 @@ uninstall_artifacts() {
         return $?
     fi
 
-    local tool version_argument
-    for tool in ipset iptables ip6tables; do
-        version_argument="-V"
-        if [[ "${tool}" == ipset ]]; then version_argument=version; fi
-        if ! run_with_optional_sudo "${tool}" "${version_argument}" >/dev/null; then
-            echo "uninstall aborted: full flush requires ${tool}; restore it before uninstall" >&2
-            return 1
-        fi
-    done
+    check_uninstall_cleanup_tools || return 1
 
     local timer_was_active=0
     local timer_present=0

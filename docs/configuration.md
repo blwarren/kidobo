@@ -29,6 +29,7 @@ when an optional key is omitted. Unknown tables and keys are errors.
 
 | Key | Default | Accepted value |
 | --- | --- | --- |
+| `firewall.backend` | `iptables` | `iptables` uses the host's iptables commands and ipset. `nftables` uses native nftables tables and sets. |
 | `ipset.set_name` | Required | Nonempty IPv4 set name, at most 31 characters, using only letters, digits, `_`, `-`, or `.`; must not start with `-`. |
 | `ipset.set_name_v6` | `<set_name>-v6` | Explicit names follow the IPv4 name rules and must be distinct. The derived name must fit the 31-character limit when IPv6 is enabled; supply an explicit name if needed. With IPv6 disabled, an overlong derived name is accepted. |
 | `ipset.enable_ipv6` | `true` | Boolean. When false, sync skips IPv6 set updates and attempts to remove existing managed IPv6 enforcement. |
@@ -37,6 +38,18 @@ when an optional key is omitted. Unknown tables and keys are errors.
 | `ipset.hashsize` | `65536` | Positive power of two fitting in a 32-bit unsigned integer. |
 | `ipset.maxelem` | `500000` | Integer from `1` through `500000`, per managed set. |
 | `ipset.timeout` | `0` | Integer seconds from `0` through `2147483`; `0` means entries do not expire. |
+
+To opt in to native nftables, add this table to `config.toml`:
+
+```toml
+[firewall]
+backend = "nftables"
+```
+
+Both backends read `enable_ipv6`, `chain_action`, `maxelem`, and `timeout`
+from `[ipset]`. The set names, `set_type`, and `hashsize` apply to iptables.
+The native backend reserves the `kidobo` table and `blocked_sources` set in
+each enabled address family. See [switching firewall backends](operations.md#switch-firewall-backends).
 
 The configured action applies after the default `ESTABLISHED,RELATED`
 connection-tracking exemption in the reply direction. No setting is needed to

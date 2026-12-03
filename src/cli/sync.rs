@@ -16,7 +16,9 @@ use kidobo_adapters::storage::FileSyncStorage;
 use kidobo_adapters::sync_observer::LoggingSyncObserver;
 use kidobo_adapters::sync_sources::build_sync_source_registry;
 use kidobo_adapters::temporary_bans::{FileTemporaryBanRepository, SystemClock};
-use kidobo_app::sync::{self, AddressFamily, SyncDependencies, SyncEvent, SyncObserver};
+use kidobo_app::sync::{
+    self, AddressFamily, FirewallBackend, SyncDependencies, SyncEvent, SyncObserver,
+};
 
 pub fn run_sync_command(timer: bool, io: &mut CliIo<'_>) -> Result<(), KidoboError> {
     let started = Instant::now();
@@ -29,7 +31,7 @@ pub fn run_sync_command(timer: bool, io: &mut CliIo<'_>) -> Result<(), KidoboErr
     let locks = FileLockManager;
     let firewall_lock = SystemFirewallTransactionLock::new(&request);
     let sources = build_sync_source_registry(env!("CARGO_PKG_VERSION"))?;
-    let enforcement = SystemEnforcementBackend::default();
+    let enforcement = SystemEnforcementBackend::default().with_input(&request);
     let observer = CliSyncObserver {
         logs: LoggingSyncObserver::new(timer),
         output: RefCell::new(&mut *io.stderr),
@@ -122,7 +124,14 @@ fn render_summary(
     view.heading(output, "Synchronization complete")?;
     view.table(
         output,
-        &["Family", "Networks/CIDRs", "Kernel entries"],
+        &[
+            "Family",
+            "Networks/CIDRs",
+            match outcome.backend {
+                FirewallBackend::Iptables => "Kernel entries",
+                FirewallBackend::Nftables => "Submitted entries",
+            },
+        ],
         &[
             vec![
                 "IPv4".into(),
@@ -162,8 +171,12 @@ fn log_summary(outcome: &sync::SyncOutcome) {
         source_count("asn-bans"),
         source_count("config-safelist") + source_count("github-metadata")
     );
+    let set_kind = match outcome.backend {
+        FirewallBackend::Iptables => "ipset",
+        FirewallBackend::Nftables => "nftables",
+    };
     info!(
-        "sync final ipset counts: ipv4={} ipv6={}",
+        "sync final {set_kind} counts: ipv4={} ipv6={}",
         outcome.ipv4_entries, outcome.ipv6_entries
     );
     info!(
@@ -271,6 +284,7 @@ mod tests {
             Presentation::new(120, false),
             &mut output,
             &SyncOutcome {
+                backend: super::FirewallBackend::Iptables,
                 ipv4_entries: 12,
                 ipv6_entries: 34,
                 ipv4_kernel_entries: 13,

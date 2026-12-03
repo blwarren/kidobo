@@ -24,7 +24,11 @@ with open(sys.argv[1], encoding="utf-8") as source:
     manifest = json.load(source)
 if manifest["version"] != 1:
     raise SystemExit("unsupported guest check manifest")
-for name, count in manifest["profiles"][sys.argv[2]][sys.argv[3]].items():
+profile, phase = sys.argv[2:]
+checks = manifest["profiles"][profile][phase]
+if profile == "native":
+    checks = manifest["profiles"]["candidate"][phase] | checks
+for name, count in checks.items():
     for _ in range(count):
         print(f"E2E_CHECK\t{name}\tPLAN\tscenario scheduled; expectation follows at START", file=sys.stderr)
 PYPLAN

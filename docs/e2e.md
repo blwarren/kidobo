@@ -84,6 +84,11 @@ The required release targets are Debian 12/13 and Ubuntu 24.04/26.04. Publicatio
 including advisory Fedora 44/45 and AlmaLinux 9/10. Results apply to the recorded environment
 and running kernel.
 
+`just e2e --firewall-backend nftables` selects the native candidate lane on the same targets.
+For backend changes, run both lanes with the same candidate archive and verify that every
+selected target passed in each `results.json`. Native runs identify `firewall_backend` as
+`nftables` and are separate from the iptables publication gate.
+
 Wait for the runner to finish successfully, then read the run's `results.json`. For a detached
 run, check the saved `exit-status` described in [Run the matrix](#run-the-matrix).
 
@@ -262,6 +267,7 @@ just e2e
 just e2e --required-only
 just e2e --distro debian-12 --keep-failed
 just e2e --archive "${RELEASE_ARCHIVE:?set RELEASE_ARCHIVE}" --tag "${RELEASE_TAG:?set RELEASE_TAG}"
+just e2e --firewall-backend nftables --archive "${RELEASE_ARCHIVE:?set RELEASE_ARCHIVE}" --tag "${RELEASE_TAG:?set RELEASE_TAG}"
 just e2e-published
 just e2e-published "${RELEASE_TAG:?set RELEASE_TAG}" --distro debian-12
 just e2e-artifact "${RELEASE_ARCHIVE:?set RELEASE_ARCHIVE}" "${RELEASE_TAG:?set RELEASE_TAG}"
@@ -282,7 +288,12 @@ The candidate lane covers initialization, configuration preservation, offline in
 IPv4/IPv6 blocked and allowed traffic, safelists, source edits, systemd/timers, reboot recovery,
 failure preservation, upgrade, flush, and uninstall. Network namespaces and deterministic HTTP/IRR
 fixtures live inside guests. ASN checks execute packaged `bgpq4` against the local fixture.
-External IRR availability is outside the gate. Each target retains its installed iptables backend.
+External IRR availability is outside the gate. The default lane retains each target's installed
+iptables backend. The native lane also provisions the distro's `nftables` package, validates
+native IPv4 and IPv6 kernel support, and runs native-only sync, inspection, and uninstall with
+iptables tools absent from the application command path. It exercises reply-only behavior on
+open TCP sessions and verifies candidate migration to nftables and back through live rules,
+set membership, packet counters, and preserved saved bans.
 
 Blocked traffic requires both a DROP-rule packet-counter increase and working allowed control
 traffic. Paired IPv4/IPv6 probes run concurrently with one-second blocked-connect deadlines.

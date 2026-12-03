@@ -4,6 +4,9 @@ use std::fs;
 use std::path::Path;
 
 use kidobo_app::flush::{FirewallFamily as AppFirewallFamily, FlushBackend};
+use kidobo_app::paths::PathResolutionInput;
+use kidobo_core::AddressFamily;
+use kidobo_core::config::FirewallBackend;
 
 use crate::command_runner::{SudoCommandRunner, SystemCommandExecutor};
 use crate::ipset::{IpsetCommandRunner, is_missing_set_result};
@@ -13,13 +16,24 @@ use crate::iptables::{FirewallCommandRunner, FirewallFamily, cleanup_firewall_wi
 #[derive(Debug)]
 pub struct CommandFlushBackend<R> {
     runner: R,
+    input: Option<PathResolutionInput>,
 }
 
 impl<R> CommandFlushBackend<R> {
     #[must_use]
     /// Creates a flush backend around the supplied runner.
     pub fn new(runner: R) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            input: None,
+        }
+    }
+
+    #[must_use]
+    /// Enables inspection and cleanup of pending firewall transitions in the runtime namespace.
+    pub fn with_input(mut self, input: &PathResolutionInput) -> Self {
+        self.input = Some(input.clone());
+        self
     }
 }
 
@@ -36,10 +50,15 @@ impl<R> FlushBackend for CommandFlushBackend<R>
 where
     R: FirewallCommandRunner + IpsetCommandRunner,
 {
-    fn check_cleanup_tools(&self) -> Result<(), String> {
-        for tool in ["ipset", "iptables", "ip6tables"] {
+    fn check_cleanup_tools(&self, backend: FirewallBackend) -> Result<(), String> {
+        let tools: &[&str] = match backend {
+            FirewallBackend::Iptables => &["ipset", "iptables", "ip6tables"],
+            FirewallBackend::Nftables => &["nft"],
+        };
+        for &tool in tools {
             let result = match tool {
                 "ipset" => IpsetCommandRunner::run(&self.runner, tool, &["version"]),
+                "nft" => IpsetCommandRunner::run(&self.runner, tool, &["--version"]),
                 _ => FirewallCommandRunner::run(&self.runner, tool, &["-V"]),
             }
             .map_err(|error| format!("full flush requires {tool}: {error}"))?;
@@ -51,16 +70,48 @@ where
                 ));
             }
         }
+        if let Some(input) = &self.input {
+            crate::firewall_migration::check_cleanup(&self.runner, input, backend)?;
+        }
         Ok(())
     }
 
-    fn cleanup_firewall(&self, family: AppFirewallFamily) -> Result<(), String> {
+    fn cleanup_firewall(
+        &self,
+        backend: FirewallBackend,
+        family: AppFirewallFamily,
+    ) -> Result<(), String> {
+        if backend == FirewallBackend::Nftables {
+            let family = match family {
+                AppFirewallFamily::Ipv4 => AddressFamily::Ipv4,
+                AppFirewallFamily::Ipv6 => AddressFamily::Ipv6,
+            };
+            return crate::nftables::remove(
+                |args| IpsetCommandRunner::run_os(&self.runner, "nft", args),
+                family,
+            )
+            .map_err(|error| format!("native firewall cleanup failed for {family:?}: {error}"));
+        }
         let family = match family {
             AppFirewallFamily::Ipv4 => FirewallFamily::Ipv4,
             AppFirewallFamily::Ipv6 => FirewallFamily::Ipv6,
         };
         cleanup_firewall_wiring(&self.runner, family)
             .map_err(|error| format!("firewall cleanup failed for {family:?}: {error}"))
+    }
+
+    fn cleanup_backend_residue(
+        &self,
+        backend: FirewallBackend,
+        selected_complete: bool,
+    ) -> Result<(), String> {
+        if let Some(input) = &self.input {
+            crate::firewall_migration::cleanup_residue(&self.runner, input, backend)?;
+            if selected_complete {
+                crate::firewall_migration::clear_after_flush(input)?;
+            }
+        }
+        Ok(())
     }
 
     fn destroy_ipset(&self, set_name: &str) -> Result<(), String> {

@@ -209,6 +209,13 @@ impl DefaultUninstallFixture {
         write_executable(
             &install_dir.join("kidobo"),
             r#"#!/bin/bash
+if [[ "$*" == "flush --preflight" ]]; then
+    case "${KIDOBO_TEST_PREFLIGHT:-legacy}" in
+        legacy) printf "%s\n" "error: unexpected argument '--preflight' found" >&2; exit 2 ;;
+        success) exit 0 ;;
+        unavailable) printf '%s\n' "full flush requires nft" >&2; exit 1 ;;
+    esac
+fi
 printf 'flush\n' >> "$KIDOBO_TEST_EVENTS"
 exit "${KIDOBO_TEST_FLUSH_STATUS:-0}"
 "#,
@@ -328,6 +335,9 @@ uninstall_artifacts
             &self.install_dir.join("kidobo"),
             r#"#!/bin/bash
 set -euo pipefail
+if [[ "$*" == 'flush --preflight' ]]; then
+    KIDOBO_ROOT="$KIDOBO_TEST_ROOT" exec "$KIDOBO_TEST_BINARY" "$@"
+fi
 [[ "$#" == 1 && "$1" == flush ]]
 printf 'flush\n' >> "$KIDOBO_TEST_EVENTS"
 KIDOBO_ROOT="$KIDOBO_TEST_ROOT" "$KIDOBO_TEST_BINARY" "$@"
@@ -831,6 +841,31 @@ fn default_uninstall_preserves_scheduling_and_files_when_cleanup_tools_are_missi
         );
         fixture.assert_preserved();
     }
+}
+
+#[test]
+fn default_uninstall_uses_backend_aware_preflight_before_scheduling_or_removal() {
+    let native = DefaultUninstallFixture::new();
+    let output = native
+        .command()
+        .env("KIDOBO_TEST_PREFLIGHT", "success")
+        .env("KIDOBO_TEST_MISSING_TOOL", "ipset")
+        .output()
+        .expect("native uninstall");
+    assert!(output.status.success(), "{output:?}");
+    assert!(native.events().iter().any(|event| event == "flush"));
+    assert!(!native.install_dir.join("kidobo").exists());
+
+    let unavailable = DefaultUninstallFixture::new();
+    let output = unavailable
+        .command()
+        .env("KIDOBO_TEST_PREFLIGHT", "unavailable")
+        .output()
+        .expect("missing native prerequisite");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires nft"));
+    assert!(!unavailable.log.exists());
+    unavailable.assert_preserved();
 }
 
 #[test]

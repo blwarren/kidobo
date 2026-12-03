@@ -7,7 +7,7 @@ use crate::cli::CliIo;
 use crate::cli::args::{Command, LookupFormat};
 use crate::cli::blocklist::{run_ban_command, run_unban_command};
 use crate::cli::doctor::run_doctor_command;
-use crate::cli::flush::run_flush_command;
+use crate::cli::flush::{run_flush_command, run_flush_preflight};
 use crate::cli::init::run_init_command;
 use crate::cli::sync::run_sync_command;
 use crate::error::KidoboError;
@@ -59,7 +59,12 @@ pub fn dispatch_with(command: Command, io: &mut CliIo<'_>) -> Result<(), KidoboE
                 run_sync_command(timer, io)
             }
         }
-        Command::Flush { cache_only, yes } => run_flush_command(cache_only, yes, io),
+        Command::Flush {
+            preflight: true, ..
+        } => run_flush_preflight(),
+        Command::Flush {
+            cache_only, yes, ..
+        } => run_flush_command(cache_only, yes, io),
         Command::Lookup { ip, file, format } => run_lookup_command(ip, file, format, io),
         Command::Ban {
             target,

@@ -14,7 +14,7 @@ with the systemd timer.
   enforcement and systemd. Other architectures require a source build and are untested.
 - The installer uses Bash, `curl`, `tar`, `sha256sum`, and standard file
   installation tools. Custom-root uninstall also requires GNU `realpath`.
-- Host checks and enforcement use `sudo`, `ipset`, and `iptables`.
+- Firewall enforcement uses iptables and ipset by default. [Native nftables](docs/configuration.md#managed-sets-and-firewall-action) is opt-in.
   IPv6 (enabled by default), full cleanup, and host uninstall also need
   `ip6tables`. ASN resolution and the full `doctor` check need `bgpq4`.
 - Scheduled syncs with the supplied timer require systemd.

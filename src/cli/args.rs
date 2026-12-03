@@ -287,8 +287,8 @@ pub enum Command {
         format: Option<ReportFormat>,
     },
     #[command(
-        about = "Sync local+remote blocklists into firewall/ipset state",
-        long_about = "Load sources, subtract safelists, collapse entries, and update managed ipsets and firewall wiring. Validate both enabled families before replacing either set; each set replacement is atomic.",
+        about = "Sync local and remote blocklists to the firewall",
+        long_about = "Load sources, subtract safelists, collapse entries, and update managed address sets and firewall wiring. Validate both enabled families before replacing either set. Each set replacement is atomic.",
         after_help = "Examples: sudo kidobo sync\n          sudo kidobo sync --timer\n          sudo kidobo sync --dry-run\n          sudo kidobo sync --dry-run --allow-network"
     )]
     Sync {
@@ -312,16 +312,15 @@ pub enum Command {
     },
     #[command(
         about = "Best-effort cleanup of kidobo runtime state",
-        long_about = "Remove Kidobo's managed firewall rules, ipsets, and remote cache. Preserve local bans, configuration, and temporary-ban records. --cache-only clears the remote cache while preserving enforcement.",
+        long_about = "Remove Kidobo's managed firewall rules, address sets, and remote cache. Preserve local bans, configuration, and temporary-ban records. --cache-only clears the remote cache while preserving enforcement.",
         after_help = "Examples: sudo kidobo flush --yes\n          kidobo flush --cache-only"
     )]
     Flush {
         #[arg(long, help = "Confirm full removal without an interactive prompt")]
         yes: bool,
-        #[arg(
-            long = "cache-only",
-            help = "Only clear cached remote source files (leave firewall/ipset state unchanged)"
-        )]
+        #[arg(long, hide = true, conflicts_with_all = ["yes", "cache_only"])]
+        preflight: bool,
+        #[arg(long = "cache-only", help = "Only clear cached remote source files")]
         cache_only: bool,
     },
     #[command(

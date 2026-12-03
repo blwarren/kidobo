@@ -16,15 +16,16 @@ use kidobo_app::inspection::{
 use kidobo_app::lookup::LookupInput;
 
 pub fn status(format: ReportFormat, io: &mut CliIo<'_>) -> Result<(), KidoboError> {
+    let paths = path_resolution_input_from_process(None);
     let mut report = inspection::status(
-        &path_resolution_input_from_process(None),
+        &paths,
         &StatusDependencies {
             cancellation: &super::interrupt::SigintCancellation,
             paths: &SystemPathResolver,
             configs: &FileConfigRepository,
             saved_counts: &SystemSavedBanCountReader,
             clock: &SystemClock,
-            live_probe: &SystemLiveProbe::default(),
+            live_probe: &SystemLiveProbe::default().with_input(&paths),
         },
     )?;
     report.configuration_detail = redact_urls(&report.configuration_detail);
@@ -154,16 +155,17 @@ fn redact_family(family: &mut FamilyInspection) {
 }
 
 pub fn check(ip: IpAddr, format: ReportFormat, io: &mut CliIo<'_>) -> Result<(), KidoboError> {
+    let request = CheckRequest {
+        paths: path_resolution_input_from_process(None),
+        target: ip,
+    };
     let mut report = inspection::check(
-        &CheckRequest {
-            paths: path_resolution_input_from_process(None),
-            target: ip,
-        },
+        &request,
         &CheckDependencies {
             cancellation: &super::interrupt::SigintCancellation,
             paths: &SystemPathResolver,
             configs: &FileConfigRepository,
-            live_probe: &SystemLiveProbe::default(),
+            live_probe: &SystemLiveProbe::default().with_input(&request.paths),
         },
     )?;
     match offline_evidence(ip) {

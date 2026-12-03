@@ -495,7 +495,10 @@ fn verify_managed_references(
     check_managed_references(family, &listing.stdout)
 }
 
-fn check_managed_references(family: FirewallFamily, listing: &str) -> Result<(), FirewallError> {
+pub(crate) fn check_managed_references(
+    family: FirewallFamily,
+    listing: &str,
+) -> Result<(), FirewallError> {
     for rule in listing.lines().filter(|line| !line.is_empty()) {
         if rule.starts_with("-P ") || rule.starts_with("-N ") {
             continue;
@@ -516,6 +519,33 @@ fn check_managed_references(family: FirewallFamily, listing: &str) -> Result<(),
         }
     }
     Ok(())
+}
+
+pub(crate) fn verify_activated_wiring(
+    runner: &dyn FirewallCommandRunner,
+    family: FirewallFamily,
+    set: &str,
+    action: ChainAction,
+) -> Result<(), FirewallError> {
+    let listing = run_checked(runner, family.binary(), &["-S"])?;
+    check_managed_references(family, &listing.stdout)?;
+    let managed = listing
+        .stdout
+        .lines()
+        .filter_map(|line| rule_body(line, KIDOBO_CHAIN_NAME))
+        .collect::<Vec<_>>();
+    if let [reply, block] = managed.as_slice()
+        && matches_reply_exemption(reply)
+        && managed_block_rule(family, block) == Some((set, action))
+        && exact_jump_positions(&listing.stdout, KIDOBO_CHAIN_NAME) == [1]
+        && !staging_chain_present(&listing.stdout)
+    {
+        return Ok(());
+    }
+    Err(FirewallError::InvalidRuleListing {
+        family,
+        rule: "could not verify new Kidobo input wiring for backend handoff".to_owned(),
+    })
 }
 
 pub(crate) fn is_supported_managed_reference(rule: &str) -> bool {

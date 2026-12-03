@@ -57,6 +57,7 @@ impl Fixture {
             // Keep instrumentation output outside the state whose immutability is tested.
             .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
             .env("KIDOBO_ROOT", &self.root)
+            .env("TMPDIR", self.temp.path())
             .env("PATH", &self.bin)
             .env("KIDOBO_TEST_TOOL_LOG", self.temp.path().join("tool.log"))
             .env("KIDOBO_LOG_FORMAT", "journal")
@@ -166,6 +167,63 @@ fn config(enable_ipv6: bool) -> String {
 
 fn json_output(output: &Output) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).expect("JSON command output")
+}
+
+#[test]
+fn native_check_uses_nft_and_reports_an_overlap_as_unknown() {
+    let config = format!("{}\n[firewall]\nbackend = 'nftables'\n", config(false));
+    let fixture = Fixture::new(Some(&config), Some(""), Some("version = 1\n"));
+    fixture.write_tool(
+        "nft",
+        r#"case "$*" in
+"-j -t -s -a list table ip kidobo")
+    printf '%s\n' '{"nftables":[
+        {"table":{"family":"ip","name":"kidobo","handle":1}},
+        {"set":{"family":"ip","table":"kidobo","name":"blocked_sources","type":"ipv4_addr","flags":["interval"],"handle":2}},
+        {"chain":{"family":"ip","table":"kidobo","name":"INPUT","type":"filter","hook":"input","prio":-1,"policy":"accept"}},
+        {"chain":{"family":"ip","table":"kidobo","name":"kidobo_input"}},
+        {"rule":{"family":"ip","table":"kidobo","chain":"INPUT","expr":[{"jump":{"target":"kidobo_input"}}],"comment":"kidobo:managed-input:v1"}},
+        {"rule":{"family":"ip","table":"kidobo","chain":"kidobo_input","expr":[
+            {"match":{"op":"in","left":{"ct":{"key":"state"}},"right":["related","established"]}},
+            {"match":{"op":"==","left":{"ct":{"key":"direction"}},"right":"reply"}},
+            {"return":null}]}},
+        {"rule":{"family":"ip","table":"kidobo","chain":"kidobo_input","expr":[
+            {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@blocked_sources"}},
+            {"counter":null},{"drop":null}]}}
+    ]}' ;;
+"-t -s -a list table ip kidobo")
+    printf '%s\n' 'table ip kidobo { # handle 1' '    chain INPUT {' '    }' '}' ;;
+"get element ip kidobo blocked_sources { 203.0.113.7 }")
+    printf '%s\n' 'table ip kidobo {' '    set blocked_sources {' '        type ipv4_addr' \
+        '        flags interval' '        elements = { 203.0.113.0/24 }' '    }' '}' ;;
+"-j list chains ip")
+    if [ "${KIDOBO_TEST_NATIVE_OVERLAP:-0}" = '1' ]; then
+        printf '%s\n' '{"nftables":[{"chain":{"family":"ip","table":"filter","name":"kidobo-input"}}]}'
+    else
+        printf '%s\n' '{"nftables":[]}'
+    fi ;;
+*) exit 95 ;;
+esac
+"#,
+    );
+
+    for (overlap, code, verdict) in [("0", 0, "blocked"), ("1", 1, "unknown")] {
+        let output = fixture.run(
+            &["check", IPSET_MEMBERSHIP, "--format", "json"],
+            &[
+                ("KIDOBO_TEST_SANDBOX", "1"),
+                ("KIDOBO_TEST_NATIVE_OVERLAP", overlap),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let report = json_output(&output);
+        assert_eq!(report["verdict"], verdict);
+        assert_eq!(report["family"]["set_name"], "blocked_sources");
+        assert_eq!(report["family"]["entries"], serde_json::Value::Null);
+    }
+    let log = fixture.tool_log();
+    assert!(log.contains("nft get element ip kidobo blocked_sources { 203.0.113.7 }"));
+    assert!(log.lines().all(|line| line.starts_with("nft ")), "{log}");
 }
 
 #[test]

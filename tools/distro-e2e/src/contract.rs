@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(super) const VERSION: u64 = 5;
+pub(super) const VERSION: u64 = 6;
 
 pub(super) struct Selection<'a> {
     pub(super) profile: &'a str,
@@ -24,6 +24,14 @@ pub(super) fn validate(
     let expected = manifest["profiles"][profile][phase]
         .as_object()
         .ok_or_else(|| format!("unknown guest check profile {profile}/{phase}"))?;
+    if profile == "native" {
+        let inherited = manifest["profiles"]["candidate"][phase]
+            .as_object()
+            .ok_or_else(|| format!("unknown candidate phase {phase}"))?;
+        let mut combined = inherited.clone();
+        combined.extend(expected.clone());
+        return validate_inventory(document, command, &combined);
+    }
     validate_inventory(document, command, expected)
 }
 

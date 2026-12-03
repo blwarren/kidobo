@@ -1,6 +1,7 @@
 //! Ordered, fail-closed synchronization workflow and its enforcement port.
 
 pub use kidobo_core::AddressFamily;
+pub use kidobo_core::config::FirewallBackend;
 use kidobo_core::config::{Config, FirewallAction};
 use kidobo_core::network::{
     CanonicalCidr, Ipv4Cidr, Ipv6Cidr, split_by_family, subtract_safelist_ipv4,
@@ -40,6 +41,8 @@ pub struct ManagedSetSpec {
 /// Complete family-separated firewall and ipset enforcement plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnforcementPlan {
+    /// Firewall implementation selected by the locked configuration.
+    pub backend: FirewallBackend,
     /// IPv4 managed-set specification.
     pub ipv4: ManagedSetSpec,
     /// IPv6 managed-set specification, used only when enabled.
@@ -55,6 +58,7 @@ impl EnforcementPlan {
     /// Builds an enforcement plan from validated configuration.
     pub fn from_config(config: &Config) -> Self {
         Self {
+            backend: config.firewall.backend,
             ipv4: ManagedSetSpec {
                 family: AddressFamily::Ipv4,
                 set_name: config.ipset.set_name.clone(),
@@ -86,14 +90,32 @@ pub trait EnforcementBackend {
     /// Returns an error when any required firewall or ipset artifact cannot be prepared.
     fn ensure_artifacts(&self, plan: &EnforcementPlan) -> Result<(), AppError>;
 
+    /// Prepares and validates the requested replacements before any live set update.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a backend cannot prepare all requested replacements.
+    fn preflight(
+        &self,
+        _plan: &EnforcementPlan,
+        _ipv4: &[CanonicalCidr],
+        _ipv6: &[CanonicalCidr],
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+
     /// Atomically replaces one managed set with the supplied family-specific entries.
     ///
     /// # Errors
     ///
     /// Returns an error when the temporary set cannot be created, restored, swapped, or cleaned
     /// up according to the backend contract.
-    fn replace_set(&self, spec: &ManagedSetSpec, entries: &[CanonicalCidr])
-    -> Result<(), AppError>;
+    fn replace_set(
+        &self,
+        plan: &EnforcementPlan,
+        spec: &ManagedSetSpec,
+        entries: &[CanonicalCidr],
+    ) -> Result<(), AppError>;
 
     /// Activates and normalizes firewall wiring for the prepared sets.
     ///
@@ -227,6 +249,8 @@ pub struct SourceSummary {
 /// Successful synchronization result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncOutcome {
+    /// Backend that accepted the synchronized policy.
+    pub backend: FirewallBackend,
     /// Number of effective IPv4 CIDRs before kernel-specific /0 expansion.
     pub ipv4_entries: usize,
     /// Number of effective IPv6 CIDRs before kernel-specific /0 expansion.
@@ -397,6 +421,10 @@ pub fn execute(
     let entries = prepare_sync_entries(effective, &enforcement_plan)?;
 
     dependencies.cancellation.check()?;
+    dependencies
+        .enforcement
+        .preflight(&enforcement_plan, &entries.ipv4, &entries.ipv6)?;
+    dependencies.cancellation.check()?;
     promote_pending_caches(
         pending_promotions,
         dependencies.observer,
@@ -412,23 +440,31 @@ pub fn execute(
     )?;
     drop(firewall_lock);
 
-    if temporary_bans.prune_expired(cutoff)
-        && let Err(error) = dependencies
-            .temporary_bans
-            .save(&temporary_path, &temporary_bans)
-    {
-        dependencies.observer.notice(&Notice::warning(format!(
-            "sync enforcement completed but expired temporary ban cleanup failed; expired records remain inactive: {error}"
-        )));
-    }
+    prune_expired_bans(&mut temporary_bans, cutoff, &temporary_path, dependencies);
 
     Ok(SyncOutcome {
+        backend: enforcement_plan.backend,
         ipv4_entries: entries.ipv4_networks,
         ipv6_entries: entries.ipv6_networks,
         ipv4_kernel_entries: entries.ipv4.len(),
         ipv6_kernel_entries: entries.ipv6.len(),
         sources: summaries,
     })
+}
+
+fn prune_expired_bans(
+    temporary_bans: &mut kidobo_core::temporary_bans::TemporaryBans,
+    cutoff: u64,
+    path: &std::path::Path,
+    dependencies: &SyncDependencies<'_>,
+) {
+    if temporary_bans.prune_expired(cutoff)
+        && let Err(error) = dependencies.temporary_bans.save(path, temporary_bans)
+    {
+        dependencies.observer.notice(&Notice::warning(format!(
+            "sync enforcement completed but expired temporary ban cleanup failed; expired records remain inactive: {error}"
+        )));
+    }
 }
 
 pub(crate) fn prepare_sync_entries(
@@ -492,9 +528,11 @@ fn apply_enforcement(
     dependencies.observer.event(SyncEvent::EnforcementStarted);
     if enforcement_plan.enable_ipv6 {
         start_stage(dependencies.observer, SyncStage::ApplyIpv6);
-        dependencies
-            .enforcement
-            .replace_set(&enforcement_plan.ipv6, ipv6_entries)?;
+        dependencies.enforcement.replace_set(
+            enforcement_plan,
+            &enforcement_plan.ipv6,
+            ipv6_entries,
+        )?;
         dependencies
             .observer
             .event(SyncEvent::FamilyReplaced(AddressFamily::Ipv6));
@@ -503,7 +541,7 @@ fn apply_enforcement(
     start_stage(dependencies.observer, SyncStage::ApplyIpv4);
     dependencies
         .enforcement
-        .replace_set(&enforcement_plan.ipv4, ipv4_entries)?;
+        .replace_set(enforcement_plan, &enforcement_plan.ipv4, ipv4_entries)?;
     dependencies
         .observer
         .event(SyncEvent::FamilyReplaced(AddressFamily::Ipv4));
@@ -1145,8 +1183,18 @@ mod tests {
             self.result_for("ensure")
         }
 
+        fn preflight(
+            &self,
+            _plan: &EnforcementPlan,
+            _ipv4: &[CanonicalCidr],
+            _ipv6: &[CanonicalCidr],
+        ) -> Result<(), AppError> {
+            self.result_for("preflight")
+        }
+
         fn replace_set(
             &self,
+            _plan: &EnforcementPlan,
             spec: &ManagedSetSpec,
             entries: &[CanonicalCidr],
         ) -> Result<(), AppError> {
@@ -2435,6 +2483,51 @@ mod tests {
                 "unexpected side effect for {family}, staged={staged}: {events:?}"
             );
         }
+    }
+
+    #[test]
+    fn failed_backend_preflight_keeps_caches_and_firewall_replacements_pending() {
+        let ledger = Ledger::default();
+        let mut sources = SyncSourceRegistry::new();
+        sources
+            .register(DeferredSource {
+                ledger: Arc::clone(&ledger),
+                descriptor: SyncSourceDescriptor {
+                    id: "candidate",
+                    role: SourceRole::Candidate,
+                    failure_policy: FailurePolicy::Required,
+                },
+                primary: vec![cidr("192.0.2.0/24"), cidr("2001:db8::/64")],
+                fallback: Vec::new(),
+                fail_promotion: false,
+            })
+            .expect("source");
+        let enforcement = FakeEnforcement {
+            ledger: Arc::clone(&ledger),
+            fail_at: Some("preflight"),
+            replacements: Mutex::new(Vec::new()),
+        };
+        let error = execute_with(
+            &ledger,
+            config(true, 2),
+            &sources,
+            &enforcement,
+            &RecordingObserver::default(),
+        )
+        .expect_err("backend preflight rejects replacement");
+        assert!(error.to_string().contains("injected preflight failure"));
+        assert!(
+            !events(&ledger)
+                .iter()
+                .any(|event| event == "promote" || event == "activate")
+        );
+        assert!(
+            enforcement
+                .replacements
+                .lock()
+                .expect("replacements")
+                .is_empty()
+        );
     }
 
     #[test]

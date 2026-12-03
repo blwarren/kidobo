@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use kidobo_core::config::FirewallAction;
+use kidobo_core::config::{FirewallAction, FirewallBackend};
 use serde::{Serialize, Serializer};
 
 use crate::AppError;
@@ -151,6 +151,7 @@ pub trait LiveProbe {
     /// Returns [`AppError::Interrupted`] on cancellation; probe failures become unknown evidence.
     fn inspect_family(
         &self,
+        backend: FirewallBackend,
         spec: &ManagedSetSpec,
         action: FirewallAction,
         target: Option<IpAddr>,
@@ -330,6 +331,7 @@ pub fn status(
         saved_bans.permanent_asns = Some(config.asn.banned.len());
         let plan = EnforcementPlan::from_config(config);
         let mut ipv4 = dependencies.live_probe.inspect_family(
+            config.firewall.backend,
             &plan.ipv4,
             plan.chain_action,
             None,
@@ -337,6 +339,7 @@ pub fn status(
         )?;
         dependencies.cancellation.check()?;
         let mut ipv6 = dependencies.live_probe.inspect_family(
+            config.firewall.backend,
             &plan.ipv6,
             plan.chain_action,
             None,
@@ -448,6 +451,7 @@ pub fn check(
         AddressFamily::Ipv6 => &plan.ipv6,
     };
     report.family = dependencies.live_probe.inspect_family(
+        config.firewall.backend,
         spec,
         plan.chain_action,
         Some(request.target),
@@ -637,6 +641,7 @@ mod tests {
     impl LiveProbe for Probe {
         fn inspect_family(
             &self,
+            _: FirewallBackend,
             spec: &ManagedSetSpec,
             _: FirewallAction,
             target: Option<IpAddr>,

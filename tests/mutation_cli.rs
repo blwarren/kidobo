@@ -519,9 +519,9 @@ fn flush_terminal_decline_preserves_cache_and_runs_no_system_commands() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stdout.contains("Remove Kidobo enforcement"));
     assert!(
-        output.stdout.contains(
-            "Full flush removes Kidobo's managed firewall rules, ipsets, and remote cache."
-        )
+        output
+            .stdout
+            .contains("Full flush removes managed firewall rules, address sets, and remote cache.")
     );
     assert!(
         output
@@ -578,7 +578,7 @@ fn cache_only_flush_needs_no_confirmation_and_flush_help_describes_removal() {
     assert_eq!(help.status.code(), Some(0), "{help:?}");
     assert!(
         help.stdout
-            .contains("Remove Kidobo's managed firewall rules, ipsets, and remote cache.")
+            .contains("Remove Kidobo's managed firewall rules, address sets, and remote cache.")
     );
     assert!(help.stdout.contains("--yes"));
     assert_eq!(fixture.tool_log(), "");
