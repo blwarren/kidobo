@@ -18,7 +18,8 @@ use kidobo_core::config::{FirewallAction, FirewallBackend};
 
 use crate::blocklist_file::load_blocklist_networks;
 use crate::command_runner::{
-    CommandExecutor, CommandRequest, CommandResult, CommandRunnerError, SystemCommandExecutor,
+    CommandExecutor, CommandRequest, CommandResult, CommandRunnerError, DEFAULT_COMMAND_TIMEOUT,
+    SystemCommandExecutor,
 };
 use crate::ipset::is_unsupported_terse_option_result;
 use crate::iptables::{
@@ -180,7 +181,7 @@ impl<E: CommandExecutor> SystemLiveProbe<E> {
     }
 
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandResult, String> {
-        self.run_command(program, args.iter().map(OsString::from))
+        self.run_command(program, args.iter().map(OsString::from), PROBE_TIMEOUT)
             .map_err(|error| error.to_string())
     }
 
@@ -188,11 +189,12 @@ impl<E: CommandExecutor> SystemLiveProbe<E> {
         &self,
         program: &str,
         args: impl Iterator<Item = OsString>,
+        timeout: Duration,
     ) -> Result<CommandResult, CommandRunnerError> {
         self.executor.execute(&CommandRequest {
             program: OsString::from(program),
             args: args.collect(),
-            timeout: PROBE_TIMEOUT,
+            timeout,
         })
     }
 
@@ -345,7 +347,12 @@ impl<E: CommandExecutor> SystemLiveProbe<E> {
     }
 
     fn probe_nft(&self, args: &[&OsStr]) -> Result<CommandResult, CommandRunnerError> {
-        self.run_command("nft", args.iter().map(OsString::from))
+        let timeout = if args.starts_with(&[OsStr::new("get"), OsStr::new("element")]) {
+            DEFAULT_COMMAND_TIMEOUT
+        } else {
+            PROBE_TIMEOUT
+        };
+        self.run_command("nft", args.iter().map(OsString::from), timeout)
     }
 
     fn migration_evidence(

@@ -13,6 +13,7 @@ use kidobo_app::sync::ManagedSetSpec;
 use kidobo_core::AddressFamily;
 use kidobo_core::config::FirewallAction;
 use kidobo_core::network::CanonicalCidr;
+use kidobo_core::url_redaction::redact_urls;
 use nix::fcntl::{FcntlArg, SealFlag, fcntl};
 use nix::sys::memfd::{MFdFlags, memfd_create};
 use nix::sys::stat::{Mode, fchmod};
@@ -582,13 +583,20 @@ pub(crate) fn inspect(
         "Unable to verify native nftables state",
     );
     match inspect_inner(&run, spec, action, target, cancellation)? {
-        Ok(Some((membership, entries))) => {
+        Ok(Some(observation)) => {
             inspection.wiring = Verification::Verified;
             inspection.set_state = Verification::Verified;
             inspection.enforcement = Verification::Verified;
-            inspection.entries = entries;
-            inspection.membership = membership;
-            inspection.stable = membership != Some(Membership::Unknown);
+            match observation {
+                Observation::Membership(Ok(membership)) => inspection.membership = Some(membership),
+                Observation::Membership(Err(detail)) => {
+                    inspection.membership = Some(Membership::Unknown);
+                    inspection.detail = detail;
+                    return Ok(inspection);
+                }
+                Observation::Count(entries) => inspection.entries = entries,
+            }
+            inspection.stable = true;
             "Verified native nftables input wiring and managed set"
                 .clone_into(&mut inspection.detail);
         }
@@ -607,7 +615,10 @@ pub(crate) fn inspect(
     Ok(inspection)
 }
 
-type Observations = (Option<Membership>, Option<usize>);
+enum Observation {
+    Membership(Result<Membership, String>),
+    Count(Option<usize>),
+}
 
 fn inspect_inner(
     run: &Run<'_>,
@@ -615,7 +626,7 @@ fn inspect_inner(
     action: FirewallAction,
     target: Option<IpAddr>,
     cancellation: &dyn Cancellation,
-) -> Result<Result<Option<Observations>, NftError>, AppError> {
+) -> Result<Result<Option<Observation>, NftError>, AppError> {
     cancellation.check()?;
     let before = match active_owned_table(run, spec.family) {
         Ok(table) => table,
@@ -624,9 +635,9 @@ fn inspect_inner(
     cancellation.check()?;
     let observed = before.as_ref().map(|table| {
         if let Some(target) = target {
-            (Some(probe_membership(run, spec.family, target)), None)
+            Observation::Membership(probe_membership(run, spec.family, target))
         } else {
-            (None, probe_count(run, spec.family, table.set_handle))
+            Observation::Count(probe_count(run, spec.family, table.set_handle))
         }
     });
     cancellation.check()?;
@@ -647,7 +658,11 @@ fn inspect_inner(
     }
 }
 
-fn probe_membership(run: &Run<'_>, family: AddressFamily, target: IpAddr) -> Membership {
+fn probe_membership(
+    run: &Run<'_>,
+    family: AddressFamily,
+    target: IpAddr,
+) -> Result<Membership, String> {
     let address = target.to_string();
     let query = [
         "get",
@@ -659,18 +674,28 @@ fn probe_membership(run: &Run<'_>, family: AddressFamily, target: IpAddr) -> Mem
         &address,
         "}",
     ];
-    let Ok(result) = command(run, &query) else {
-        return Membership::Unknown;
-    };
+    let result = run(&query.map(OsStr::new)).map_err(|error| match error {
+        CommandRunnerError::Timeout { timeout_ms, .. } => format!(
+            "Native nftables membership lookup timed out after {:?}",
+            std::time::Duration::from_millis(timeout_ms)
+        ),
+        error => format!("Native nftables membership lookup failed: {error}"),
+    })?;
     // A successful targeted kernel lookup establishes membership. Older nft versions print
     // the containing interval in text even with --json. The caller verifies table and set
     // identity both before and after this query.
     if result.status.success() {
-        Membership::Present
+        Ok(Membership::Present)
     } else if missing_object(&result) {
-        Membership::Absent
+        Ok(Membership::Absent)
     } else {
-        Membership::Unknown
+        let stderr = redact_urls(result.stderr.trim());
+        let reason = stderr.lines().next().unwrap_or("no diagnostic on stderr");
+        let reason: String = reason.chars().take(256).collect();
+        Err(format!(
+            "Native nftables membership lookup failed ({:?}): {reason}",
+            result.status
+        ))
     }
 }
 
@@ -981,10 +1006,15 @@ mod tests {
             stdout: String::new(),
             stderr: "Error: Could not process rule: Operation not permitted".to_owned(),
         };
-        for (query, expected) in [
-            (member, Membership::Present),
-            (missing(), Membership::Absent),
-            (denied, Membership::Unknown),
+        let unexpected = CommandResult {
+            status: ProcessStatus::Exited(2),
+            ..missing()
+        };
+        for (query, expected, failure_detail) in [
+            (member, Membership::Present, None),
+            (missing(), Membership::Absent, None),
+            (denied, Membership::Unknown, Some("Operation not permitted")),
+            (unexpected, Membership::Unknown, Some("2")),
         ] {
             let replies = RefCell::new(VecDeque::from([
                 success(snapshot(family)),
@@ -1022,7 +1052,82 @@ mod tests {
             .expect("inspect");
             assert_eq!(observed.membership, Some(expected));
             assert_eq!(observed.stable, expected != Membership::Unknown);
+            assert_eq!(observed.wiring, Verification::Verified);
+            assert_eq!(observed.set_state, Verification::Verified);
+            assert_eq!(observed.enforcement, Verification::Verified);
+            if let Some(detail) = failure_detail {
+                assert!(
+                    observed.detail.contains("membership"),
+                    "{}",
+                    observed.detail
+                );
+                assert!(observed.detail.contains(detail), "{}", observed.detail);
+            }
+            assert!(replies.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn membership_timeout_reports_the_deadline_while_wiring_probes_stay_short() {
+        use std::time::Duration;
+
+        use kidobo_app::inspection::LiveProbe;
+        use kidobo_core::config::FirewallBackend;
+
+        use crate::command_runner::{CommandExecutor, CommandRequest};
+        use crate::inspection::SystemLiveProbe;
+
+        struct TimedOutLookup;
+        impl CommandExecutor for TimedOutLookup {
+            fn execute(
+                &self,
+                request: &CommandRequest,
+            ) -> Result<CommandResult, CommandRunnerError> {
+                assert_eq!(request.program, "nft");
+                match request.args.first().and_then(|arg| arg.to_str()) {
+                    Some("get") => {
+                        assert_eq!(request.timeout, Duration::from_secs(30));
+                        Err(CommandRunnerError::Timeout {
+                            command: "nft get element".to_owned(),
+                            timeout_ms: u64::try_from(request.timeout.as_millis())
+                                .expect("deadline"),
+                        })
+                    }
+                    Some("-j") => {
+                        assert_eq!(request.timeout, Duration::from_secs(2));
+                        Ok(success(snapshot(AddressFamily::Ipv4)))
+                    }
+                    Some("-t") => {
+                        assert_eq!(request.timeout, Duration::from_secs(2));
+                        Ok(active_text(AddressFamily::Ipv4))
+                    }
+                    _ => panic!("unexpected request {request:?}"),
+                }
+            }
+        }
+
+        let observed = SystemLiveProbe::new(TimedOutLookup)
+            .inspect_family(
+                FirewallBackend::Nftables,
+                &spec(AddressFamily::Ipv4),
+                FirewallAction::Drop,
+                Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                &NoCancellation,
+            )
+            .expect("inspect");
+        assert_eq!(observed.membership, Some(Membership::Unknown));
+        assert_eq!(observed.wiring, Verification::Verified);
+        assert_eq!(observed.set_state, Verification::Verified);
+        assert_eq!(observed.enforcement, Verification::Verified);
+        assert!(!observed.stable);
+        for evidence in ["membership", "timed out"] {
+            assert!(observed.detail.contains(evidence), "{}", observed.detail);
+        }
+        assert!(
+            observed.detail.contains("30s") || observed.detail.contains("30 seconds"),
+            "{}",
+            observed.detail
+        );
     }
 
     #[test]
@@ -1031,24 +1136,32 @@ mod tests {
         let target = IpAddr::V6(Ipv6Addr::LOCALHOST);
         let mut changed = snapshot(family);
         changed[2]["set"]["handle"] = json!(99);
-        let replies = RefCell::new(VecDeque::from([
-            success(snapshot(family)),
-            active_text(family),
-            missing(),
-            success(changed),
-            active_text(family),
-        ]));
-        let observed = inspect(
-            |_| Ok(replies.borrow_mut().pop_front().expect("scripted result")),
-            &spec(family),
-            FirewallAction::Drop,
-            Some(target),
-            &NoCancellation,
-        )
-        .expect("inspect");
-        assert_eq!(observed.membership, Some(Membership::Unknown));
-        assert_eq!(observed.enforcement, Verification::Unknown);
-        assert!(!observed.stable);
+        let failed = CommandResult {
+            status: ProcessStatus::Exited(2),
+            ..missing()
+        };
+        for query in [success(vec![]), missing(), failed] {
+            let replies = RefCell::new(VecDeque::from([
+                success(snapshot(family)),
+                active_text(family),
+                query,
+                success(changed.clone()),
+                active_text(family),
+            ]));
+            let observed = inspect(
+                |_| Ok(replies.borrow_mut().pop_front().expect("scripted result")),
+                &spec(family),
+                FirewallAction::Drop,
+                Some(target),
+                &NoCancellation,
+            )
+            .expect("inspect");
+            assert_eq!(observed.membership, Some(Membership::Unknown));
+            assert_eq!(observed.enforcement, Verification::Unknown);
+            assert!(observed.detail.contains("changed"), "{}", observed.detail);
+            assert!(!observed.stable);
+            assert!(replies.borrow().is_empty());
+        }
     }
 
     #[test]

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `kidobo check` now allows 30 seconds for a native nftables address lookup and explains why membership could not be verified when the lookup fails.
 
 ## [16.0.1] - 2026-12-07
 

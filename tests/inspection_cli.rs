@@ -202,7 +202,17 @@ fn install_native_tool(fixture: &Fixture) {
         "handle":'"${KIDOBO_TEST_NATIVE_COUNT_HANDLE:-2}"',"elem":["192.0.2.7","203.0.113.0/24"]}}]}' ;;
 "-j -a list set ip6 kidobo blocked_sources")
     printf '%s\n' '{"nftables":[{"set":{"family":"ip6","table":"kidobo","name":"blocked_sources","handle":8}}]}' ;;
-"get element ip kidobo blocked_sources { 203.0.113.7 }")
+"get element ip kidobo blocked_sources { 203.0.113.7 }"|"get element ip kidobo blocked_sources { 192.0.2.8 }")
+    case "${KIDOBO_TEST_NATIVE_LOOKUP:-}" in
+        slow) /bin/sleep 3 ;;
+        denied)
+            echo 'Error: Operation not permitted https://fixture.example/nft?token=private-fixture-value' >&2
+            exit 1 ;;
+    esac
+    if [ "$7" = 192.0.2.8 ]; then
+        echo 'Error: Could not process rule: No such file or directory' >&2
+        exit 1
+    fi
     printf '%s\n' 'table ip kidobo {' '    set blocked_sources {' '        type ipv4_addr' \
         '        flags interval' '        elements = { 203.0.113.0/24 }' '    }' '}' ;;
 "-j list chains ip")
@@ -219,12 +229,16 @@ esac
     );
 }
 
-#[test]
-fn native_check_uses_nft_and_reports_an_overlap_as_unknown() {
+fn native_check_fixture() -> Fixture {
     let config = format!("{}\n[firewall]\nbackend = 'nftables'\n", config(false));
     let fixture = Fixture::new(Some(&config), Some(""), Some("version = 1\n"));
     install_native_tool(&fixture);
+    fixture
+}
 
+#[test]
+fn native_check_uses_nft_and_reports_an_overlap_as_unknown() {
+    let fixture = native_check_fixture();
     for (overlap, code, verdict) in [("0", 0, "blocked"), ("1", 1, "unknown")] {
         let output = fixture.run(
             &["check", IPSET_MEMBERSHIP, "--format", "json"],
@@ -242,6 +256,57 @@ fn native_check_uses_nft_and_reports_an_overlap_as_unknown() {
     let log = fixture.tool_log();
     assert!(log.contains("nft get element ip kidobo blocked_sources { 203.0.113.7 }"));
     assert!(log.lines().all(|line| line.starts_with("nft ")), "{log}");
+}
+
+#[test]
+fn native_check_waits_for_slow_membership_verdicts() {
+    let fixture = native_check_fixture();
+
+    for (address, verdict) in [(IPSET_MEMBERSHIP, "blocked"), ("192.0.2.8", "not_blocked")] {
+        let output = fixture.run(
+            &["check", address, "--format", "json"],
+            &[
+                ("KIDOBO_TEST_SANDBOX", "1"),
+                ("KIDOBO_TEST_NATIVE_LOOKUP", "slow"),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(json_output(&output)["verdict"], verdict, "{output:?}");
+    }
+}
+
+#[test]
+fn native_check_reports_the_membership_failure_in_both_formats() {
+    let fixture = native_check_fixture();
+
+    for format in ["json", "human"] {
+        let output = fixture.run(
+            &["check", IPSET_MEMBERSHIP, "--format", format],
+            &[
+                ("KIDOBO_TEST_SANDBOX", "1"),
+                ("KIDOBO_TEST_NATIVE_LOOKUP", "denied"),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).expect("check output");
+        assert!(!stdout.contains("private-fixture-value"), "{stdout}");
+        if format == "json" {
+            let report: serde_json::Value = serde_json::from_str(&stdout).expect("JSON report");
+            assert_eq!(report["verdict"], "unknown");
+            let family = &report["family"];
+            assert_eq!(family["wiring"], "verified");
+            assert_eq!(family["set_state"], "verified");
+            assert_eq!(family["membership"], "unknown");
+            let detail = family["detail"].as_str().expect("failure detail");
+            assert!(detail.contains("membership"), "{detail}");
+            assert!(detail.contains("Operation not permitted"), "{detail}");
+        } else {
+            let stdout = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(stdout.contains("UNKNOWN"), "{stdout}");
+            assert!(stdout.contains("membership"), "{stdout}");
+            assert!(stdout.contains("Operation not permitted"), "{stdout}");
+        }
+    }
 }
 
 #[test]

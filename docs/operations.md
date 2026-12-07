@@ -253,6 +253,11 @@ incoming `INPUT` rules. Other host rules can also block traffic.
   IPv6 is disabled but its managed blocking rule is still active, inspect the
   reported wiring and run `sudo kidobo sync` to reconcile it.
 
+With the native nftables backend, `check` allows up to 30 seconds for the
+address lookup. If the lookup times out or fails, the verdict is `UNKNOWN`
+even when the managed set and blocking rule were verified. The command shows
+the reason in its output and in the JSON field `family.detail`.
+
 Use `sudo kidobo check IP --format json` for the full probe evidence. The
 `offline_matches` field lists saved or cached overlaps, which can be stale or
 pending sync. See the [compatibility contract](compatibility.md#read-only-inspection-commands)
