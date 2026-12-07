@@ -15,6 +15,15 @@ use tempfile::TempDir;
 
 const BLOCKLIST_READ_LIMIT: usize = 16 * 1024 * 1024;
 
+#[path = "support/native_cleanup.rs"]
+mod native_cleanup;
+#[path = "support/native_firewall.rs"]
+mod native_firewall;
+#[path = "support/native_migration.rs"]
+mod native_migration;
+#[path = "support/native_preflight.rs"]
+mod native_preflight;
+
 fn kidobo_binary() -> PathBuf {
     env::var_os("KIDOBO_TEST_BINARY").map_or_else(
         || PathBuf::from(env!("CARGO_BIN_EXE_kidobo")),

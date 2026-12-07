@@ -169,30 +169,39 @@ fn json_output(output: &Output) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).expect("JSON command output")
 }
 
-#[test]
-fn native_check_uses_nft_and_reports_an_overlap_as_unknown() {
-    let config = format!("{}\n[firewall]\nbackend = 'nftables'\n", config(false));
-    let fixture = Fixture::new(Some(&config), Some(""), Some("version = 1\n"));
+fn install_native_tool(fixture: &Fixture) {
     fixture.write_tool(
         "nft",
         r#"case "$*" in
-"-j -t -s -a list table ip kidobo")
+"-j -t -s -a list table ip kidobo"|"-j -t -s -a list table ip6 kidobo")
+    family=$7
+    case "$family" in
+        ip) type=ipv4_addr; table_handle=1; set_handle=2 ;;
+        ip6) type=ipv6_addr; table_handle=7; set_handle=8 ;;
+    esac
     printf '%s\n' '{"nftables":[
-        {"table":{"family":"ip","name":"kidobo","handle":1}},
-        {"set":{"family":"ip","table":"kidobo","name":"blocked_sources","type":"ipv4_addr","flags":["interval"],"handle":2}},
-        {"chain":{"family":"ip","table":"kidobo","name":"INPUT","type":"filter","hook":"input","prio":-1,"policy":"accept"}},
-        {"chain":{"family":"ip","table":"kidobo","name":"kidobo_input"}},
-        {"rule":{"family":"ip","table":"kidobo","chain":"INPUT","expr":[{"jump":{"target":"kidobo_input"}}],"comment":"kidobo:managed-input:v1"}},
-        {"rule":{"family":"ip","table":"kidobo","chain":"kidobo_input","expr":[
+        {"table":{"family":"'"$family"'","name":"kidobo","handle":'"$table_handle"'}},
+        {"set":{"family":"'"$family"'","table":"kidobo","name":"blocked_sources","type":"'"$type"'","flags":["interval"],"handle":'"$set_handle"'}},
+        {"chain":{"family":"'"$family"'","table":"kidobo","name":"INPUT","type":"filter","hook":"input","prio":-1,"policy":"accept"}},
+        {"chain":{"family":"'"$family"'","table":"kidobo","name":"kidobo_input"}},
+        {"rule":{"family":"'"$family"'","table":"kidobo","chain":"INPUT","expr":[{"jump":{"target":"kidobo_input"}}],"comment":"kidobo:managed-input:v1"}},
+        {"rule":{"family":"'"$family"'","table":"kidobo","chain":"kidobo_input","expr":[
             {"match":{"op":"in","left":{"ct":{"key":"state"}},"right":["related","established"]}},
             {"match":{"op":"==","left":{"ct":{"key":"direction"}},"right":"reply"}},
             {"return":null}]}},
-        {"rule":{"family":"ip","table":"kidobo","chain":"kidobo_input","expr":[
-            {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@blocked_sources"}},
+        {"rule":{"family":"'"$family"'","table":"kidobo","chain":"kidobo_input","expr":[
+            {"match":{"op":"==","left":{"payload":{"protocol":"'"$family"'","field":"saddr"}},"right":"@blocked_sources"}},
             {"counter":null},{"drop":null}]}}
     ]}' ;;
 "-t -s -a list table ip kidobo")
     printf '%s\n' 'table ip kidobo { # handle 1' '    chain INPUT {' '    }' '}' ;;
+"-t -s -a list table ip6 kidobo")
+    printf '%s\n' 'table ip6 kidobo { # handle 7' '    chain INPUT {' '    }' '}' ;;
+"-j -a list set ip kidobo blocked_sources")
+    printf '%s\n' '{"nftables":[{"set":{"family":"ip","table":"kidobo","name":"blocked_sources",
+        "handle":'"${KIDOBO_TEST_NATIVE_COUNT_HANDLE:-2}"',"elem":["192.0.2.7","203.0.113.0/24"]}}]}' ;;
+"-j -a list set ip6 kidobo blocked_sources")
+    printf '%s\n' '{"nftables":[{"set":{"family":"ip6","table":"kidobo","name":"blocked_sources","handle":8}}]}' ;;
 "get element ip kidobo blocked_sources { 203.0.113.7 }")
     printf '%s\n' 'table ip kidobo {' '    set blocked_sources {' '        type ipv4_addr' \
         '        flags interval' '        elements = { 203.0.113.0/24 }' '    }' '}' ;;
@@ -202,10 +211,19 @@ fn native_check_uses_nft_and_reports_an_overlap_as_unknown() {
     else
         printf '%s\n' '{"nftables":[]}'
     fi ;;
+"-j list chains ip6")
+    printf '%s\n' '{"nftables":[]}' ;;
 *) exit 95 ;;
 esac
 "#,
     );
+}
+
+#[test]
+fn native_check_uses_nft_and_reports_an_overlap_as_unknown() {
+    let config = format!("{}\n[firewall]\nbackend = 'nftables'\n", config(false));
+    let fixture = Fixture::new(Some(&config), Some(""), Some("version = 1\n"));
+    install_native_tool(&fixture);
 
     for (overlap, code, verdict) in [("0", 0, "blocked"), ("1", 1, "unknown")] {
         let output = fixture.run(
@@ -224,6 +242,60 @@ esac
     let log = fixture.tool_log();
     assert!(log.contains("nft get element ip kidobo blocked_sources { 203.0.113.7 }"));
     assert!(log.lines().all(|line| line.starts_with("nft ")), "{log}");
+}
+
+#[test]
+fn native_status_counts_only_the_verified_set_in_each_family() {
+    let config = format!("{}\n[firewall]\nbackend = 'nftables'\n", config(true));
+    let blocklist = "192.0.2.77\n";
+    let temporary = "version = 1\n";
+    let fixture = Fixture::new(Some(&config), Some(blocklist), Some(temporary));
+    install_native_tool(&fixture);
+
+    for (count_handle, entries) in [("2", serde_json::json!(2)), ("99", serde_json::Value::Null)] {
+        let output = fixture.run(
+            &["status", "--format", "json"],
+            &[
+                ("KIDOBO_TEST_SANDBOX", "1"),
+                ("KIDOBO_TEST_NATIVE_COUNT_HANDLE", count_handle),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let report = json_output(&output);
+        assert_eq!(report["ipv4"]["set_name"], "blocked_sources");
+        assert_eq!(report["ipv4"].get("entries"), Some(&entries));
+        assert_eq!(report["ipv6"]["set_name"], "blocked_sources");
+        assert_eq!(report["ipv6"]["entries"], 0);
+    }
+
+    let log = fixture.tool_log();
+    let mut allowed_commands = Vec::new();
+    for family in ["ip", "ip6"] {
+        let count_command = format!("nft -j -a list set {family} kidobo blocked_sources");
+        assert!(log.lines().any(|line| line == count_command), "{log}");
+        allowed_commands.extend([
+            count_command,
+            format!("nft -j list chains {family}"),
+            format!("nft -j -t -s -a list table {family} kidobo"),
+            format!("nft -t -s -a list table {family} kidobo"),
+        ]);
+    }
+    assert!(
+        log.lines()
+            .all(|line| allowed_commands.iter().any(|command| command == line)),
+        "{log}"
+    );
+    for (path, before) in [
+        ("config/config.toml", config.as_str()),
+        ("data/blocklist.txt", blocklist),
+        ("data/temporary-bans.toml", temporary),
+    ] {
+        assert_eq!(
+            read_to_string_with_limit(&fixture.root.join(path), 65_536).expect("saved bytes"),
+            before,
+            "status changed {path}"
+        );
+    }
 }
 
 #[test]
