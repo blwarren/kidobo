@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 
@@ -27,6 +27,7 @@ const TABLE: &str = "kidobo";
 const INPUT: &str = "INPUT";
 const CHAIN: &str = "kidobo_input";
 const JUMP_TAG: &str = "kidobo:managed-input:v1";
+const REFRESH_PREFIX: &str = "kidobo_refresh_";
 pub(crate) const SET_NAME: &str = "blocked_sources";
 
 type Run<'a> = dyn Fn(&[&OsStr]) -> Result<CommandResult, CommandRunnerError> + 'a;
@@ -128,17 +129,33 @@ pub(crate) fn prepare(
     entries: &[CanonicalCidr],
 ) -> Result<PreparedBatch, NftError> {
     let table = owned_table(&run, spec.family)?;
-    let batch = build_batch(spec, action, entries, table.map(|table| table.handle))
-        .map_err(NftError::Batch)?;
+    let update = match &table {
+        Some(table)
+            if table.timeout == spec.timeout
+                && table.action == action
+                && let Some(marker) = table.marker.as_deref() =>
+        {
+            verify_active_handle(&run, spec.family, table.handle)?;
+            TableUpdate::Refill(marker)
+        }
+        _ => TableUpdate::Rebuild(table.as_ref()),
+    };
+    let batch = build_batch(spec, action, entries, update).map_err(NftError::Batch)?;
     batch.execute(&run, true)?;
     Ok(batch)
+}
+
+#[derive(Clone, Copy)]
+enum TableUpdate<'a> {
+    Rebuild(Option<&'a OwnedTable>),
+    Refill(&'a str),
 }
 
 fn build_batch(
     spec: &ManagedSetSpec,
     action: FirewallAction,
     entries: &[CanonicalCidr],
-    handle: Option<u64>,
+    update: TableUpdate<'_>,
 ) -> io::Result<PreparedBatch> {
     // A sealed anonymous file lets both invocations read the same bytes without a replaceable path.
     let file = File::from(memfd_create(
@@ -147,7 +164,7 @@ fn build_batch(
     )?);
     fchmod(&file, Mode::S_IRUSR | Mode::S_IWUSR)?;
     let mut writer = BufWriter::new(&file);
-    write_batch(&mut writer, spec, action, entries, handle)?;
+    write_batch(&mut writer, spec, action, entries, update)?;
     writer.flush()?;
     drop(writer);
     fcntl(
@@ -167,7 +184,7 @@ fn write_batch(
     spec: &ManagedSetSpec,
     action: FirewallAction,
     entries: &[CanonicalCidr],
-    handle: Option<u64>,
+    update: TableUpdate<'_>,
 ) -> io::Result<()> {
     let family = family_name(spec.family);
     if entries.len() > usize::try_from(spec.maxelem).unwrap_or(usize::MAX)
@@ -178,14 +195,34 @@ fn write_batch(
             "entries exceed capacity or cross address families",
         ));
     }
-    if let Some(handle) = handle {
-        writeln!(writer, "delete table {family} handle {handle}")?;
-        // nft 1.1.6 keeps old intervals in its userspace cache after a handle-only delete.
-        // Exclusively create an empty table before deleting it by name to evict that cache.
-        writeln!(writer, "create table {family} {TABLE}")?;
-        writeln!(writer, "delete table {family} {TABLE}")?;
+    let previous = match update {
+        TableUpdate::Rebuild(table) => table.and_then(|table| table.marker.as_deref()),
+        TableUpdate::Refill(marker) => Some(marker),
+    };
+    let mut random = [0; 16];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let marker = format!("{REFRESH_PREFIX}{:032x}", u128::from_be_bytes(random));
+    if let Some(previous) = previous {
+        if marker == previous {
+            return Err(io::Error::other("duplicate nftables refresh marker"));
+        }
+        // Strict deletion makes a checked batch single-use even while table and set handles survive.
+        writeln!(writer, "delete chain {family} {TABLE} {previous}")?;
     }
-    writeln!(writer, "create table {family} {TABLE}")?;
+    if let TableUpdate::Rebuild(table) = update {
+        if let Some(table) = table {
+            writeln!(writer, "delete table {family} handle {}", table.handle)?;
+            // Evict nft 1.1.6's cached intervals after the handle-only delete.
+            writeln!(writer, "create table {family} {TABLE}")?;
+            writeln!(writer, "delete table {family} {TABLE}")?;
+        }
+        writeln!(writer, "create table {family} {TABLE}")?;
+    }
+    writeln!(writer, "create chain {family} {TABLE} {marker}")?;
+    if matches!(update, TableUpdate::Refill(_)) {
+        writeln!(writer, "flush set {family} {TABLE} {SET_NAME}")?;
+        return write_elements(writer, family, entries);
+    }
     let datatype = data_type(spec.family);
     write!(
         writer,
@@ -196,16 +233,7 @@ fn write_batch(
     } else {
         writeln!(writer, ",timeout; timeout {}s; }}", spec.timeout)?;
     }
-    for chunk in entries.chunks(512) {
-        write!(writer, "add element {family} {TABLE} {SET_NAME} {{ ")?;
-        for (index, entry) in chunk.iter().enumerate() {
-            if index != 0 {
-                write!(writer, ", ")?;
-            }
-            write!(writer, "{entry}")?;
-        }
-        writeln!(writer, " }}")?;
-    }
+    write_elements(writer, family, entries)?;
     writeln!(
         writer,
         "add chain {family} {TABLE} {INPUT} {{ type filter hook input priority -1; policy accept; }}"
@@ -229,10 +257,29 @@ fn write_batch(
     )
 }
 
+fn write_elements(
+    writer: &mut impl Write,
+    family: &str,
+    entries: &[CanonicalCidr],
+) -> io::Result<()> {
+    for chunk in entries.chunks(512) {
+        write!(writer, "add element {family} {TABLE} {SET_NAME} {{ ")?;
+        for (index, entry) in chunk.iter().enumerate() {
+            if index != 0 {
+                write!(writer, ", ")?;
+            }
+            write!(writer, "{entry}")?;
+        }
+        writeln!(writer, " }}")?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct OwnedTable {
     handle: u64,
     set_handle: u64,
+    marker: Option<String>,
     timeout: u32,
     action: FirewallAction,
 }
@@ -287,13 +334,18 @@ fn active_owned_table(
     let Some(table) = owned_table(run, family)? else {
         return Ok(None);
     };
+    verify_active_handle(run, family, table.handle)?;
+    Ok(Some(table))
+}
+
+fn verify_active_handle(run: &Run<'_>, family: AddressFamily, handle: u64) -> Result<(), NftError> {
     // Older nft JSON printers omit table flags, including the dormant flag.
     let name = family_name(family);
     let listing = checked(
         command(run, &["-t", "-s", "-a", "list", "table", name, TABLE])?,
         "table flags inspection",
     )?;
-    let header = format!("table {name} {TABLE} {{ # handle {}", table.handle);
+    let header = format!("table {name} {TABLE} {{ # handle {handle}");
     let mut lines = listing
         .stdout
         .lines()
@@ -307,7 +359,7 @@ fn active_owned_table(
             "table activation or identity could not be verified",
         ));
     }
-    Ok(Some(table))
+    Ok(())
 }
 
 fn parse_owned_table(objects: &[Value], family: AddressFamily) -> Option<OwnedTable> {
@@ -315,6 +367,7 @@ fn parse_owned_table(objects: &[Value], family: AddressFamily) -> Option<OwnedTa
     let mut handle = None;
     let mut input = false;
     let mut chain = false;
+    let mut marker = None;
     let mut set = None;
     let mut jump = false;
     let mut reply = false;
@@ -368,6 +421,18 @@ fn parse_owned_table(objects: &[Value], family: AddressFamily) -> Option<OwnedTa
             {
                 chain = true;
             }
+            "chain" if marker.is_none() => {
+                let name = value["name"].as_str()?;
+                if !is_refresh_marker(name)
+                    || !value
+                        .as_object()?
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "family" | "table" | "name" | "handle"))
+                {
+                    return None;
+                }
+                marker = Some(name.to_owned());
+            }
             "set" if set.is_none() => set = Some(parse_set(value, family)?),
             "rule"
                 if !jump
@@ -391,12 +456,22 @@ fn parse_owned_table(objects: &[Value], family: AddressFamily) -> Option<OwnedTa
         Some(OwnedTable {
             handle: handle?,
             set_handle,
+            marker,
             timeout,
             action: action?,
         })
     } else {
         None
     }
+}
+
+fn is_refresh_marker(name: &str) -> bool {
+    name.strip_prefix(REFRESH_PREFIX).is_some_and(|suffix| {
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 fn parse_set(value: &Value, family: AddressFamily) -> Option<(u64, u32)> {
@@ -828,6 +903,12 @@ mod tests {
             assert_eq!(calls[0].0, "--check");
             assert_eq!(calls[1].0, "--file");
             assert_eq!(calls[0].1, calls[1].1);
+            let marker = calls[1]
+                .1
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("create chain {name} kidobo ")))
+                .expect("new refresh marker");
+            assert!(is_refresh_marker(marker));
             assert_eq!(
                 calls[1].1,
                 format!(
@@ -835,6 +916,7 @@ mod tests {
                      create table {name} kidobo\n\
                      delete table {name} kidobo\n\
                      create table {name} kidobo\n\
+                     create chain {name} kidobo {marker}\n\
                      add set {name} kidobo blocked_sources {{ type {datatype}; flags interval,timeout; timeout 7200s; }}\n\
                      add element {name} kidobo blocked_sources {{ {prefix} }}\n\
                      add chain {name} kidobo INPUT {{ type filter hook input priority -1; policy accept; }}\n\
@@ -873,6 +955,82 @@ mod tests {
             };
             prepare(run, &spec(family), FirewallAction::Drop, &[]).expect("prepare empty set");
             assert!(replies.into_inner().is_empty());
+        }
+    }
+
+    const OLD_MARKER: &str = "kidobo_refresh_0123456789abcdef0123456789abcdef";
+
+    fn marked_snapshot(family: AddressFamily, marker: &str) -> Vec<Value> {
+        let mut objects = snapshot(family);
+        objects.push(json!({"chain":{
+            "family":family_name(family),"table":TABLE,"name":marker,"handle":24
+        }}));
+        objects
+    }
+
+    #[test]
+    fn empty_refresh_preserves_enforcement_and_structural_changes_consume_both_guards() {
+        let family = AddressFamily::Ipv4;
+        for (action, timeout, rebuild) in [
+            (FirewallAction::Drop, 0, false),
+            (FirewallAction::Reject, 0, true),
+            (FirewallAction::Drop, 20, true),
+        ] {
+            let mut settings = spec(family);
+            settings.timeout = timeout;
+            let run = |args: &[&OsStr]| {
+                if args[0] == "-j" {
+                    return Ok(success(marked_snapshot(family, OLD_MARKER)));
+                }
+                if args[0] == "-t" {
+                    return Ok(active_text(family));
+                }
+                assert_eq!(args[0], "--check");
+                let batch = read_to_string_with_limit(std::path::Path::new(args[2]), 16 * 1024)
+                    .expect("read transaction");
+                let mut lines = batch.lines();
+                assert_eq!(
+                    lines.next(),
+                    Some(format!("delete chain ip kidobo {OLD_MARKER}").as_str())
+                );
+                if rebuild {
+                    assert_eq!(lines.next(), Some("delete table ip handle 17"));
+                    assert!(batch.contains("create table ip kidobo"));
+                } else {
+                    let new_marker = lines
+                        .next()
+                        .unwrap()
+                        .strip_prefix("create chain ip kidobo ")
+                        .unwrap();
+                    assert!(is_refresh_marker(new_marker));
+                    assert_ne!(new_marker, OLD_MARKER);
+                    assert_eq!(
+                        lines.collect::<Vec<_>>(),
+                        ["flush set ip kidobo blocked_sources"]
+                    );
+                }
+                Ok(success(Vec::new()))
+            };
+            prepare(run, &settings, action, &[]).expect("valid transaction");
+        }
+    }
+
+    #[test]
+    fn extra_objects_or_hooked_markers_never_identify_owned_tables() {
+        let family = AddressFamily::Ipv4;
+        let mut hooked = marked_snapshot(family, OLD_MARKER);
+        hooked.last_mut().unwrap()["chain"]["hook"] = json!("output");
+        let mut nonempty = marked_snapshot(family, OLD_MARKER);
+        nonempty.push(json!({"rule":{"family":"ip","table":TABLE,"chain":OLD_MARKER,"expr":[]}}));
+        let mut duplicate = marked_snapshot(family, OLD_MARKER);
+        duplicate.push(duplicate.last().unwrap().clone());
+        for objects in [
+            hooked,
+            nonempty,
+            duplicate,
+            marked_snapshot(family, "kidobo_refresh_abc"),
+        ] {
+            assert!(parse_owned_table(&objects, family).is_none());
         }
     }
 
@@ -1165,6 +1323,31 @@ mod tests {
     }
 
     #[test]
+    fn refill_during_membership_probe_invalidates_the_result_even_with_stable_handles() {
+        let family = AddressFamily::Ipv4;
+        let replies = RefCell::new(VecDeque::from([
+            success(marked_snapshot(family, OLD_MARKER)),
+            active_text(family),
+            success(vec![]),
+            success(marked_snapshot(
+                family,
+                "kidobo_refresh_11111111111111111111111111111111",
+            )),
+            active_text(family),
+        ]));
+        let observed = inspect(
+            |_| Ok(replies.borrow_mut().pop_front().unwrap()),
+            &spec(family),
+            FirewallAction::Drop,
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            &NoCancellation,
+        )
+        .expect("inspect");
+        assert!(!observed.stable);
+        assert_eq!(observed.membership, Some(Membership::Unknown));
+    }
+
+    #[test]
     fn max_size_batch_is_chunked_and_rejects_foreign_families() {
         let family = AddressFamily::Ipv6;
         let settings = spec(family);
@@ -1182,7 +1365,7 @@ mod tests {
             &settings,
             FirewallAction::Drop,
             &entries,
-            None,
+            TableUpdate::Rebuild(None),
         )
         .expect("maximum supported batch");
         let contents = String::from_utf8(contents).expect("UTF-8");
@@ -1203,7 +1386,7 @@ mod tests {
                 &settings,
                 FirewallAction::Drop,
                 &wrong_family,
-                None
+                TableUpdate::Rebuild(None)
             )
             .is_err()
         );
