@@ -10,8 +10,9 @@ use serde_json::Value;
 
 use super::native_firewall::Fixture;
 
-const ORIGINAL: [&str; 2] = ["198.51.100.32/28", "2001:db8:10::/48"];
-const REPLACEMENT: [&str; 2] = ["192.0.2.128/27", "2001:db8:20::/48"];
+const ORIGINAL: [&str; 2] = ["192.0.2.27/32", "2001:db8:10::27/128"];
+const REPLACEMENT: [&str; 2] = ["192.0.2.26/31", "2001:db8:10::26/127"];
+const LOCAL_ENTRIES: [&[&str]; 2] = [&["203.0.113.0/24", "192.0.2.7/32"], &["2001:db8::/64"]];
 
 fn accept_feed_request(listener: &TcpListener) -> TcpStream {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -73,10 +74,21 @@ fn cached_prefixes(path: &Path) -> Vec<String> {
     prefixes
 }
 
-fn assert_batch_prefix(batch: &str, expected: &str, excluded: [&str; 3]) {
-    assert!(batch.contains(expected), "missing {expected} in {batch}");
-    for prefix in excluded {
-        assert!(!batch.contains(prefix), "unexpected {prefix} in {batch}");
+fn assert_batch_prefixes(batch: &str, remote: &str, local: &[&str]) {
+    let elements: Vec<_> = batch
+        .lines()
+        .filter(|line| line.starts_with("add element "))
+        .map(|line| line.split_once(" { ").expect("element list").1)
+        .map(|elements| elements.strip_suffix(" }").expect("end of element list"))
+        .flat_map(|elements| elements.split(", "))
+        .collect();
+    assert_eq!(
+        elements.len(),
+        local.len() + 1,
+        "unexpected entries in {batch}"
+    );
+    for prefix in local.iter().copied().chain([remote]) {
+        assert!(elements.contains(&prefix), "missing {prefix} in {batch}");
     }
 }
 
@@ -122,10 +134,10 @@ fn native_failed_second_preflight_preserves_both_families_and_cache_until_retry(
     assert_eq!(cached_prefixes(&cache), ORIGINAL);
     let old_batches = [fixture.native_batch("ip"), fixture.native_batch("ip6")];
     for (index, batch) in old_batches.iter().enumerate() {
-        assert_batch_prefix(
+        assert_batch_prefixes(
             batch.as_deref().expect("initial applied batch"),
             ORIGINAL[index],
-            [ORIGINAL[1 - index], REPLACEMENT[0], REPLACEMENT[1]],
+            LOCAL_ENTRIES[index],
         );
     }
 
@@ -151,12 +163,12 @@ fn native_failed_second_preflight_preserves_both_families_and_cache_until_retry(
             fixture.has_unrelated_table(family),
             "lost unrelated {family} table"
         );
-        assert_batch_prefix(
+        assert_batch_prefixes(
             &fixture
                 .checked_batch(family)
                 .expect("checked replacement batch"),
             REPLACEMENT[index],
-            [REPLACEMENT[1 - index], ORIGINAL[0], ORIGINAL[1]],
+            LOCAL_ENTRIES[index],
         );
     }
 
@@ -178,12 +190,12 @@ fn native_failed_second_preflight_preserves_both_families_and_cache_until_retry(
             fixture.has_unrelated_table(family),
             "lost unrelated {family} table"
         );
-        assert_batch_prefix(
+        assert_batch_prefixes(
             &fixture
                 .native_batch(family)
                 .expect("applied replacement batch"),
             REPLACEMENT[index],
-            [REPLACEMENT[1 - index], ORIGINAL[0], ORIGINAL[1]],
+            LOCAL_ENTRIES[index],
         );
     }
     let old: Value = serde_json::from_str(&old_manifest).expect("initial cache manifest JSON");

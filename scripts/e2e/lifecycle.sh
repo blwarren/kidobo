@@ -15,6 +15,8 @@ readonly RELEASE="$ROOT/release" BASELINE="$ROOT/baseline" STATE="$ROOT/state"
 readonly TEST_NS=kidobo-e2e HOST_IF=ke2eh0 PEER_IF=ke2ep0
 readonly V4_HOST=198.18.77.1 V4_PEER=198.18.77.2 V4_CONTROL=198.18.77.3
 readonly V6_HOST=fd42:6b69:646f:626f::1 V6_PEER=fd42:6b69:646f:626f::2 V6_CONTROL=fd42:6b69:646f:626f::3
+readonly V4_INTERVAL_PEER=198.18.77.4 V4_INTERVAL_MEMBER=198.18.77.5
+readonly V6_INTERVAL_PEER=fd42:6b69:646f:626f::4 V6_INTERVAL_MEMBER=fd42:6b69:646f:626f::5
 readonly TRAFFIC_PORT=39471 HTTP_PORT=39472 BAD_HTTP_PORT=39473 SOURCE_PORT=39474 IRR_PORT=39475
 readonly SESSION_PORT=39476
 readonly CONFIG=/etc/kidobo/config.toml BLOCKLIST=/var/lib/kidobo/blocklist.txt
@@ -127,7 +129,10 @@ start_phase() {
   sync_and_assert
   probe_pair blocked
   e2e_check_pass 'IPv4/IPv6 probes allowed with safelists, blocked after safelist removal and sync'
-  if [[ "$firewall_backend" == nftables ]]; then test_conntrack_directions; fi
+  if [[ "$firewall_backend" == nftables ]]; then
+    test_conntrack_directions
+    test_native_interval_refresh
+  fi
 
   # Exercise a temporary source edit, offline lookup, sync boundary, and removal.
   e2e_check_start 'temporary ban and unban sync boundary' 'source and offline lookup update immediately; enforcement changes only on sync'

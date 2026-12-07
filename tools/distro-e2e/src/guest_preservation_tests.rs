@@ -90,6 +90,65 @@ assert_native_peer_blocked 198.18.77.2
 }
 
 #[test]
+fn stale_refresh_requires_handle_rejection_and_an_unchanged_live_table() {
+    let temp = TestDir::new();
+    let runtime = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../scripts/e2e/lib/runtime.sh"
+    );
+    let fixture = r#"
+set -euo pipefail
+source "$1"
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+e2e_check_start() { :; }
+e2e_check_pass() { :; }
+assert_live_rules() { :; }
+nft() {
+  if [[ $1 == --stateless ]]; then
+    printf 'table ip kidobo { # handle 41\n%s\n}\n' "$members"
+    return
+  fi
+  local line=1
+  if [[ $1 == --file ]]; then
+    case "$scenario" in
+      accepted) return 0 ;;
+      wrong-line) line=3 ;;
+      damaged) members=empty ;;
+    esac
+  fi
+  printf '%s:%s:1-20: Error: Could not process rule: No such file or directory\n' "$batch" "$line" >&2
+  return 1
+}
+scenario=$2
+batch=$3/refresh.nft
+members='set blocked_sources { elements = { 192.0.2.26/31 } }'
+printf 'delete table ip handle 17\n' > "$batch"
+assert_stale_native_refresh "$batch"
+"#;
+    for (scenario, expected_error) in [
+        ("guard", None),
+        ("accepted", Some("stale IPv4 apply should fail")),
+        ("wrong-line", Some("stale IPv4 apply should fail")),
+        ("damaged", Some("stale IPv4 apply changed the live table")),
+    ] {
+        let output = Command::new("bash")
+            .args(["-c", fixture, "replay-fixture", runtime, scenario])
+            .arg(temp.path())
+            .output()
+            .expect("run guest assertion with an inert nft command");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.success(),
+            expected_error.is_none(),
+            "{scenario}: {stderr}"
+        );
+        if let Some(message) = expected_error {
+            assert!(stderr.contains(message), "{scenario}: {stderr}");
+        }
+    }
+}
+
+#[test]
 fn native_only_command_failure_leaves_cleanup_to_the_guest_phase() {
     let runtime = include_str!("../../../scripts/e2e/lib/runtime.sh");
     let temp = TestDir::new();

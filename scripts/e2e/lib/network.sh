@@ -139,13 +139,66 @@ probe_pair() {
 }
 
 probe() {
-  local family=$1 address=$2 expectation=$3 output="$STATE/probe-single.json" before=0 after=0
+  local label=$1 address=$2 expectation=$3 output=${5:-"$STATE/probe-single.json"} before=0 after=0
   local source=$V4_PEER version=ip
-  if [[ "$family" == IPv6 ]]; then source=$V6_PEER; version=ip6; fi
+  if [[ "$address" == *:* ]]; then source=$V6_PEER; version=ip6; fi
+  source=${4:-$source}
   if [[ "$expectation" == blocked ]]; then before=$(managed_drop_packets "$version"); fi
   probe_raw "$address" "$source" "$output"
   if [[ "$expectation" == blocked ]]; then after=$(managed_drop_packets "$version"); fi
-  probe_observation "$family" "$address" "$source" "$expectation" "$output" "$before" "$after"
+  probe_observation "$label" "$address" "$source" "$expectation" "$output" "$before" "$after"
+}
+
+assert_native_interval_stage() {
+  local prefix="$STATE/interval-$1" expect4=$2 expect6=$3
+  member_of_managed_set ip "$V4_INTERVAL_MEMBER" || fail "IPv4 refresh lost retained member $V4_INTERVAL_MEMBER"
+  member_of_managed_set ip6 "$V6_INTERVAL_MEMBER" || fail "IPv6 refresh lost retained member $V6_INTERVAL_MEMBER"
+  probe 'IPv4 interval control' "$V4_HOST" allowed "$V4_CONTROL" "$prefix-ip-control.json"
+  probe 'IPv6 interval control' "$V6_HOST" allowed "$V6_CONTROL" "$prefix-ip6-control.json"
+  probe 'IPv4 interval' "$V4_HOST" "$expect4" "$V4_INTERVAL_PEER" "$prefix-ip.json"
+  probe 'IPv6 interval' "$V6_HOST" "$expect6" "$V6_INTERVAL_PEER" "$prefix-ip6.json"
+}
+
+test_native_interval_refresh() {
+  local feed="$ROOT/fixtures/feed.txt" original="$STATE/interval-refresh-feed.txt"
+  local v4_single="$V4_INTERVAL_MEMBER/32" v6_single="$V6_INTERVAL_MEMBER/128"
+  local v4_wide="$V4_INTERVAL_PEER/31" v6_wide="$V6_INTERVAL_PEER/127"
+  local batch="$STATE/interval-refresh-ip.nft"
+  e2e_check_start 'native interval refresh preserves enforcement' 'expand and narrow IPv4 then IPv6; retained members survive; transition traffic hits DROP only when widened; controls and wiring remain valid'
+  ip netns exec "$TEST_NS" ip addr add "$V4_INTERVAL_PEER/29" dev "$PEER_IF"
+  ip netns exec "$TEST_NS" ip -6 addr add "$V6_INTERVAL_PEER/64" dev "$PEER_IF" nodad
+  cp "$feed" "$original"
+
+  { cat "$original"; printf '%s\n' "$v4_single" "$v6_single"; } > "$feed"
+  sync_and_assert
+  assert_native_interval_stage seed allowed allowed
+
+  { cat "$original"; printf '%s\n' "$v4_wide" "$v6_single"; } > "$feed"
+  capture_native_refresh "$batch"
+  assert_live_rules
+  assert_native_interval_stage ipv4-wide blocked allowed
+  assert_stale_native_refresh "$batch"
+
+  { cat "$original"; printf '%s\n' "$v4_single" "$v6_single"; } > "$feed"
+  sync_and_assert
+  assert_native_interval_stage ipv4-narrow allowed allowed
+
+  { cat "$original"; printf '%s\n' "$v4_single" "$v6_wide"; } > "$feed"
+  sync_and_assert
+  assert_native_interval_stage ipv6-wide allowed blocked
+
+  { cat "$original"; printf '%s\n' "$v4_single" "$v6_single"; } > "$feed"
+  sync_and_assert
+  assert_native_interval_stage ipv6-narrow allowed allowed
+
+  cat "$original" > "$feed"
+  sync_and_assert
+  if member_of_managed_set ip "$V4_INTERVAL_MEMBER" || member_of_managed_set ip6 "$V6_INTERVAL_MEMBER"; then
+    fail 'restored feed still enforces an interval fixture member'
+  fi
+  member_of_managed_set ip 198.51.100.44 || fail 'restored feed lost its original IPv4 member'
+  member_of_managed_set ip6 2001:db8::44 || fail 'restored feed lost its original IPv6 member'
+  e2e_check_pass 'IPv4 and IPv6 expansion increased DROP counters; narrowing restored connectivity; retained members, allowed controls, wiring and sentinels verified; original feed restored'
 }
 
 wait_for_sessions() {

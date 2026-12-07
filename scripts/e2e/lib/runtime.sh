@@ -239,6 +239,54 @@ sync_and_assert() {
   assert_live_rules
 }
 
+capture_native_refresh() {
+  local batch=$1 directory="$STATE/interval-capture-bin" real_sudo
+  real_sudo=$(command -v sudo)
+  install -d -m 0700 "$directory"
+  # Copy the sealed IPv4 input while Kidobo still holds the fd. Delegate every
+  # invocation, including the captured check, to the guest's normal sudo/nft.
+  cat > "$directory/sudo" <<'SH'
+#!/bin/bash
+set -eu
+if [[ $# == 5 && $1 == -n && $2 == nft && $3 == --check && $4 == --file ]] &&
+    grep -q '^add set ip kidobo blocked_sources ' "$5"; then
+  cp -- "$5" "$CAPTURE_BATCH"
+fi
+exec "$CAPTURE_SUDO" "$@"
+SH
+  chmod 0700 "$directory/sudo"
+  : > "$batch"
+  PATH="$directory:$PATH" CAPTURE_BATCH="$batch" CAPTURE_SUDO="$real_sudo" kidobo sync
+  [[ -s "$batch" ]] || fail 'native refresh did not capture the IPv4 preflight batch'
+}
+
+assert_stale_native_refresh() {
+  local batch=$1 guard installed mode status diagnostic
+  local -a options
+  e2e_check_start 'stale native refresh preserves the live table' 'replay the captured IPv4 batch after replacement; check and apply fail at the old handle'
+  read -r guard < "$batch"
+  [[ "$guard" =~ ^delete\ table\ ip\ handle\ ([0-9]+)$ ]] || fail "expected a handle guard, got $guard"
+  local stale_handle=${BASH_REMATCH[1]}
+  nft --stateless --handle list table ip kidobo > "$batch.before"
+  read -r installed < "$batch.before"
+  [[ "$installed" =~ ^table\ ip\ kidobo\ \{\ #\ handle\ ([0-9]+)$ ]] && [[ ${BASH_REMATCH[1]} != "$stale_handle" ]] ||
+    fail "expected a new table handle after refresh, got $installed ($guard)"
+
+  for mode in check apply; do
+    options=()
+    if [[ "$mode" == check ]]; then options=(--check); fi
+    status=0
+    LC_ALL=C nft "${options[@]}" --file "$batch" > "$batch.$mode.log" 2>&1 || status=$?
+    diagnostic=$(<"$batch.$mode.log")
+    [[ "$status" == 1 ]] && grep -F -- "$batch:1:" "$batch.$mode.log" | grep -Fq 'No such file or directory' ||
+      fail "stale IPv4 $mode should fail at '$guard', got exit $status: $diagnostic"
+    nft --stateless --handle list table ip kidobo > "$batch.after"
+    cmp -s "$batch.before" "$batch.after" || fail "stale IPv4 $mode changed the live table, handles, or members"
+    assert_live_rules
+  done
+  e2e_check_pass "both replays rejected stale handle $stale_handle; live table, members, wiring and sentinel preserved"
+}
+
 with_only_native_tools() (
   # The lifecycle phase owns cleanup and diagnostics with the full tool path.
   trap - EXIT

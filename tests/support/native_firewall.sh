@@ -32,7 +32,7 @@ nft() {
         '--version') printf 'nftables fixture\n'; return ;;
         '--check --file '*|'--file '*)
             batch="${@: -1}"
-            family=$(sed -n 's/^create table \(ip6\?\) kidobo$/\1/p' "$batch")
+            family=$(sed -n 's/^add set \(ip6\?\) kidobo blocked_sources { .*/\1/p' "$batch")
             [[ "$family" == ip || "$family" == ip6 ]] || unexpected "$@"
             if [[ "$1" == --check ]]; then
                 event check "$family"

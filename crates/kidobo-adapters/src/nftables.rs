@@ -179,6 +179,10 @@ fn write_batch(
     }
     if let Some(handle) = handle {
         writeln!(writer, "delete table {family} handle {handle}")?;
+        // nft 1.1.6 keeps old intervals in its userspace cache after a handle-only delete.
+        // Exclusively create an empty table before deleting it by name to evict that cache.
+        writeln!(writer, "create table {family} {TABLE}")?;
+        writeln!(writer, "delete table {family} {TABLE}")?;
     }
     writeln!(writer, "create table {family} {TABLE}")?;
     let datatype = data_type(spec.family);
@@ -768,69 +772,83 @@ mod tests {
 
     #[test]
     fn validates_and_applies_the_same_transaction_with_installed_handle() {
-        let family = AddressFamily::Ipv6;
-        let calls = RefCell::new(Vec::new());
-        let run = |args: &[&OsStr]| {
-            if args.starts_with(&[OsStr::new("-j")]) {
-                return Ok(success(snapshot(family)));
-            }
-            let path = args.last().expect("batch file path");
-            calls.borrow_mut().push((
-                args.first()
-                    .expect("batch command")
-                    .to_string_lossy()
-                    .into_owned(),
-                read_to_string_with_limit(std::path::Path::new(path), 16 * 1024)
-                    .expect("read private batch"),
-            ));
-            Ok(success(Vec::new()))
-        };
-        let mut config = spec(family);
-        config.timeout = 7200;
-        let entries = [parse_ip_cidr_token("2001:db8::/64").expect("CIDR")];
-        let batch = prepare(run, &config, FirewallAction::Reject, &entries).expect("prepare batch");
-        batch.apply(run).expect("apply batch");
-        let calls = calls.into_inner();
-        assert_eq!(calls[0].0, "--check");
-        assert_eq!(calls[1].0, "--file");
-        assert_eq!(calls[0].1, calls[1].1);
-        assert_eq!(
-            calls[1].1,
-            concat!(
-                "delete table ip6 handle 17\n",
-                "create table ip6 kidobo\n",
-                "add set ip6 kidobo blocked_sources { type ipv6_addr; flags interval,timeout; timeout 7200s; }\n",
-                "add element ip6 kidobo blocked_sources { 2001:db8::/64 }\n",
-                "add chain ip6 kidobo INPUT { type filter hook input priority -1; policy accept; }\n",
-                "add chain ip6 kidobo kidobo_input\n",
-                "add rule ip6 kidobo INPUT jump kidobo_input comment \"kidobo:managed-input:v1\"\n",
-                "add rule ip6 kidobo kidobo_input ct state established,related ct direction reply return\n",
-                "add rule ip6 kidobo kidobo_input ip6 saddr @blocked_sources counter reject\n",
-            )
-        );
+        for (family, name, datatype, prefix) in [
+            (AddressFamily::Ipv4, "ip", "ipv4_addr", "192.0.2.26/31"),
+            (AddressFamily::Ipv6, "ip6", "ipv6_addr", "2001:db8::26/127"),
+        ] {
+            let calls = RefCell::new(Vec::new());
+            let run = |args: &[&OsStr]| {
+                if args.starts_with(&[OsStr::new("-j")]) {
+                    return Ok(success(snapshot(family)));
+                }
+                let path = args.last().expect("batch file path");
+                calls.borrow_mut().push((
+                    args.first()
+                        .expect("batch command")
+                        .to_string_lossy()
+                        .into_owned(),
+                    read_to_string_with_limit(std::path::Path::new(path), 16 * 1024)
+                        .expect("read private batch"),
+                ));
+                Ok(success(Vec::new()))
+            };
+            let mut config = spec(family);
+            config.timeout = 7200;
+            let entries = [parse_ip_cidr_token(prefix).expect("CIDR")];
+            let batch =
+                prepare(run, &config, FirewallAction::Reject, &entries).expect("prepare batch");
+            batch.apply(run).expect("apply batch");
+            let calls = calls.into_inner();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].0, "--check");
+            assert_eq!(calls[1].0, "--file");
+            assert_eq!(calls[0].1, calls[1].1);
+            assert_eq!(
+                calls[1].1,
+                format!(
+                    "delete table {name} handle 17\n\
+                     create table {name} kidobo\n\
+                     delete table {name} kidobo\n\
+                     create table {name} kidobo\n\
+                     add set {name} kidobo blocked_sources {{ type {datatype}; flags interval,timeout; timeout 7200s; }}\n\
+                     add element {name} kidobo blocked_sources {{ {prefix} }}\n\
+                     add chain {name} kidobo INPUT {{ type filter hook input priority -1; policy accept; }}\n\
+                     add chain {name} kidobo kidobo_input\n\
+                     add rule {name} kidobo INPUT jump kidobo_input comment \"kidobo:managed-input:v1\"\n\
+                     add rule {name} kidobo kidobo_input ct state established,related ct direction reply return\n\
+                     add rule {name} kidobo kidobo_input {name} saddr @blocked_sources counter reject\n"
+                )
+            );
+        }
     }
 
     #[test]
     fn omitted_table_requires_successful_listing_and_empty_set_still_blocks_via_its_wiring() {
-        let family = AddressFamily::Ipv4;
-        let replies = RefCell::new(VecDeque::from([
-            missing(),
-            success(vec![json!({"table":{"family":"ip","name":"host_filter"}})]),
-            success(Vec::new()),
-        ]));
-        let run = |args: &[&OsStr]| {
-            if args.first() == Some(&OsStr::new("--check")) {
-                let path = std::path::Path::new(args.last().expect("path"));
-                let batch = read_to_string_with_limit(path, 16 * 1024).expect("read batch");
-                assert!(!batch.contains("delete table"));
-                assert!(!batch.contains("add element"));
-                assert!(batch.contains("interval"));
-                assert!(batch.contains("ip saddr @blocked_sources counter drop"));
-            }
-            Ok(replies.borrow_mut().pop_front().expect("scripted result"))
-        };
-        prepare(run, &spec(family), FirewallAction::Drop, &[]).expect("prepare empty set");
-        assert!(replies.into_inner().is_empty());
+        for (family, name) in [(AddressFamily::Ipv4, "ip"), (AddressFamily::Ipv6, "ip6")] {
+            let replies = RefCell::new(VecDeque::from([
+                missing(),
+                success(vec![json!({"table":{"family":name,"name":"host_filter"}})]),
+                success(Vec::new()),
+            ]));
+            let run = |args: &[&OsStr]| {
+                if args.first() == Some(&OsStr::new("--check")) {
+                    let path = std::path::Path::new(args.last().expect("path"));
+                    let batch = read_to_string_with_limit(path, 16 * 1024).expect("read batch");
+                    let table_commands: Vec<_> = batch
+                        .lines()
+                        .filter(|line| line.contains(" table "))
+                        .collect();
+                    assert_eq!(table_commands, [format!("create table {name} kidobo")]);
+                    assert_eq!(batch.lines().next(), table_commands.first().copied());
+                    assert!(!batch.contains("add element"));
+                    assert!(batch.contains("interval"));
+                    assert!(batch.contains(&format!("{name} saddr @blocked_sources counter drop")));
+                }
+                Ok(replies.borrow_mut().pop_front().expect("scripted result"))
+            };
+            prepare(run, &spec(family), FirewallAction::Drop, &[]).expect("prepare empty set");
+            assert!(replies.into_inner().is_empty());
+        }
     }
 
     #[test]

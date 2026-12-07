@@ -293,7 +293,10 @@ iptables backend. The native lane also provisions the distro's `nftables` packag
 native IPv4 and IPv6 kernel support, and runs native-only sync, inspection, and uninstall with
 iptables tools absent from the application command path. It exercises reply-only behavior on
 open TCP sessions and verifies candidate migration to nftables and back through live rules,
-set membership, packet counters, and preserved saved bans.
+set membership, packet counters, and preserved saved bans. The native refresh check widens and
+narrows an HTTP-fed prefix in each family and verifies the corresponding change in traffic.
+It also replays a captured IPv4 batch with a stale table handle and verifies that both check
+and apply reject it while preserving the installed table.
 
 Blocked traffic requires both a DROP-rule packet-counter increase and working allowed control
 traffic. Paired IPv4/IPv6 probes run concurrently with one-second blocked-connect deadlines.
