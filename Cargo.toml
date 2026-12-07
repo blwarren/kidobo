@@ -54,7 +54,7 @@ wildcard_dependencies = "deny"
 
 [package]
 name = "kidobo"
-version = "0.15.5"
+version = "16.0.0"
 edition = "2024"
 license = "MIT"
 description = "One-shot Linux firewall blocklist manager with atomic ipset updates"

@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "kidobo"
-version = "0.15.5"
+version = "16.0.0"
 dependencies = [
  "clap",
  "clap_complete",

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [16.0.0] - 2026-12-07
+
 ### Added
 
 - Opt in to native nftables enforcement with `firewall.backend = "nftables"`.
