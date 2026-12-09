@@ -650,9 +650,13 @@ fn advisory_prerequisite_and_application_failures_warn_without_blocking_required
 fn required_application_failure_and_advisory_cleanup_failure_block_matrix_success() {
     for (scenario, required) in [("application-failure", true), ("cleanup-failure", false)] {
         let mut fixture = Fixture::new(scenario, required);
-        fixture
+        let failure = fixture
             .execute()
             .expect_err("required application or any cleanup failure must block");
+        assert_eq!(
+            failure.is::<RequiredTargetFailure>(),
+            scenario == "application-failure"
+        );
         assert_eq!(fixture.result("primary")["error"], Value::Null);
         if scenario == "cleanup-failure" {
             assert!(fixture.result("secondary")["cleanup_error"].is_string());
@@ -680,7 +684,7 @@ fn filtered_success_does_not_claim_the_configured_release_gate_passed() {
         std::slice::from_ref(&primary),
         false,
     );
-    assert!(selected.matrix_succeeded);
+    assert_eq!(selected.status, outcome::MatrixStatus::Passed);
     assert!(selected.all_selected_targets_passed);
     assert!(!selected.release_gate_passed);
 

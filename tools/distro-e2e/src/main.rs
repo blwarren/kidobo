@@ -56,7 +56,7 @@ enum Action {
         required_only: bool,
         #[arg(long)]
         keep_failed: bool,
-        /// Select the firewall backend for a candidate lifecycle.
+        /// Select one backend. The `just e2e` recipe runs both unless this option is supplied.
         #[arg(long, value_enum, default_value = "iptables")]
         firewall_backend: FirewallBackend,
     },
@@ -1060,6 +1060,7 @@ fn run(cli: Cli) -> Result<()> {
     runner
         .report
         .finish_stage(if archive.is_err() { "failed" } else { "passed" })?;
+    let interrupted = signal_received.load(Ordering::Relaxed);
     if let Err(error) = &archive {
         runner.report.document["evidence_error"] = json!(error.to_string());
         runner.report.document["status"] = json!("failed");
@@ -1068,8 +1069,10 @@ fn run(cli: Cli) -> Result<()> {
             "Evidence incomplete: {error}; working evidence retained at {}",
             runner.evidence().display()
         ))?;
+    } else if interrupted {
+        runner.report.document["status"] = json!("interrupted");
+        runner.report.document["release_gate_passed"] = json!(false);
     }
-    runner.report.save()?;
     runner.report.document["run_wall_seconds"] = json!(started.elapsed().as_secs_f64());
     runner.report.save()?;
     if is_images {
@@ -1087,8 +1090,11 @@ fn run(cli: Cli) -> Result<()> {
             runner.dir.join("summary.txt").display()
         ))?;
     }
-    outcome?;
     archive?;
+    if interrupted {
+        return Err("E2E run interrupted".into());
+    }
+    outcome?;
     if let Some(refresh) = refresh {
         if runner.cancelled.load(Ordering::Relaxed) {
             runner.report.document["status"] = json!("interrupted");
@@ -1269,7 +1275,7 @@ fn execute(cli: Cli, config: &Config, run_id: &str, runner: &mut Runner) -> Resu
             runner.report.document["archive_sha256"] = json!(artifact_hash);
             runner.report.document["published"] = json!(published);
             runner.report.save()?;
-            matrix::execute(
+            let outcome = matrix::execute(
                 runner,
                 config,
                 run_id,
@@ -1279,11 +1285,11 @@ fn execute(cli: Cli, config: &Config, run_id: &str, runner: &mut Runner) -> Resu
                 published,
                 test_archive.as_deref(),
                 keep_failed,
-            )?;
+            );
             if archive.as_deref().map(hash).transpose()? != artifact_hash {
                 return Err("candidate archive changed during testing".into());
             }
-            Ok(())
+            outcome
         }
     }
 }
@@ -1331,7 +1337,11 @@ fn version_numbers(tag: &str) -> Option<(u64, u64, u64)> {
 fn main() {
     if let Err(error) = run(Cli::parse()) {
         eprintln!("[e2e] {error}");
-        std::process::exit(1);
+        std::process::exit(if error.is::<matrix::RequiredTargetFailure>() {
+            3
+        } else {
+            1
+        });
     }
 }
 fn validate_vm_config(value: &serde_json::Value) -> Result<()> {

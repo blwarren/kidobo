@@ -37,7 +37,7 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just e2e-setup` (configure suite-owned Incus infrastructure; see [distro testing](../docs/e2e.md))
 - `just e2e-images-check` (report vendor-image updates and new stable distro releases; no image imports or VMs)
 - `just e2e-images-refresh [DISTRO]` (verify/import one or all configured vendor sources and update pins for review; no VMs)
-- `just e2e` (start the candidate build and complete distro matrix in detached tmux session
+- `just e2e` (test one candidate archive with iptables and nftables on every distro in detached tmux session
   `kidobo-e2e`; attach with `tmux attach -t kidobo-e2e` to watch progress; the session closes
   automatically and saves output and exit status under `target/e2e/launcher-*/`)
 - `just e2e --required-only` (build and test only required targets in the detached session)

@@ -8,7 +8,14 @@ pub(super) struct Summary {
     pub(super) platforms: Vec<PlatformSummary>,
     pub(super) all_selected_targets_passed: bool,
     pub(super) release_gate_passed: bool,
-    pub(super) matrix_succeeded: bool,
+    pub(super) status: MatrixStatus,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum MatrixStatus {
+    Passed,
+    RequiredTargetFailed,
+    Incomplete,
 }
 
 #[derive(Serialize)]
@@ -70,8 +77,13 @@ pub(super) fn summarize(
         .iter()
         .all(|result| result["cleanup_error"].is_null());
     let release_gate_passed = configured_required_passed && cleanup_passed && !cancelled;
-    let matrix_succeeded =
-        !cancelled && results.len() == targets.len() && selected_required_passed && cleanup_passed;
+    let status = if cancelled || results.len() != targets.len() || !cleanup_passed {
+        MatrixStatus::Incomplete
+    } else if selected_required_passed {
+        MatrixStatus::Passed
+    } else {
+        MatrixStatus::RequiredTargetFailed
+    };
     let platforms = results
         .iter()
         .map(|result| PlatformSummary {
@@ -87,7 +99,7 @@ pub(super) fn summarize(
         platforms,
         all_selected_targets_passed,
         release_gate_passed,
-        matrix_succeeded,
+        status,
     }
 }
 
@@ -226,7 +238,7 @@ mod tests {
                 (
                     summary.all_selected_targets_passed,
                     summary.release_gate_passed,
-                    summary.matrix_succeeded,
+                    summary.status == MatrixStatus::Passed,
                     summary.warnings.len(),
                 ),
                 expected,
@@ -244,7 +256,7 @@ mod tests {
             &[result("required", true)],
             false,
         );
-        assert!(filtered.matrix_succeeded);
+        assert_eq!(filtered.status, MatrixStatus::Passed);
         assert!(filtered.all_selected_targets_passed);
         assert!(!filtered.release_gate_passed);
     }

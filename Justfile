@@ -80,7 +80,7 @@ e2e-images-check:
 e2e-images-refresh *args:
     @cargo run --locked -p kidobo-e2e -- images refresh "$@"
 
-# Start candidate testing in a persistent, detached tmux session.
+# Test the candidate with iptables and nftables in a detached tmux session.
 [positional-arguments]
 e2e *args:
     @bash ./scripts/e2e-tmux.sh "$@"
@@ -89,21 +89,7 @@ e2e *args:
 [positional-arguments]
 [private]
 _e2e *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    for argument in "$@"; do
-        case "$argument" in
-            --archive|--archive=*) exec cargo run --locked -p kidobo-e2e -- run "$@" ;;
-        esac
-    done
-    just build-release
-    binary="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/kidobo"
-    version="$("${binary}" --version)"
-    tag="v${version#kidobo }"
-    mkdir -p "target/e2e-candidate/${tag}"
-    output="$(mktemp -d "target/e2e-candidate/${tag}/run-XXXXXXXX")"
-    ./scripts/package-release.sh "${binary}" "${tag}" "${output}"
-    cargo run --locked -p kidobo-e2e -- run --archive "${output}/kidobo-${tag}-linux-x86_64.tar.gz" --tag "${tag}" "$@"
+    @bash ./scripts/e2e-candidate.sh "$@"
 
 # Test required targets against the exact publication archive.
 [positional-arguments]

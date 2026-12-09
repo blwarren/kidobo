@@ -271,81 +271,34 @@ fn skipping_e2e_still_blocks_publication_on_other_gate_failures() {
     }
 }
 
-#[test]
-fn candidate_recipe_runs_an_existing_archive_without_building_or_packaging() {
+fn candidate_recipe_fixture() -> CommandFixture {
     let fixture = CommandFixture::new();
-    let justfile = fixture.repo.join("Justfile");
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("Justfile"),
-        &justfile,
-    )
-    .expect("copy recipes into isolated repository");
-    write_executable(
-        &fixture.fake_bin.join("cargo"),
-        "#!/bin/bash\n[[ \"$1\" == run ]] || exit 91\nprintf '%s\\n' \"$@\"\n",
-    );
-    write_executable(
-        &fixture.repo.join("scripts/package-release.sh"),
-        "#!/bin/bash\nprintf unexpected-package > \"$KIDOBO_TEST_EVENT_LOG\"\nexit 92\n",
-    );
-    for options in [
-        vec![
-            "--archive".to_owned(),
-            "/tmp/existing candidate.tar.gz".to_owned(),
-            "--tag".to_owned(),
-            RELEASE_TAG.to_owned(),
-        ],
-        vec![
-            "--archive=/tmp/existing candidate.tar.gz".to_owned(),
-            format!("--tag={RELEASE_TAG}"),
-        ],
-    ] {
-        let output = Command::new("just")
-            .arg("--justfile")
-            .arg(&justfile)
-            .arg("_e2e")
-            .args(&options)
-            .env("PATH", path_with_prefix(&fixture.fake_bin))
-            .env("KIDOBO_TEST_EVENT_LOG", &fixture.event_log)
-            .output()
-            .expect("forward an existing archive without a build");
-        assert_success(&output, "run the prebuilt candidate recipe");
-        assert_eq!(
-            String::from_utf8(output.stdout).expect("UTF-8 candidate arguments"),
-            format!(
-                "run\n--locked\n-p\nkidobo-e2e\n--\nrun\n{}\n",
-                options.join("\n")
-            )
-        );
-        assert!(
-            !fixture.event_log.exists(),
-            "prebuilt archives must not be repackaged"
-        );
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for path in ["Justfile", "scripts/e2e-candidate.sh"] {
+        fs::copy(repository.join(path), fixture.repo.join(path))
+            .expect("copy candidate recipe into isolated repository");
     }
-}
-
-#[test]
-fn candidate_recipe_still_builds_and_packages_when_no_archive_is_supplied() {
-    let fixture = CommandFixture::new();
-    let justfile = fixture.repo.join("Justfile");
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("Justfile"),
-        &justfile,
-    )
-    .expect("copy recipes into isolated repository");
     write_executable(
         &fixture.fake_bin.join("cargo"),
         r#"#!/bin/bash
 set -euo pipefail
-printf 'cargo %s\n' "$1" >> "$KIDOBO_TEST_EVENT_LOG"
 case "$1" in
   build)
+    printf 'cargo build\n' >> "$KIDOBO_TEST_EVENT_LOG"
     binary="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/kidobo"
     mkdir -p "${binary%/*}"
     printf '#!/bin/bash\nprintf '\''kidobo %s\\n'\''\n' "$KIDOBO_TEST_BINARY_VERSION" > "$binary"
     chmod 0755 "$binary"
     ;;
-  run) printf '%s\n' "$@" ;;
+  run)
+    [[ "$*" == 'run --locked -p kidobo-e2e -- run '* ]] || exit 91
+    shift 6
+    printf '%s\n' 'cargo run' "$@" >> "$KIDOBO_TEST_EVENT_LOG"
+    case "${1-} ${2-}" in
+      '--firewall-backend iptables') exit "$KIDOBO_TEST_IPTABLES_STATUS" ;;
+      '--firewall-backend nftables') exit "$KIDOBO_TEST_NFTABLES_STATUS" ;;
+    esac
+    ;;
   *) exit 91 ;;
 esac
 "#,
@@ -359,34 +312,128 @@ printf 'package %s\n' "$2" >> "$KIDOBO_TEST_EVENT_LOG"
 : > "$3/kidobo-$2-linux-x86_64.tar.gz"
 "#,
     );
-    let output = Command::new("just")
+    fixture
+}
+
+fn run_candidate_recipe(
+    fixture: &CommandFixture,
+    options: &[&str],
+    iptables_status: u8,
+    nftables_status: u8,
+) -> std::process::Output {
+    Command::new("just")
         .arg("--justfile")
-        .arg(&justfile)
-        .args(["_e2e", "--keep-failed"])
+        .arg(fixture.repo.join("Justfile"))
+        .arg("_e2e")
+        .args(options)
         .env("PATH", path_with_prefix(&fixture.fake_bin))
         .env("CARGO_TARGET_DIR", fixture.repo.join("custom build target"))
         .env("KIDOBO_TEST_EVENT_LOG", &fixture.event_log)
         .env("KIDOBO_TEST_BINARY_VERSION", RELEASE_VERSION)
+        .env("KIDOBO_TEST_IPTABLES_STATUS", iptables_status.to_string())
+        .env("KIDOBO_TEST_NFTABLES_STATUS", nftables_status.to_string())
         .output()
-        .expect("build and package a candidate with inert tools");
-    assert_success(&output, "build the normal candidate recipe");
-    assert_eq!(
-        read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT),
-        format!("cargo build\npackage {RELEASE_TAG}\ncargo run\n")
-    );
-    let arguments = String::from_utf8(output.stdout).expect("UTF-8 candidate arguments");
-    let arguments = arguments.lines().collect::<Vec<_>>();
-    let archive = arguments
-        .windows(2)
-        .find(|pair| pair[0] == "--archive")
-        .expect("packaged archive argument")[1];
+        .expect("run the candidate recipe with inert tools")
+}
+
+#[test]
+fn candidate_recipe_reuses_an_existing_archive_for_both_backends() {
+    let equals_tag = format!("--tag={RELEASE_TAG}");
+    for options in [
+        vec![
+            "--archive",
+            "/tmp/existing candidate.tar.gz",
+            "--tag",
+            RELEASE_TAG,
+            "--distro",
+            "debian-12",
+        ],
+        vec![
+            "--archive=/tmp/existing candidate.tar.gz",
+            &equals_tag,
+            "--required-only",
+        ],
+    ] {
+        let fixture = candidate_recipe_fixture();
+        let output = run_candidate_recipe(&fixture, &options, 0, 0);
+        assert_success(&output, "run both backends with a prebuilt archive");
+        let options = options.join("\n");
+        assert_eq!(
+            read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT),
+            format!(
+                "cargo run\n--firewall-backend\niptables\n{options}\ncargo run\n--firewall-backend\nnftables\n{options}\n"
+            )
+        );
+    }
+}
+
+#[test]
+fn candidate_recipe_passes_through_explicit_backend_selection() {
+    for backend_options in [
+        &["--firewall-backend", "iptables"][..],
+        &["--firewall-backend=nftables"][..],
+    ] {
+        let fixture = candidate_recipe_fixture();
+        let mut options = vec![
+            "--archive",
+            "/tmp/existing candidate.tar.gz",
+            "--tag",
+            RELEASE_TAG,
+        ];
+        options.extend_from_slice(backend_options);
+        let output = run_candidate_recipe(&fixture, &options, 0, 0);
+        assert_success(&output, "run the explicitly selected backend");
+        assert_eq!(
+            read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT),
+            format!("cargo run\n{}\n", options.join("\n"))
+        );
+    }
+}
+
+#[test]
+fn candidate_recipe_builds_and_packages_once_for_both_backends() {
+    let fixture = candidate_recipe_fixture();
+    let output = run_candidate_recipe(&fixture, &["--keep-failed"], 0, 0);
+    assert_success(&output, "build and run the normal candidate recipe");
+    let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
+    let archive = events
+        .lines()
+        .zip(events.lines().skip(1))
+        .find(|(flag, _)| *flag == "--archive")
+        .expect("packaged archive argument")
+        .1;
     assert!(fixture.repo.join(archive).is_file());
     assert!(archive.ends_with(&format!("kidobo-{RELEASE_TAG}-linux-x86_64.tar.gz")));
+    let options = format!("--archive\n{archive}\n--tag\n{RELEASE_TAG}\n--keep-failed");
     assert_eq!(
-        &arguments[arguments.len() - 3..],
-        &["--tag", RELEASE_TAG, "--keep-failed"]
+        events,
+        format!(
+            "cargo build\npackage {RELEASE_TAG}\ncargo run\n--firewall-backend\niptables\n{options}\ncargo run\n--firewall-backend\nnftables\n{options}\n"
+        )
     );
-    assert!(!arguments.contains(&"--required-only"));
+}
+
+#[test]
+fn candidate_recipe_handles_target_failure_shared_failure_and_interruption() {
+    for (iptables_status, nftables_status, expected_status, runs_nftables) in [
+        (3, 0, 3, true),
+        (0, 3, 3, true),
+        (1, 0, 1, false),
+        (130, 0, 130, false),
+    ] {
+        let fixture = candidate_recipe_fixture();
+        let options = [
+            "--archive",
+            "/tmp/existing candidate.tar.gz",
+            "--tag",
+            RELEASE_TAG,
+        ];
+        let output = run_candidate_recipe(&fixture, &options, iptables_status, nftables_status);
+        assert_eq!(output.status.code(), Some(expected_status), "{output:?}");
+        let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
+        assert!(events.lines().any(|line| line == "iptables"));
+        assert_eq!(events.lines().any(|line| line == "nftables"), runs_nftables);
+    }
 }
 
 #[test]

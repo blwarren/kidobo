@@ -79,30 +79,29 @@ host's live firewall or systemd. Mutation-test execution also remains the user's
 
 ## Coverage and outcomes
 
-The required release targets are Debian 12/13 and Ubuntu 24.04/26.04. Publication and
-`just e2e-artifact` select those four targets. `just e2e` selects all eight configured targets,
-including advisory Fedora 44/45 and AlmaLinux 9/10. Results apply to the recorded environment
-and running kernel.
+`just e2e` tests one candidate archive on all eight configured distros with iptables first,
+then native nftables. Each backend gets a fresh VM for each selected distro (16 VM lifecycles
+by default). `--distro` and `--required-only` apply to both backends. To test one backend,
+pass `--firewall-backend iptables` or `--firewall-backend nftables`.
 
-`just e2e --firewall-backend nftables` selects the native candidate lane on the same targets.
-For backend changes, run both lanes with the same candidate archive and verify that every
-selected target passed in each `results.json`. Native runs identify `firewall_backend` as
-`nftables` and are separate from the iptables publication gate.
+The required distros are Debian 12/13 and Ubuntu 24.04/26.04. Fedora 44/45 and AlmaLinux 9/10
+are advisory. Publication and `just e2e-artifact` run iptables on the four required distros.
 
-Wait for the runner to finish successfully, then read the run's `results.json`. For a detached
-run, check the saved `exit-status` described in [Run the matrix](#run-the-matrix).
+The [launcher log](#run-the-matrix) lists a separate results directory for each backend.
+Check the session's saved `exit-status`, then read each backend's `results.json`.
 
 - To verify every distro you selected, require `status` to be `passed` and
   `all_selected_targets_passed` to be `true`. An advisory-only run can exit zero with status
   `passed` even when its only guest fails. The failed target appears in the results and warnings.
-- For required release coverage, `release_gate_passed` must be `true`. This requires every
-  configured required distro to pass. A single-distro run cannot satisfy that gate.
+- For required release coverage, `release_gate_passed` must be `true` in the iptables report.
+  This requires every configured required distro to pass. A single-distro run cannot satisfy that gate.
 
 The [matrix configuration](../config/e2e.toml) records package prerequisites and target security
 requirements. `required` defaults to `true`; advisory targets explicitly set it to `false`.
 Fedora and AlmaLinux require enforcing SELinux; other targets retain their image defaults.
 
-A target's environment or application failure does not suppress other selected targets.
+A target's environment or application failure allows the other selected distros and backend
+to run. A failure on any required distro makes the session exit nonzero.
 Cancellation, shared infrastructure/reporting failure, or inability to safely release a VM slot
 stops new work and triggers cleanup. Required assertions, artifact-integrity checks, saving
 authoritative transcripts/results, evidence-archive finalization, and cleanup are mandatory.
@@ -288,7 +287,7 @@ The candidate lane covers initialization, configuration preservation, offline in
 IPv4/IPv6 blocked and allowed traffic, safelists, source edits, systemd/timers, reboot recovery,
 failure preservation, upgrade, flush, and uninstall. Network namespaces and deterministic HTTP/IRR
 fixtures live inside guests. ASN checks execute packaged `bgpq4` against the local fixture.
-External IRR availability is outside the gate. The default lane retains each target's installed
+External IRR availability is outside the gate. The iptables lane retains each target's installed
 iptables backend. The native lane also provisions the distro's `nftables` package, validates
 native IPv4 and IPv6 kernel support, and runs native-only sync, inspection, and uninstall with
 iptables tools absent from the application command path. It exercises reply-only behavior on

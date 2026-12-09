@@ -6,11 +6,23 @@ use super::{
 use serde_json::{Value, json};
 use std::fs;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 mod outcome;
+
+/// The next backend can run after a completed matrix with a failed required target.
+#[derive(Debug)]
+pub(super) struct RequiredTargetFailure(PathBuf);
+
+impl std::fmt::Display for RequiredTargetFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "required target failed; results: {}", self.0.display())
+    }
+}
+
+impl std::error::Error for RequiredTargetFailure {}
 
 struct Trial<'a> {
     target: &'a Distro,
@@ -59,11 +71,12 @@ pub(super) fn execute(
         };
         runner.report = saved;
         runner.report.document["emergency_cleanup"] = json!({"retained":keep_failed,"completed":cleanup.is_ok(),"error":cleanup.as_ref().err().map(ToString::to_string)});
-        let _ = runner.report.save();
         if let Err(error) = cleanup {
             runner.report.document["cleanup_error"] = json!(error.to_string());
-            let _ = runner.report.save();
+            runner.report.save()?;
+            return Err(error);
         }
+        runner.report.save()?;
     }
     outcome
 }
@@ -240,10 +253,15 @@ fn execute_inner(
     runner.report.document["platforms"] = json!(summary.platforms);
     runner.report.document["active_targets"] = json!([]);
     runner.report.save()?;
-    if runner.cancelled.load(Ordering::Relaxed) || !summary.matrix_succeeded {
-        return Err(format!("matrix failed; results: {}", runner.dir.display()).into());
+    match summary.status {
+        outcome::MatrixStatus::Passed => Ok(()),
+        outcome::MatrixStatus::RequiredTargetFailed => {
+            Err(RequiredTargetFailure(runner.dir.clone()).into())
+        }
+        outcome::MatrixStatus::Incomplete => {
+            Err(format!("matrix failed; results: {}", runner.dir.display()).into())
+        }
     }
-    Ok(())
 }
 
 fn save_owned(runner: &Runner, owned: &Owned) -> Result<()> {
