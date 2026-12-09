@@ -275,13 +275,71 @@ fn application_reboot_requires_security_state_without_kernel_identity() {
     }
 }
 
+const BOOT_TIMER_PROBES: &str = r#"
+sleep() {
+  case "$SCENARIO" in
+    timer-disabled|timer-failed|service-failed) fail "unexpected wait for $SCENARIO" ;;
+  esac
+  [[ "$*" == 1 && "$polls" -lt 180 ]] || fail "unexpected sleep: $* after $polls polls"
+  polls=$((polls + 1))
+  SECONDS=$((SECONDS + 1))
+}
+systemctl() {
+  case "$*" in
+    'is-enabled --quiet kidobo-sync.timer') [[ "$SCENARIO" != timer-disabled ]] ;;
+    'is-active --quiet kidobo-sync.timer')
+      [[ "$(systemctl show kidobo-sync.timer --property=ActiveState --value)" == active ]] ;;
+    'show kidobo-sync.timer --property=ActiveState --value')
+      case "$SCENARIO" in
+        timer-failed) printf 'failed\n' ;;
+        timer-inactive) printf 'inactive\n' ;;
+        fedora-delayed) if (( polls < 2 )); then printf 'inactive\n'; else printf 'active\n'; fi ;;
+        *) printf 'active\n' ;;
+      esac ;;
+    'show kidobo-sync.service --property=ExecMainStartTimestamp --value')
+      if [[ "$SCENARIO" == service-not-started || ( "$SCENARIO" == fedora-delayed && "$polls" -lt 3 ) ]]; then
+        printf 'n/a\n'
+      else
+        printf 'recent\n'
+      fi ;;
+    'show kidobo-sync.service --property=ActiveState --value')
+      case "$SCENARIO" in
+        service-failed) printf 'failed\n' ;;
+        service-not-finished) printf 'activating\n' ;;
+        *) printf 'inactive\n' ;;
+      esac ;;
+    'show kidobo-sync.service --property=Result --value')
+      if [[ "$SCENARIO" == timer-result ]]; then printf 'exit-code\n'; else printf 'success\n'; fi ;;
+    'show kidobo-sync.service --property=ExecMainStatus --value')
+      if [[ "$SCENARIO" == timer-status ]]; then printf '1\n'; else printf '0\n'; fi ;;
+    'show kidobo-sync.timer kidobo-sync.service --property=Id,LoadState,ActiveState,SubState,Result')
+      printf 'fixture unit states\n' ;;
+    *) fail "unexpected systemctl: $*" ;;
+  esac
+}
+journalctl() {
+  [[ "$*" == '-b -u kidobo-sync.timer -u kidobo-sync.service -n 30 --no-pager' ]] || fail "unexpected journalctl: $*"
+  if [[ "$SCENARIO" == timer-failed ]]; then
+    printf 'fixture journal unavailable\n' >&2
+    return 1
+  fi
+  printf 'fixture boot journal\n'
+}
+"#;
+
 #[test]
 fn changed_reboot_kernel_still_requires_timer_and_enforcement_success() {
     let functions = include_str!("../../../scripts/e2e/lib/runtime.sh")
         .replace("! -e /.autorelabel", "! -e \"$ROOT/autorelabel\"");
     for (scenario, error) in [
+        ("fedora-delayed", ""),
         ("success", ""),
-        ("timer-failed", "kidobo-sync.service failed after reboot"),
+        ("timer-disabled", "timer lost enabled state across reboot"),
+        ("timer-failed", "kidobo-sync.timer failed after reboot"),
+        ("timer-inactive", "timer did not become active"),
+        ("service-not-started", "sync service did not start"),
+        ("service-not-finished", "sync service did not finish"),
+        ("service-failed", "kidobo-sync.service failed after reboot"),
         (
             "timer-result",
             "timer service failed (result=exit-code status=0)",
@@ -307,6 +365,7 @@ fn changed_reboot_kernel_still_requires_timer_and_enforcement_success() {
             r#"
 set -euo pipefail
 ROOT=$FIXTURE_ROOT STATE=$FIXTURE_ROOT
+polls=0
 {functions}
 SET4=fixture4 SET6=fixture6 SOURCE_PORT=39474 tag=v0.14.3 mode=published
 fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
@@ -316,16 +375,7 @@ modprobe() {{ fail 'test must not load modules for the application'; }}
 e2e_check_start() {{ :; }}
 e2e_check_pass() {{ printf 'reboot check passed\n'; }}
 assert_target_version() {{ :; }}
-systemctl() {{
-  case "$*" in
-    'is-enabled --quiet kidobo-sync.timer'|'is-active --quiet kidobo-sync.timer') return 0 ;;
-    *--property=ExecMainStartTimestamp*) printf 'recent\n' ;;
-    *--property=ActiveState*) if [[ "$SCENARIO" == timer-failed ]]; then printf 'failed\n'; else printf 'inactive\n'; fi ;;
-    *--property=Result*) if [[ "$SCENARIO" == timer-result ]]; then printf 'exit-code\n'; else printf 'success\n'; fi ;;
-    *--property=ExecMainStatus*) if [[ "$SCENARIO" == timer-status ]]; then printf '1\n'; else printf '0\n'; fi ;;
-    *) fail "unexpected systemctl: $*" ;;
-  esac
-}}
+{BOOT_TIMER_PROBES}
 ipset() {{ :; }}
 kidobo() {{
   case "$1" in
@@ -340,6 +390,7 @@ capture_namespace_and_cleanup() {{ :; }}
 start_traffic_servers() {{ :; }}
 probe_pair() {{
   [[ "$1" == blocked ]] || fail 'expected blocked traffic'
+  [[ "$SCENARIO" != fedora-delayed || "$polls" -ge 3 ]] || fail 'enforcement checked before the timer service ran'
   if [[ "$SCENARIO" == IPv4 || "$SCENARIO" == IPv6 ]]; then fail "$SCENARIO traffic was allowed"; fi
 }}
 ensure_unrelated_sentinels() {{ :; }}
@@ -355,24 +406,37 @@ run_after_reboot_phase
             .expect("isolated reboot phase");
         assert_eq!(
             output.status.success(),
-            scenario == "success",
+            error.is_empty(),
             "{scenario}: {output:?}"
         );
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(
-            stdout.contains("reboot check passed"),
-            scenario == "success"
-        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stdout.contains("reboot check passed"), error.is_empty());
         assert!(stdout.contains("post_application_reboot_kernel=different-kernel"));
         assert_eq!(
             read_text(&root.join("provision.txt")).expect("kernel observations"),
             "post_upgrade_kernel=older-kernel\npost_application_reboot_kernel=different-kernel\n"
         );
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("test must not load modules"));
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(error),
-            "{scenario}: {output:?}"
-        );
+        assert!(!stderr.contains("test must not load modules"));
+        assert!(stderr.contains(error), "{scenario}: {output:?}");
+        assert_boot_timer_diagnostics(scenario, error, &stderr);
+    }
+}
+
+fn assert_boot_timer_diagnostics(scenario: &str, error: &str, stderr: &str) {
+    let timer_failure = !error.is_empty() && !matches!(scenario, "IPv4" | "IPv6");
+    assert_eq!(
+        stderr.contains("fixture unit states"),
+        timer_failure,
+        "{scenario}: {stderr}"
+    );
+    assert_eq!(
+        stderr.contains("fixture boot journal"),
+        timer_failure && scenario != "timer-failed",
+        "{scenario}: {stderr}"
+    );
+    if scenario == "timer-failed" {
+        assert!(stderr.contains("fixture journal unavailable"), "{stderr}");
     }
 }
 

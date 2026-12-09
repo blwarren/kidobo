@@ -376,21 +376,38 @@ test_bad_checksum() {
   e2e_check_pass "installer rejected checksum; version=$before sha256=$before_hash mode=$before_mode preserved"
 }
 
+fail_boot_timer_check() {
+  systemctl show kidobo-sync.timer kidobo-sync.service --property=Id,LoadState,ActiveState,SubState,Result >&2 || true
+  journalctl -b -u kidobo-sync.timer -u kidobo-sync.service -n 30 --no-pager 2>&1 | head -c 16384 >&2 || true
+  fail "$1"
+}
+
 wait_for_timer_run() {
-  for _ in {1..180}; do
-    local started active result status
+  local deadline=$((SECONDS + 180)) timer service started result status reason
+  systemctl is-enabled --quiet kidobo-sync.timer || fail_boot_timer_check 'timer lost enabled state across reboot'
+  while true; do
+    timer=$(systemctl show kidobo-sync.timer --property=ActiveState --value 2>/dev/null || true)
     started=$(systemctl show kidobo-sync.service --property=ExecMainStartTimestamp --value 2>/dev/null || true)
-    active=$(systemctl show kidobo-sync.service --property=ActiveState --value 2>/dev/null || true)
-    if [[ "$active" == failed ]]; then fail 'kidobo-sync.service failed after reboot'; fi
-    if [[ -n "$started" && "$started" != n/a && "$active" == inactive ]]; then
-      result=$(systemctl show kidobo-sync.service --property=Result --value)
-      status=$(systemctl show kidobo-sync.service --property=ExecMainStatus --value)
-      [[ "$result" == success && "$status" == 0 ]] || fail "timer service failed (result=$result status=$status)"
-      return 0
+    service=$(systemctl show kidobo-sync.service --property=ActiveState --value 2>/dev/null || true)
+    [[ "$timer" != failed ]] || fail_boot_timer_check 'kidobo-sync.timer failed after reboot'
+    [[ "$service" != failed ]] || fail_boot_timer_check 'kidobo-sync.service failed after reboot'
+    if [[ -n "$started" && "$started" != n/a && "$service" == inactive ]]; then
+      result=$(systemctl show kidobo-sync.service --property=Result --value 2>/dev/null || true)
+      status=$(systemctl show kidobo-sync.service --property=ExecMainStatus --value 2>/dev/null || true)
+      [[ "$result" == success && "$status" == 0 ]] || fail_boot_timer_check "timer service failed (result=$result status=$status)"
+      if [[ "$timer" == active ]]; then return 0; fi
     fi
+    (( SECONDS < deadline )) || break
     sleep 1
   done
-  fail 'kidobo-sync.timer did not start its service within 180 seconds after reboot'
+  if [[ "$timer" != active ]]; then
+    reason='timer did not become active'
+  elif [[ -z "$started" || "$started" == n/a ]]; then
+    reason='sync service did not start'
+  else
+    reason='sync service did not finish'
+  fi
+  fail_boot_timer_check "$reason within 180 seconds after reboot (timer=$timer service=$service)"
 }
 
 assert_reboot_preparation() {
@@ -432,8 +449,6 @@ run_after_reboot_phase() {
   printf 'post_application_reboot_kernel=%s\n' "$kernel"
   assert_target_version
   assert_reboot_preparation
-  systemctl is-enabled --quiet kidobo-sync.timer || fail 'timer lost enabled state across reboot'
-  systemctl is-active --quiet kidobo-sync.timer || fail 'timer is not active after reboot'
   wait_for_timer_run
   member_of_managed_set ip 198.51.100.44 || fail 'boot sync lost cached remote IPv4 entry'
   member_of_managed_set ip6 2001:db8::44 || fail 'boot sync lost cached remote IPv6 entry'
