@@ -6,6 +6,9 @@ dependencies, including development and build tools. Verify registry publication
 timestamps; an unknown age does not satisfy the rule. The delay reduces exposure
 to newly published packages but does not establish that a package is safe.
 
+E2E distro images can be refreshed immediately after publication through the
+[vendor image verification and pinning workflow](e2e.md#image-sources-and-reviewed-updates).
+
 Preserve existing locked versions unless an update is requested or necessary for
 the task. Security fixes follow the same rule unless a narrowly scoped exception
 has a documented reason or an explicit user override.

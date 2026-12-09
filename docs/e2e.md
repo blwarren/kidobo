@@ -182,8 +182,9 @@ in progress output and retained evidence. No checks happen while E2E is idle.
 `e2e-images-refresh` processes one configured vendor target, or all configured vendor targets when omitted. It
 verifies vendor-signed checksums with explicitly trusted signing fingerprints in an isolated
 keyring, verifies disk hashes and format, generates metadata, and imports the source images.
-New pins must satisfy the seven-day publication-age rule; unknown age blocks adoption. Age
-uses the later of the official disk's Last-Modified time and the checksum signature timestamp.
+Verified images can be pinned as soon as they are published. Refresh requires the disk's
+`Last-Modified` time and records the later of that time and the checksum signature time.
+A future publication timestamp blocks the refresh.
 Signing-key changes require review. Unsupported architectures and qcow2 backing files are
 rejected. The manifest changes atomically only after all requested processing succeeds;
 failed processing leaves existing pins and pre-existing images intact. No VM is started.

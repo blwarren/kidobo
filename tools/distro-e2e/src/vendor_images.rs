@@ -19,7 +19,6 @@ mod tests;
 static NEXT_IMPORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 const MANIFEST: &str = "e2e-images.toml";
-const MINIMUM_AGE: u64 = 7 * 24 * 60 * 60;
 const METADATA_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[derive(Subcommand)]
@@ -703,15 +702,9 @@ pub(super) fn resolve(runner: &mut Runner, target: &Distro) -> Result<(String, S
     Ok((pin.incus_fingerprint.clone(), pin.incus_fingerprint.clone()))
 }
 
-fn eligible(published: u64, now: u64) -> Result<()> {
-    if published == 0
-        || now
-            .checked_sub(published)
-            .is_none_or(|age| age < MINIMUM_AGE)
-    {
-        return Err(
-            "vendor image publication must be known and at least seven full days old".into(),
-        );
+fn validate_publication_time(published: u64, now: u64) -> Result<()> {
+    if published == 0 || published > now {
+        return Err("vendor image publication timestamp is missing or in the future".into());
     }
     Ok(())
 }
@@ -758,7 +751,7 @@ fn refresh_candidate(
     let dir = runner.evidence().join("image-refresh").join(id);
     fs::create_dir_all(&dir)?;
     let published_at = publication(runner, &candidate.url)?;
-    eligible(
+    validate_publication_time(
         published_at,
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
     )?;
@@ -787,7 +780,7 @@ fn refresh_candidate(
     };
     let signature_time = verify_signature(runner, id, &pin, &dir)?;
     pin.published_at = pin.published_at.max(signature_time);
-    eligible(
+    validate_publication_time(
         pin.published_at,
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
     )?;

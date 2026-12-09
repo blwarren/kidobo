@@ -217,22 +217,12 @@ fn publication_reads_the_timestamp_of_a_large_image_with_head() {
 }
 
 #[test]
-fn release_age_rejects_unknown_future_and_even_one_second_inside_cooldown() {
-    let published = 1_791_780_872;
-    eligible(published, published + MINIMUM_AGE).unwrap();
-    eligible(published, published + MINIMUM_AGE + 1).unwrap();
-    for (publication, now) in [
-        (0, published),
-        (published + 1, published),
-        (published, published + MINIMUM_AGE - 1),
-    ] {
-        assert!(
-            eligible(publication, now)
-                .unwrap_err()
-                .to_string()
-                .contains("seven full days")
-        );
-    }
+fn image_publication_accepts_new_releases_and_rejects_invalid_timestamps() {
+    let now = 1_791_780_872;
+    validate_publication_time(now, now).unwrap();
+    validate_publication_time(now - 1, now).unwrap();
+    assert!(validate_publication_time(0, now).is_err());
+    assert!(validate_publication_time(now + 1, now).is_err());
 }
 
 #[test]
