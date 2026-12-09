@@ -726,8 +726,6 @@ fn publication(runner: &mut Runner, url: &str) -> Result<u64> {
             "--head",
             "--max-time",
             "20",
-            "--max-filesize",
-            "65536",
             url,
         ]),
         22,

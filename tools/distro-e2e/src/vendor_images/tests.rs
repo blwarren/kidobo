@@ -175,6 +175,48 @@ fn checksum_requires_one_exact_filename_and_digest_in_either_vendor_format() {
 }
 
 #[test]
+fn publication_reads_the_timestamp_of_a_large_image_with_head() {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    let temporary = TestDir::new();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}/disk.qcow2", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = BufReader::new(&socket).lines();
+        assert!(
+            request
+                .next()
+                .unwrap()
+                .unwrap()
+                .starts_with("HEAD /disk.qcow2 ")
+        );
+        for header in request {
+            if header.unwrap().is_empty() {
+                break;
+            }
+        }
+        socket
+            .write_all(
+                concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Length: 584974336\r\n",
+                    "Last-Modified: Mon, 30 Nov 2026 04:35:59 GMT\r\n\r\n",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+    });
+    let published = publication(&mut runner(temporary.path()), &url).unwrap();
+    server.join().unwrap();
+    assert_eq!(published, 1_796_013_359);
+}
+
+#[test]
 fn release_age_rejects_unknown_future_and_even_one_second_inside_cooldown() {
     let published = 1_791_780_872;
     eligible(published, published + MINIMUM_AGE).unwrap();
