@@ -574,12 +574,14 @@ fn intervals_overlap_u128(a: IntervalU128, b: IntervalU128) -> bool {
 mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
+    use crate::AddressFamily;
+
     use super::{
         CanonicalCidr, IntervalU32, IntervalU128, Ipv4Cidr, Ipv6Cidr, block_end_u32,
         block_end_u128, cidr_overlaps, collapse_ipv4, collapse_ipv6, intervals_to_ipv4_cidrs,
         intervals_to_ipv6_cidrs, ipv4_mask, ipv4_to_interval, ipv6_mask, ipv6_to_interval,
         is_aligned_u32, is_aligned_u128, largest_prefix_u32, largest_prefix_u128,
-        merge_intervals_u32, merge_intervals_u128, parse_ip_cidr_non_strict,
+        merge_intervals_u32, merge_intervals_u128, parse_ip_cidr_non_strict, parse_ip_cidr_strict,
         radix_sort_intervals_u32_by_start, split_by_family, subtract_safelist_ipv4,
         subtract_safelist_ipv6,
     };
@@ -657,6 +659,26 @@ mod tests {
             .collect()
     }
 
+    // Bit zero represents the first address of this aligned block.
+    fn bitmap_cover(bits: u16, start: u128, size: u8, prefix: u8) -> Vec<(u128, u8)> {
+        let mask = (1_u16 << size) - 1;
+        match bits & mask {
+            0 => Vec::new(),
+            occupied if occupied == mask => vec![(start, prefix)],
+            occupied => {
+                let half = size / 2;
+                let mut cover = bitmap_cover(occupied, start, half, prefix + 1);
+                cover.extend(bitmap_cover(
+                    occupied >> half,
+                    start + u128::from(half),
+                    half,
+                    prefix + 1,
+                ));
+                cover
+            }
+        }
+    }
+
     #[test]
     fn parse_non_strict_accepts_hosts_and_canonicalizes_networks() {
         let host = parse_ip_cidr_non_strict("10.0.0.1").expect("parse host");
@@ -677,6 +699,33 @@ mod tests {
             parse_ip_cidr_non_strict("198.51.100.0/24 trailing"),
             Some(CanonicalCidr::V4(Ipv4Cidr::from_parts(0xc633_6400, 24)))
         );
+    }
+
+    #[test]
+    fn cidr_parsers_preserve_address_and_prefix_spelling_rules() {
+        let ipv4 = Some((AddressFamily::Ipv4, "192.0.2.0/24"));
+        for (token, expected) in [
+            ("192.0.02.17/24", None),
+            ("1:2:3:4:5:6::192.0.2.1/128", None),
+            (
+                "::ffff:192.0.2.17/120",
+                Some((AddressFamily::Ipv6, "::ffff:192.0.2.0/120")),
+            ),
+            ("192.0.2.17/+24", ipv4),
+            ("192.0.2.17/024", ipv4),
+        ] {
+            let expected = expected.map(|(family, text)| (family, text.to_owned()));
+            for (mode, parsed) in [
+                ("strict", parse_ip_cidr_strict(token)),
+                ("non-strict", parse_ip_cidr_non_strict(token)),
+            ] {
+                assert_eq!(
+                    parsed.map(|cidr| (cidr.family(), cidr.to_string())),
+                    expected,
+                    "{mode} parser for {token}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -703,13 +752,26 @@ mod tests {
 
     #[test]
     fn collapse_ipv4_merges_overlap_and_adjacency() {
-        let collapsed = collapse_ipv4(&[
-            Ipv4Cidr::from_parts(0x0a00_0000, 25),
-            Ipv4Cidr::from_parts(0x0a00_0080, 25),
-            Ipv4Cidr::from_parts(0x0a00_0000, 24),
-        ]);
-
-        assert_eq!(collapsed, vec![Ipv4Cidr::from_parts(0x0a00_0000, 24)]);
+        let inputs = [
+            (2, 24),
+            (5, 24),
+            (0, 24),
+            (3, 25),
+            (1, 24),
+            (2, 24),
+            (3, 24),
+        ]
+        .map(|(subnet, prefix)| {
+            Ipv4Cidr::new(Ipv4Addr::new(10, 0, subnet, 0), prefix).expect("valid fixture prefix")
+        });
+        let collapsed = collapse_ipv4(&inputs);
+        assert_eq!(
+            collapsed
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["10.0.0.0/22", "10.0.5.0/24"]
+        );
     }
 
     #[test]
@@ -726,6 +788,20 @@ mod tests {
                 64
             )]
         );
+    }
+
+    #[test]
+    fn collapse_ending_at_the_penultimate_address_excludes_the_last_host() {
+        let ipv4 = [
+            Ipv4Cidr::from_parts(u32::MAX - 3, 31),
+            Ipv4Cidr::from_parts(u32::MAX - 1, 32),
+        ];
+        let ipv6 = [
+            Ipv6Cidr::from_parts(u128::MAX - 3, 127),
+            Ipv6Cidr::from_parts(u128::MAX - 1, 128),
+        ];
+        assert_eq!(collapse_ipv4(&ipv4), ipv4);
+        assert_eq!(collapse_ipv6(&ipv6), ipv6);
     }
 
     #[test]
@@ -1294,6 +1370,15 @@ mod tests {
                     actual_bits, expected_bits,
                     "IPv4 carved set mismatch candidates={candidates:?} safelist={safelist:?}"
                 );
+                let cover = actual
+                    .iter()
+                    .map(|cidr| (u128::from(u32::from(cidr.network())), cidr.prefix()))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    cover,
+                    bitmap_cover(expected_bits, u128::from(base), 8, 29),
+                    "IPv4 minimal cover mismatch candidates={candidates:?} safelist={safelist:?}"
+                );
             }
         }
     }
@@ -1313,6 +1398,15 @@ mod tests {
                 assert_eq!(
                     actual_bits, expected_bits,
                     "IPv6 carved set mismatch candidates={candidates:?} safelist={safelist:?}"
+                );
+                let cover = actual
+                    .iter()
+                    .map(|cidr| (u128::from(cidr.network()), cidr.prefix()))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    cover,
+                    bitmap_cover(expected_bits, base, 8, 125),
+                    "IPv6 minimal cover mismatch candidates={candidates:?} safelist={safelist:?}"
                 );
             }
         }

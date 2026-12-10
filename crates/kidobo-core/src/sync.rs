@@ -333,6 +333,39 @@ mod tests {
     }
 
     #[test]
+    fn safelisting_only_the_last_host_leaves_one_network_per_prefix_length() {
+        let candidates = [
+            CanonicalCidr::V4(Ipv4Cidr::from_parts(0, 0)),
+            CanonicalCidr::V6(Ipv6Cidr::from_parts(0, 0)),
+        ];
+        let safelist = [
+            CanonicalCidr::V4(Ipv4Cidr::from_parts(u32::MAX, 32)),
+            CanonicalCidr::V6(Ipv6Cidr::from_parts(u128::MAX, 128)),
+        ];
+        let effective = compute_effective_blocklists(&candidates, &safelist, true);
+
+        // Each network starts with (prefix - 1) one bits followed by zero bits.
+        let expected_v4 = (1_u8..=32)
+            .map(|prefix| (u32::MAX - (u32::MAX >> (prefix - 1)), prefix))
+            .collect::<Vec<_>>();
+        let expected_v6 = (1_u8..=128)
+            .map(|prefix| (u128::MAX - (u128::MAX >> (prefix - 1)), prefix))
+            .collect::<Vec<_>>();
+        let actual_v4 = effective
+            .ipv4
+            .iter()
+            .map(|cidr| (u32::from(cidr.network()), cidr.prefix()))
+            .collect::<Vec<_>>();
+        let actual_v6 = effective
+            .ipv6
+            .iter()
+            .map(|cidr| (u128::from(cidr.network()), cidr.prefix()))
+            .collect::<Vec<_>>();
+        assert_eq!(actual_v4, expected_v4);
+        assert_eq!(actual_v6, expected_v6);
+    }
+
+    #[test]
     fn safelist_covering_disjoint_candidate_slices_removes_all_overlaps() {
         let candidates = vec![
             CanonicalCidr::V4(Ipv4Cidr::from_parts(0x0a00_0000, 26)),
