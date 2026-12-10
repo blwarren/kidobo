@@ -7,12 +7,6 @@ lockfile-baseline = "floor"
 [registry]
 global-min-publish-age = "7 days"
 
-# Fixes the upstream pinning soundness issue and is the only non-yanked release
-# compatible with the locked graph. Remove after 2026-12-09 16:29:14 UTC.
-[[allow.exact]]
-crate = "pin-project-lite"
-version = "0.2.19"
-
 # Fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650. Remove on or after
 # 2026-12-14 03:09 UTC, once the crate has aged seven full days.
 [[allow.exact]]
