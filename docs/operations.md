@@ -117,6 +117,16 @@ with `nft` still available for cleanup. Keep Kidobo's native tables out of
 external firewall persistence scripts. The Kidobo timer rebuilds them after
 reboot. If a host firewall reload removes them, rerun Kidobo sync.
 
+On this experimental branch, the first sync adopts existing native tables by
+rebuilding them. Subsequent syncs preserve rule counters when the action and
+set timeout match. Each table contains an empty `kidobo_refresh_…` chain that
+protects updates against stale transactions. Leave this chain under Kidobo's control.
+
+Before returning to v16.0.2, use the experimental binary to switch to
+`backend = "iptables"` as described above. Confirm that sync succeeded and
+that `kidobo status` verifies the iptables wiring for every enabled family.
+Then restore v16.0.2. Its native backend cannot recognize tables with a refresh marker.
+
 ## Preview a sync
 
 To calculate proposed counts without changing enforcement, run:

@@ -54,6 +54,7 @@
         "reply-only conntrack direction": 1,
         "native interval refresh preserves enforcement": 1,
         "stale native refresh preserves the live table": 1,
+        "stale native refill preserves the live table": 1,
         "IPv4 interval control traffic to 198.18.77.1": 5,
         "IPv6 interval control traffic to fd42:6b69:646f:626f::1": 5,
         "IPv4 interval traffic to 198.18.77.1": 5,

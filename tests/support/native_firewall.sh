@@ -12,10 +12,15 @@ tool=$2
 shift 2
 
 native_table() {
-    local family=$1 number=$2 address=$3
+    local family=$1 number=$2 address=$3 marker marker_object=""
+    marker=$(sed -n "s/^create chain $family kidobo \(kidobo_refresh_[0-9a-f]*\)$/\1/p" "$state/native-$family")
+    if [[ -n "$marker" ]]; then
+        marker_object="{\"chain\":{\"family\":\"$family\",\"table\":\"kidobo\",\"name\":\"$marker\",\"handle\":38}},"
+    fi
     cat <<JSON
 {"nftables":[
   {"table":{"family":"$family","name":"kidobo","handle":$number}},
+  $marker_object
   {"set":{"family":"$family","table":"kidobo","name":"blocked_sources","type":"$address","flags":["interval"],"handle":29}},
   {"chain":{"family":"$family","table":"kidobo","name":"INPUT","type":"filter","hook":"input","prio":-1,"policy":"accept"}},
   {"chain":{"family":"$family","table":"kidobo","name":"kidobo_input"}},
@@ -27,20 +32,34 @@ JSON
 }
 
 nft() {
-    local family handle address legacy batch
+    local family handle address legacy batch guard old_marker live
     case "$*" in
         '--version') printf 'nftables fixture\n'; return ;;
         '--check --file '*|'--file '*)
             batch="${@: -1}"
-            family=$(sed -n 's/^add set \(ip6\?\) kidobo blocked_sources { .*/\1/p' "$batch")
+            family=$(sed -nE 's/^(add|flush) set (ip6?) kidobo blocked_sources( \{.*)?$/\2/p' "$batch")
             [[ "$family" == ip || "$family" == ip6 ]] || unexpected "$@"
+            live="$state/native-$family"
+            read -r guard < "$batch"
+            if [[ "$guard" == "delete chain $family kidobo "* ]]; then
+                old_marker=${guard##* }
+                grep -Fxq "create chain $family kidobo $old_marker" "$live" || fail 'stale nft marker'
+            fi
             if [[ "$1" == --check ]]; then
                 event check "$family"
                 cp "$batch" "$state/checked-$family"
                 [[ "$fault" != "check-$family" ]] || fail "injected nft check failure for $family"
             else
                 event apply "$family"
-                cp "$batch" "$state/native-$family"
+                [[ "$fault" != "apply-$family" ]] || fail "injected nft apply failure for $family"
+                if grep -Fxq "flush set $family kidobo blocked_sources" "$batch"; then
+                    # Preserve the installed rules while replacing the marker and membership.
+                    sed '/^create chain .* kidobo_refresh_/d; /^add element /d; s/ elements = { [^}]* };//' "$live" > "$live.next"
+                    sed -n '/^create chain .* kidobo_refresh_/p; /^add element /p' "$batch" >> "$live.next"
+                    mv "$live.next" "$live"
+                else
+                    cp "$batch" "$live"
+                fi
             fi
             return ;;
         '-j -t -s -a list table '*) family=$7 ;;

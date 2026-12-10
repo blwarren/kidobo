@@ -95,6 +95,34 @@ when benchmark case names change. Thresholds compare mean point estimates and do
 statistical significance. Keep datasets and machine load comparable. Use
 `scripts/perf/check-regressions.sh --help` for available thresholds and `--skip-rss-probe`.
 
+### Compare live firewall refreshes
+
+Run the sync comparison as root **inside a dedicated disposable Ubuntu 26.04 KVM guest**
+with nftables 1.1.6, iptables, ipset, iproute2, sudo, and Python 3 installed. Copy the
+benchmark script and two release binaries built with the same toolchain, target, and
+lockfile into the guest. Supply a new output directory and the guest's exact hostname.
+
+```bash
+python3 benchmark-firewall.py --guest kidobo-perf-vm \
+  --baseline /opt/kidobo-perf/baseline --candidate /opt/kidobo-perf/candidate \
+  --frozen /opt/kidobo-perf/frozen --output /opt/kidobo-perf/results
+```
+
+Each binary runs both backends in separate guest network namespaces with private storage
+roots. Small and production-size synthetic workloads use the same dual-stack inputs for
+all four combinations. The optional frozen directory supplies `data/blocklist.txt`,
+`cache/remote/*.iplist`, and the `[safe].ips` entries from `config.toml` or
+`config/config.toml`. Copy only validated feed payloads and the required configuration.
+The runner serves these payloads over guest loopback and verifies an HTTP 304 for every
+warm fetch. It records a reason when frozen inputs are unavailable or invalid.
+
+The runner measures first population, then six identical and six changed refreshes
+with one warm-up per workload. It rotates the four lanes, verifies kernel address
+coverage outside the timed interval, and captures native check/apply command timings
+in a separate diagnostic run. Copy the output back to `target/perf/<run-id>/` before
+deleting the guest. `report.md` summarizes successful runs; `samples.jsonl`, per-sync logs,
+input hashes, and `environment.json` provide the underlying measurements.
+
 ## Publication
 
 Authenticate GitHub CLI with `gh auth login` and ensure local `main` contains every change

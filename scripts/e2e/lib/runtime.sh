@@ -249,7 +249,7 @@ capture_native_refresh() {
 #!/bin/bash
 set -eu
 if [[ $# == 5 && $1 == -n && $2 == nft && $3 == --check && $4 == --file ]] &&
-    grep -q '^add set ip kidobo blocked_sources ' "$5"; then
+    grep -Eq '^(add|flush) set ip kidobo blocked_sources( |$)' "$5"; then
   cp -- "$5" "$CAPTURE_BATCH"
 fi
 exec "$CAPTURE_SUDO" "$@"
@@ -261,16 +261,24 @@ SH
 }
 
 assert_stale_native_refresh() {
-  local batch=$1 guard installed mode status diagnostic
+  local batch=$1 kind=$2 guard installed mode status diagnostic
   local -a options
-  e2e_check_start 'stale native refresh preserves the live table' 'replay the captured IPv4 batch after replacement; check and apply fail at the old handle'
   read -r guard < "$batch"
-  [[ "$guard" =~ ^delete\ table\ ip\ handle\ ([0-9]+)$ ]] || fail "expected a handle guard, got $guard"
-  local stale_handle=${BASH_REMATCH[1]}
   nft --stateless --handle list table ip kidobo > "$batch.before"
-  read -r installed < "$batch.before"
-  [[ "$installed" =~ ^table\ ip\ kidobo\ \{\ #\ handle\ ([0-9]+)$ ]] && [[ ${BASH_REMATCH[1]} != "$stale_handle" ]] ||
-    fail "expected a new table handle after refresh, got $installed ($guard)"
+  case "$kind" in
+    handle)
+      e2e_check_start 'stale native refresh preserves the live table' 'replay the captured legacy table replacement after adoption'
+      [[ "$guard" =~ ^delete\ table\ ip\ handle\ ([0-9]+)$ ]] || fail "expected a handle guard, got $guard"
+      local stale_handle=${BASH_REMATCH[1]}
+      read -r installed < "$batch.before"
+      [[ "$installed" =~ ^table\ ip\ kidobo\ \{\ #\ handle\ ([0-9]+)$ ]] && [[ ${BASH_REMATCH[1]} != "$stale_handle" ]] ||
+        fail "expected a new table handle after adoption, got $installed ($guard)" ;;
+    marker)
+      e2e_check_start 'stale native refill preserves the live table' 'replay the captured IPv4 refill after the previous marker was consumed'
+      [[ "$guard" =~ ^delete\ chain\ ip\ kidobo\ (kidobo_refresh_[0-9a-f]{32})$ ]] || fail "expected a marker guard, got $guard"
+      if grep -Fq "${BASH_REMATCH[1]}" "$batch.before"; then fail "old marker remains after refill: $guard"; fi ;;
+    *) fail "unknown native refresh guard: $kind" ;;
+  esac
 
   for mode in check apply; do
     options=()
@@ -284,7 +292,7 @@ assert_stale_native_refresh() {
     cmp -s "$batch.before" "$batch.after" || fail "stale IPv4 $mode changed the live table, handles, or members"
     assert_live_rules
   done
-  e2e_check_pass "both replays rejected stale handle $stale_handle; live table, members, wiring and sentinel preserved"
+  e2e_check_pass "both replays rejected '$guard'; live table, members, wiring and sentinel preserved"
 }
 
 with_only_native_tools() (

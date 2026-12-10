@@ -119,6 +119,13 @@ impl Fixture {
             .collect()
     }
 
+    pub(super) fn batch_events(&self) -> Vec<String> {
+        self.events()
+            .into_iter()
+            .filter(|line| line.starts_with("check ") || line.starts_with("apply "))
+            .collect()
+    }
+
     pub(super) fn clear_events(&self) {
         fs::write(self.root.path().join("firewall/events"), "").expect("clear events");
     }

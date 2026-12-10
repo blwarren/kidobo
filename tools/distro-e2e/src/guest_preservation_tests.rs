@@ -22,7 +22,8 @@ fn native_wiring_fixture_demands_the_reply_direction_before_counting_drop_packet
         {"rule":{"chain":"kidobo_input","expr":[
             {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"@blocked_sources"}},
             {"counter":{"packets":2,"bytes":240}},{"drop":null}
-        ]}}
+        ]}},
+        {"chain":{"name":"kidobo_refresh_0123456789abcdef0123456789abcdef"}}
     ]});
     for direction in ["reply", "original"] {
         rules["nftables"][4]["rule"]["expr"][1]["match"]["right"] = json!(direction);
@@ -90,7 +91,7 @@ assert_native_peer_blocked 198.18.77.2
 }
 
 #[test]
-fn stale_refresh_requires_handle_rejection_and_an_unchanged_live_table() {
+fn stale_refresh_requires_the_expected_guard_rejection_and_an_unchanged_live_table() {
     let temp = TestDir::new();
     let runtime = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -122,18 +123,28 @@ nft() {
 scenario=$2
 batch=$3/refresh.nft
 members='set blocked_sources { elements = { 192.0.2.26/31 } }'
-printf 'delete table ip handle 17\n' > "$batch"
-assert_stale_native_refresh "$batch"
+if [[ $4 == handle ]]; then
+  printf 'delete table ip handle 17\n' > "$batch"
+else
+  printf 'delete chain ip kidobo kidobo_refresh_0123456789abcdef0123456789abcdef\n' > "$batch"
+fi
+assert_stale_native_refresh "$batch" "$4"
 "#;
-    for (scenario, expected_error) in [
-        ("guard", None),
-        ("accepted", Some("stale IPv4 apply should fail")),
-        ("wrong-line", Some("stale IPv4 apply should fail")),
-        ("damaged", Some("stale IPv4 apply changed the live table")),
+    for (guard, scenario, expected_error) in [
+        ("handle", "guard", None),
+        ("marker", "guard", None),
+        ("marker", "accepted", Some("stale IPv4 apply should fail")),
+        ("handle", "wrong-line", Some("stale IPv4 apply should fail")),
+        (
+            "marker",
+            "damaged",
+            Some("stale IPv4 apply changed the live table"),
+        ),
     ] {
         let output = Command::new("bash")
             .args(["-c", fixture, "replay-fixture", runtime, scenario])
             .arg(temp.path())
+            .arg(guard)
             .output()
             .expect("run guest assertion with an inert nft command");
         let stderr = String::from_utf8_lossy(&output.stderr);

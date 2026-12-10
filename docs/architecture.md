@@ -178,8 +178,12 @@ artifacts. Tests use recording ports and scripted command runners; development v
 live firewall or systemd mutations.
 
 The native nftables adapter installs the sets and wiring into separate Kidobo-owned
-IPv4 and IPv6 tables. One transaction replaces each family's entire table, with
-one jump from its input hook and the same ordered reply exemption and source ban.
+IPv4 and IPv6 tables. Each has one jump from its input hook, the ordered reply exemption
+and source ban, and an empty, unhooked chain with a random refresh marker in its name.
+A routine transaction deletes the observed marker, creates a fresh marker, and flushes
+and refills the existing set. The rules and their counters survive the refresh. Replaying
+the batch fails at the consumed marker. Initial adoption of an unmarked table or a change
+of action or set timeout requires rebuilding the family table using its verified handle.
 The namespace lock serializes backend switches. The runtime receipt records
 properties needed for cleanup after an interrupted handoff. Kidobo verifies
 destination enforcement in all enabled families before removing the old wiring.

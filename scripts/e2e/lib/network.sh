@@ -159,11 +159,18 @@ assert_native_interval_stage() {
   probe 'IPv6 interval' "$V6_HOST" "$expect6" "$V6_INTERVAL_PEER" "$prefix-ip6.json"
 }
 
+native_enforcement_handles() {
+  nft --stateless --terse --handle list table "$1" kidobo | awk '
+    /# handle [0-9]+$/ && !/chain kidobo_refresh_/ {print; count++}
+    END {if (count != 7) exit 1}'
+}
+
 test_native_interval_refresh() {
   local feed="$ROOT/fixtures/feed.txt" original="$STATE/interval-refresh-feed.txt"
   local v4_single="$V4_INTERVAL_MEMBER/32" v6_single="$V6_INTERVAL_MEMBER/128"
   local v4_wide="$V4_INTERVAL_PEER/31" v6_wide="$V6_INTERVAL_PEER/127"
-  local batch="$STATE/interval-refresh-ip.nft"
+  local batch="$STATE/interval-refresh-ip.nft" family marker
+  local -A prior_packets
   e2e_check_start 'native interval refresh preserves enforcement' 'expand and narrow IPv4 then IPv6; retained members survive; transition traffic hits DROP only when widened; controls and wiring remain valid'
   ip netns exec "$TEST_NS" ip addr add "$V4_INTERVAL_PEER/29" dev "$PEER_IF"
   ip netns exec "$TEST_NS" ip -6 addr add "$V6_INTERVAL_PEER/64" dev "$PEER_IF" nodad
@@ -173,11 +180,21 @@ test_native_interval_refresh() {
   sync_and_assert
   assert_native_interval_stage seed allowed allowed
 
+  for family in ip ip6; do
+    native_enforcement_handles "$family" > "$batch.$family.handles" || fail "cannot capture $family enforcement handles"
+    prior_packets[$family]=$(managed_drop_packets "$family")
+    [[ ${prior_packets[$family]} -gt 0 ]] || fail "$family needs a nonzero counter to test preservation"
+  done
   { cat "$original"; printf '%s\n' "$v4_wide" "$v6_single"; } > "$feed"
   capture_native_refresh "$batch"
   assert_live_rules
+  for family in ip ip6; do
+    native_enforcement_handles "$family" > "$batch.$family.after" || fail "cannot inspect refreshed $family handles"
+    cmp -s "$batch.$family.handles" "$batch.$family.after" || fail "$family table, set, chains or rules changed identity"
+    [[ $(managed_drop_packets "$family") -ge ${prior_packets[$family]} ]] || fail "$family DROP counter reset during refill"
+  done
   assert_native_interval_stage ipv4-wide blocked allowed
-  assert_stale_native_refresh "$batch"
+  assert_stale_native_refresh "$batch" marker
 
   { cat "$original"; printf '%s\n' "$v4_single" "$v6_single"; } > "$feed"
   sync_and_assert
@@ -192,7 +209,13 @@ test_native_interval_refresh() {
   assert_native_interval_stage ipv6-narrow allowed allowed
 
   cat "$original" > "$feed"
-  sync_and_assert
+  # Removing only the empty marker reproduces the v16.0.2 owned layout.
+  marker=$(nft --terse list table ip kidobo | sed -nE 's/^[[:space:]]*chain (kidobo_refresh_[0-9a-f]{32}) \{.*/\1/p')
+  [[ "$marker" =~ ^kidobo_refresh_[0-9a-f]{32}$ ]] || fail 'could not identify the IPv4 adoption fixture marker'
+  nft delete chain ip kidobo "$marker"
+  capture_native_refresh "$STATE/interval-adoption-ip.nft"
+  assert_live_rules
+  assert_stale_native_refresh "$STATE/interval-adoption-ip.nft" handle
   if member_of_managed_set ip "$V4_INTERVAL_MEMBER" || member_of_managed_set ip6 "$V6_INTERVAL_MEMBER"; then
     fail 'restored feed still enforces an interval fixture member'
   fi

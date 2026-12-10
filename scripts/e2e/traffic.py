@@ -6,6 +6,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import re
 import shutil
 import socket
 import socketserver
@@ -36,8 +37,17 @@ def native_drop_packets(family: str) -> int:
     objects = json.load(sys.stdin)["nftables"]
     chains = [item["chain"] for item in objects if "chain" in item]
     chains_by_name = {chain["name"]: chain for chain in chains}
-    if len(chains) != 2 or set(chains_by_name) != {"INPUT", "kidobo_input"}:
-        raise ValueError("expected exactly the managed input and regular chains")
+    (marker,) = (
+        chain
+        for chain in chains
+        if re.fullmatch(r"kidobo_refresh_[0-9a-f]{32}", chain["name"])
+    )
+    if (
+        len(chains) != 3
+        or set(chains_by_name) != {"INPUT", "kidobo_input", marker["name"]}
+        or any(key in marker for key in ("type", "hook", "prio", "policy"))
+    ):
+        raise ValueError("unexpected native chains or refresh marker")
     base = chains_by_name["INPUT"]
     if (base["type"], base["hook"], base["prio"], base["policy"]) != (
         "filter",
@@ -47,6 +57,8 @@ def native_drop_packets(family: str) -> int:
     ) or "hook" in chains_by_name["kidobo_input"]:
         raise ValueError("unexpected native input hook, priority or policy")
     rules = [item["rule"] for item in objects if "rule" in item]
+    if len(rules) != 3 or any(rule["chain"] == marker["name"] for rule in rules):
+        raise ValueError("unexpected native rules or nonempty refresh marker")
     by_chain = {
         name: [rule for rule in rules if rule.get("chain") == name]
         for name in chains_by_name

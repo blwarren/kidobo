@@ -295,8 +295,9 @@ iptables tools absent from the application command path. It exercises reply-only
 open TCP sessions and verifies candidate migration to nftables and back through live rules,
 set membership, packet counters, and preserved saved bans. The native refresh check widens and
 narrows an HTTP-fed prefix in each family and verifies the corresponding change in traffic.
-It also replays a captured IPv4 batch with a stale table handle and verifies that both check
-and apply reject it while preserving the installed table.
+It also replays captured IPv4 transactions after a table rebuild and an in-place refresh.
+Both check and apply must reject stale batches and preserve the installed enforcement.
+Routine refreshes must retain the set and rule handles and their packet counters.
 
 Blocked traffic requires both a DROP-rule packet-counter increase and working allowed control
 traffic. Paired IPv4/IPv6 probes run concurrently with one-second blocked-connect deadlines.
