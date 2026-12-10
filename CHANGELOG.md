@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [0.16.3] - 2026-12-10
+
 ### Changed
 
 - Routine native nftables syncs atomically refill each managed set and preserve rule counters.
