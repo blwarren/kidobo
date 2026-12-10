@@ -54,7 +54,7 @@ nft() {
                 [[ "$fault" != "apply-$family" ]] || fail "injected nft apply failure for $family"
                 if grep -Fxq "flush set $family kidobo blocked_sources" "$batch"; then
                     # Preserve the installed rules while replacing the marker and membership.
-                    sed '/^create chain .* kidobo_refresh_/d; /^add element /d' "$live" > "$live.next"
+                    sed '/^create chain .* kidobo_refresh_/d; /^add element /d; s/ elements = { [^}]* };//' "$live" > "$live.next"
                     sed -n '/^create chain .* kidobo_refresh_/p; /^add element /p' "$batch" >> "$live.next"
                     mv "$live.next" "$live"
                 else

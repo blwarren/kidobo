@@ -77,9 +77,9 @@ fn cached_prefixes(path: &Path) -> Vec<String> {
 fn assert_batch_prefixes(batch: &str, remote: &str, local: &[&str]) {
     let elements: Vec<_> = batch
         .lines()
-        .filter(|line| line.starts_with("add element "))
-        .map(|line| line.split_once(" { ").expect("element list").1)
-        .map(|elements| elements.strip_suffix(" }").expect("end of element list"))
+        .filter(|line| line.contains("elements = { ") || line.starts_with("add element "))
+        .map(|line| line.rsplit_once(" { ").expect("element list").1)
+        .map(|elements| elements.split_once(" }").expect("end of element list").0)
         .flat_map(|elements| elements.split(", "))
         .collect();
     assert_eq!(

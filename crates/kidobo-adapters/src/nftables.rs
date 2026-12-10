@@ -221,19 +221,26 @@ fn write_batch(
     writeln!(writer, "create chain {family} {TABLE} {marker}")?;
     if matches!(update, TableUpdate::Refill(_)) {
         writeln!(writer, "flush set {family} {TABLE} {SET_NAME}")?;
-        return write_elements(writer, family, entries);
+        if !entries.is_empty() {
+            write!(writer, "add element {family} {TABLE} {SET_NAME} ")?;
+            write_elements(writer, entries)?;
+            writeln!(writer)?;
+        }
+        return Ok(());
     }
     let datatype = data_type(spec.family);
     write!(
         writer,
         "add set {family} {TABLE} {SET_NAME} {{ type {datatype}; flags interval"
     )?;
-    if spec.timeout == 0 {
-        writeln!(writer, "; }}")?;
-    } else {
-        writeln!(writer, ",timeout; timeout {}s; }}", spec.timeout)?;
+    if spec.timeout != 0 {
+        write!(writer, ",timeout; timeout {}s", spec.timeout)?;
     }
-    write_elements(writer, family, entries)?;
+    if !entries.is_empty() {
+        write!(writer, "; elements = ")?;
+        write_elements(writer, entries)?;
+    }
+    writeln!(writer, "; }}")?;
     writeln!(
         writer,
         "add chain {family} {TABLE} {INPUT} {{ type filter hook input priority -1; policy accept; }}"
@@ -257,22 +264,15 @@ fn write_batch(
     )
 }
 
-fn write_elements(
-    writer: &mut impl Write,
-    family: &str,
-    entries: &[CanonicalCidr],
-) -> io::Result<()> {
-    for chunk in entries.chunks(512) {
-        write!(writer, "add element {family} {TABLE} {SET_NAME} {{ ")?;
-        for (index, entry) in chunk.iter().enumerate() {
-            if index != 0 {
-                write!(writer, ", ")?;
-            }
-            write!(writer, "{entry}")?;
+fn write_elements(writer: &mut impl Write, entries: &[CanonicalCidr]) -> io::Result<()> {
+    write!(writer, "{{ ")?;
+    for (index, entry) in entries.iter().enumerate() {
+        if index != 0 {
+            write!(writer, ", ")?;
         }
-        writeln!(writer, " }}")?;
+        write!(writer, "{entry}")?;
     }
-    Ok(())
+    write!(writer, " }}")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -917,8 +917,7 @@ mod tests {
                      delete table {name} kidobo\n\
                      create table {name} kidobo\n\
                      create chain {name} kidobo {marker}\n\
-                     add set {name} kidobo blocked_sources {{ type {datatype}; flags interval,timeout; timeout 7200s; }}\n\
-                     add element {name} kidobo blocked_sources {{ {prefix} }}\n\
+                     add set {name} kidobo blocked_sources {{ type {datatype}; flags interval,timeout; timeout 7200s; elements = {{ {prefix} }}; }}\n\
                      add chain {name} kidobo INPUT {{ type filter hook input priority -1; policy accept; }}\n\
                      add chain {name} kidobo kidobo_input\n\
                      add rule {name} kidobo INPUT jump kidobo_input comment \"kidobo:managed-input:v1\"\n\
@@ -948,6 +947,7 @@ mod tests {
                     assert_eq!(table_commands, [format!("create table {name} kidobo")]);
                     assert_eq!(batch.lines().next(), table_commands.first().copied());
                     assert!(!batch.contains("add element"));
+                    assert!(!batch.contains("elements ="));
                     assert!(batch.contains("interval"));
                     assert!(batch.contains(&format!("{name} saddr @blocked_sources counter drop")));
                 }
@@ -1348,7 +1348,7 @@ mod tests {
     }
 
     #[test]
-    fn max_size_batch_is_chunked_and_rejects_foreign_families() {
+    fn max_size_rebuild_and_refill_emit_every_prefix_and_reject_foreign_families() {
         let family = AddressFamily::Ipv6;
         let settings = spec(family);
         let base = u128::from("2001:db8::".parse::<Ipv6Addr>().expect("base"));
@@ -1359,36 +1359,42 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let mut contents = Vec::new();
-        write_batch(
-            &mut contents,
-            &settings,
-            FirewallAction::Drop,
-            &entries,
-            TableUpdate::Rebuild(None),
-        )
-        .expect("maximum supported batch");
-        let contents = String::from_utf8(contents).expect("UTF-8");
-        let chunks = contents
-            .lines()
-            .filter(|line| line.starts_with("add element "));
-        assert_eq!(chunks.clone().count(), entries.len().div_ceil(512));
-        assert_eq!(
-            chunks
-                .map(|line| line.matches("/128").count())
-                .sum::<usize>(),
-            entries.len()
-        );
         let wrong_family = [parse_ip_cidr_token("192.0.2.0/24").expect("foreign CIDR")];
-        assert!(
+        for (update, prefix, suffix) in [
+            (TableUpdate::Rebuild(None), "elements = { ", " }; }"),
+            (
+                TableUpdate::Refill(OLD_MARKER),
+                "add element ip6 kidobo blocked_sources { ",
+                " }",
+            ),
+        ] {
+            let mut contents = Vec::new();
             write_batch(
-                &mut io::sink(),
+                &mut contents,
                 &settings,
                 FirewallAction::Drop,
-                &wrong_family,
-                TableUpdate::Rebuild(None)
+                &entries,
+                update,
             )
-            .is_err()
-        );
+            .expect("maximum supported batch");
+            let contents = String::from_utf8(contents).expect("UTF-8");
+            let mut lists = contents.lines().filter_map(|line| line.split_once(prefix));
+            let (_, list) = lists.next().expect("set membership");
+            let list = list.strip_suffix(suffix).expect("end of element list");
+            assert!(list.split(", ").eq(entries.iter().map(ToString::to_string)));
+            assert!(lists.next().is_none());
+            assert_eq!(
+                write_batch(
+                    &mut io::sink(),
+                    &settings,
+                    FirewallAction::Drop,
+                    &wrong_family,
+                    update,
+                )
+                .expect_err("foreign CIDR")
+                .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
 }
