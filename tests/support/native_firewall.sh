@@ -37,7 +37,7 @@ nft() {
         '--version') printf 'nftables fixture\n'; return ;;
         '--file '*)
             batch="${@: -1}"
-            family=$(sed -nE 's/^(add|flush) set (ip6?) kidobo blocked_sources( \{.*)?$/\2/p' "$batch")
+            family=$(sed -nE 's/^(add|flush) set (ip6?) kidobo blocked_sources( \{.*)?$/\2/p' "$batch" | sort -u)
             [[ "$family" == ip || "$family" == ip6 ]] || unexpected "$@"
             live="$state/native-$family"
             read -r guard < "$batch"
@@ -49,9 +49,21 @@ nft() {
             cp "$batch" "$state/attempted-$family"
             [[ "$fault" != "apply-$family" ]] || fail "injected nft apply failure for $family"
             if grep -Fxq "flush set $family kidobo blocked_sources" "$batch"; then
+                [[ "$guard" == "delete chain $family kidobo "* ]] || fail 'missing nft refresh guard'
                 # Preserve the installed rules while replacing the marker and membership.
-                sed '/^create chain .* kidobo_refresh_/d; /^add element /d; s/ elements = { [^}]* };//' "$live" > "$live.next"
-                sed -n '/^create chain .* kidobo_refresh_/p; /^add element /p' "$batch" >> "$live.next"
+                awk '
+                    NR == FNR {
+                        if (/^create chain .* kidobo_refresh_/) marker = $0
+                        if (/^add set /) declaration = $0
+                        next
+                    }
+                    /^create chain .* kidobo_refresh_/ { $0 = marker }
+                    /^add set / {
+                        if (declaration) $0 = declaration
+                        else sub(/ elements = [{] [^}]* [}];/, "")
+                    }
+                    { print }
+                ' "$batch" "$live" > "$live.next"
                 mv "$live.next" "$live"
             else
                 cp "$batch" "$live"

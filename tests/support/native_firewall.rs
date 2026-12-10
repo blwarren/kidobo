@@ -14,6 +14,23 @@ const BLOCKLIST: &str = "203.0.113.0/24\n2001:db8::/64\n";
 const TEMPORARY_BAN: &str =
     "version = 1\n[[ips]]\ncidr = '192.0.2.7/32'\nexpires_at = 4102444800\n";
 
+pub(super) fn assert_batch_entries(batch: &str, expected: &[&str]) {
+    let mut lists = batch
+        .lines()
+        .filter_map(|line| line.split_once("; elements = { "));
+    let (_, elements) = lists.next().expect("element list");
+    assert!(lists.next().is_none(), "multiple element lists in {batch}");
+    let mut actual: Vec<_> = elements
+        .strip_suffix(" }; }")
+        .expect("end of element list")
+        .split(", ")
+        .collect();
+    let mut expected = expected.to_vec();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "unexpected entries in {batch}");
+}
+
 pub(super) struct Fixture {
     pub(super) root: TempDir,
 }
@@ -27,7 +44,9 @@ impl Fixture {
         let bin = sudo.parent().expect("fixture bin");
         fs::rename(&sudo, bin.join("iptables-fixture")).expect("retain iptables fixture");
         // Restrict PATH to the fixture and the specific shell utilities it needs.
-        for tool in ["bash", "cat", "cp", "grep", "mv", "mkdir", "rm", "sed"] {
+        for tool in [
+            "awk", "bash", "cat", "cp", "grep", "mkdir", "mv", "rm", "sed", "sort",
+        ] {
             symlink(format!("/usr/bin/{tool}"), bin.join(tool)).expect("link fixture utility");
         }
         fs::write(&sudo, include_str!("native_firewall.sh")).expect("write firewall fixture");

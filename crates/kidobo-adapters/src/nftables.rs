@@ -201,15 +201,14 @@ fn write_batch(
         writeln!(writer, "create table {family} {TABLE}")?;
     }
     writeln!(writer, "create chain {family} {TABLE} {marker}")?;
-    if matches!(update, TableUpdate::Refill(_)) {
+    let refill = matches!(update, TableUpdate::Refill(_));
+    if refill {
         writeln!(writer, "flush set {family} {TABLE} {SET_NAME}")?;
-        if !entries.is_empty() {
-            write!(writer, "add element {family} {TABLE} {SET_NAME} ")?;
-            write_elements(writer, entries)?;
-            writeln!(writer)?;
+        if entries.is_empty() {
+            return Ok(());
         }
-        return Ok(());
     }
+    // Inline members avoid nft 1.1.6 dumping the other family's interval set on refill.
     let datatype = data_type(spec.family);
     write!(
         writer,
@@ -223,6 +222,9 @@ fn write_batch(
         write_elements(writer, entries)?;
     }
     writeln!(writer, "; }}")?;
+    if refill {
+        return Ok(());
+    }
     writeln!(
         writer,
         "add chain {family} {TABLE} {INPUT} {{ type filter hook input priority -1; policy accept; }}"
@@ -252,7 +254,10 @@ fn write_elements(writer: &mut impl Write, entries: &[CanonicalCidr]) -> io::Res
         if index != 0 {
             write!(writer, ", ")?;
         }
-        write!(writer, "{entry}")?;
+        match entry {
+            CanonicalCidr::V4(cidr) if cidr.prefix() == 32 => write!(writer, "{}", cidr.network())?,
+            _ => write!(writer, "{entry}")?,
+        }
     }
     write!(writer, " }}")
 }
@@ -1331,6 +1336,42 @@ mod tests {
     }
 
     #[test]
+    fn populated_refill_renews_the_timed_set_with_inline_ipv4_members() {
+        let mut settings = spec(AddressFamily::Ipv4);
+        settings.timeout = 7200;
+        let entries = ["192.0.2.7/32", "192.0.2.26/31"].map(|s| parse_ip_cidr_token(s).unwrap());
+        let mut batch = Vec::new();
+        write_batch(
+            &mut batch,
+            &settings,
+            FirewallAction::Drop,
+            &entries,
+            TableUpdate::Refill(OLD_MARKER),
+        )
+        .unwrap();
+        let batch = String::from_utf8(batch).unwrap();
+        let mut lines = batch.lines();
+        assert_eq!(
+            lines.next(),
+            Some(format!("delete chain ip kidobo {OLD_MARKER}").as_str())
+        );
+        let marker = lines
+            .next()
+            .unwrap()
+            .strip_prefix("create chain ip kidobo ")
+            .unwrap();
+        assert!(is_refresh_marker(marker));
+        assert_ne!(marker, OLD_MARKER);
+        assert_eq!(
+            lines.collect::<Vec<_>>(),
+            [
+                "flush set ip kidobo blocked_sources",
+                "add set ip kidobo blocked_sources { type ipv4_addr; flags interval,timeout; timeout 7200s; elements = { 192.0.2.7, 192.0.2.26/31 }; }",
+            ]
+        );
+    }
+
+    #[test]
     fn max_size_rebuild_and_refill_emit_every_prefix_and_reject_foreign_families() {
         let family = AddressFamily::Ipv6;
         let settings = spec(family);
@@ -1343,14 +1384,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let wrong_family = [parse_ip_cidr_token("192.0.2.0/24").expect("foreign CIDR")];
-        for (update, prefix, suffix) in [
-            (TableUpdate::Rebuild(None), "elements = { ", " }; }"),
-            (
-                TableUpdate::Refill(OLD_MARKER),
-                "add element ip6 kidobo blocked_sources { ",
-                " }",
-            ),
-        ] {
+        for update in [TableUpdate::Rebuild(None), TableUpdate::Refill(OLD_MARKER)] {
             let mut contents = Vec::new();
             write_batch(
                 &mut contents,
@@ -1361,9 +1395,11 @@ mod tests {
             )
             .expect("maximum supported batch");
             let contents = String::from_utf8(contents).expect("UTF-8");
-            let mut lists = contents.lines().filter_map(|line| line.split_once(prefix));
+            let mut lists = contents
+                .lines()
+                .filter_map(|line| line.split_once("elements = { "));
             let (_, list) = lists.next().expect("set membership");
-            let list = list.strip_suffix(suffix).expect("end of element list");
+            let list = list.strip_suffix(" }; }").expect("end of element list");
             assert!(list.split(", ").eq(entries.iter().map(ToString::to_string)));
             assert!(lists.next().is_none());
             assert_eq!(

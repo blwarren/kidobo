@@ -8,11 +8,18 @@ use std::time::{Duration, Instant};
 use kidobo_adapters::limited_io::read_to_string_with_limit;
 use serde_json::Value;
 
-use super::native_firewall::Fixture;
+use super::native_firewall::{Fixture, assert_batch_entries};
 
 const ORIGINAL: [&str; 2] = ["192.0.2.27/32", "2001:db8:10::27/128"];
-const REPLACEMENT: [&str; 2] = ["192.0.2.26/31", "2001:db8:10::26/127"];
-const LOCAL_ENTRIES: [&[&str]; 2] = [&["203.0.113.0/24", "192.0.2.7/32"], &["2001:db8::/64"]];
+const REPLACEMENT: [&str; 2] = ["192.0.2.26/31", "2001:db8:10::34/127"];
+const INITIAL_ENTRIES: [&[&str]; 2] = [
+    &["203.0.113.0/24", "192.0.2.7", "192.0.2.27"],
+    &["2001:db8::/64", ORIGINAL[1]],
+];
+const REPLACEMENT_ENTRIES: [&[&str]; 2] = [
+    &["203.0.113.0/24", "192.0.2.7", REPLACEMENT[0]],
+    &["2001:db8::/64", REPLACEMENT[1]],
+];
 
 fn accept_feed_request(listener: &TcpListener) -> TcpStream {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -74,24 +81,6 @@ fn cached_prefixes(path: &Path) -> Vec<String> {
     prefixes
 }
 
-fn assert_batch_prefixes(batch: &str, remote: &str, local: &[&str]) {
-    let elements: Vec<_> = batch
-        .lines()
-        .filter(|line| line.contains("elements = { ") || line.starts_with("add element "))
-        .map(|line| line.rsplit_once(" { ").expect("element list").1)
-        .map(|elements| elements.split_once(" }").expect("end of element list").0)
-        .flat_map(|elements| elements.split(", "))
-        .collect();
-    assert_eq!(
-        elements.len(),
-        local.len() + 1,
-        "unexpected entries in {batch}"
-    );
-    for prefix in local.iter().copied().chain([remote]) {
-        assert!(elements.contains(&prefix), "missing {prefix} in {batch}");
-    }
-}
-
 fn configure_feed(root: &Path, url: &str) {
     writeln!(
         OpenOptions::new()
@@ -107,7 +96,7 @@ fn read_manifest(path: &Path) -> String {
     read_to_string_with_limit(path, 4096).expect("read remote cache manifest")
 }
 
-fn assert_attempted_refills(fixture: &Fixture, old_batches: &[Option<String>; 2]) {
+fn assert_attempted_refills(fixture: &Fixture, old_batches: [Option<&str>; 2]) {
     for (index, family) in ["ip", "ip6"].into_iter().enumerate() {
         assert!(
             fixture.has_unrelated_table(family),
@@ -116,23 +105,33 @@ fn assert_attempted_refills(fixture: &Fixture, old_batches: &[Option<String>; 2]
         let attempted = fixture
             .attempted_batch(family)
             .expect("attempted replacement");
-        let initial = old_batches[index].as_deref().expect("initial batch");
-        let marker_prefix = format!("create chain {family} kidobo ");
+        let initial = old_batches[index].expect("previous batch");
+        let marker_prefix = format!("create chain {family} kidobo kidobo_refresh_");
         let old_marker = initial
             .lines()
             .find_map(|line| line.strip_prefix(&marker_prefix))
             .expect("initial refresh marker");
+        let mut commands = attempted.lines();
         assert_eq!(
-            attempted.lines().next(),
-            Some(format!("delete chain {family} kidobo {old_marker}").as_str())
+            commands.next(),
+            Some(format!("delete chain {family} kidobo kidobo_refresh_{old_marker}").as_str())
         );
+        let new_marker = commands
+            .next()
+            .and_then(|line| line.strip_prefix(&marker_prefix))
+            .expect("new refresh marker");
+        assert_ne!(new_marker, old_marker, "{attempted}");
+        assert_eq!(
+            commands.next(),
+            Some(format!("flush set {family} kidobo blocked_sources").as_str())
+        );
+        let declaration = commands.next().expect("same-name set declaration");
         assert!(
-            attempted
-                .lines()
-                .any(|line| line == format!("flush set {family} kidobo blocked_sources"))
+            declaration.starts_with(&format!("add set {family} kidobo blocked_sources {{ ")),
+            "{attempted}"
         );
-        assert!(!attempted.contains("delete table "), "{attempted}");
-        assert_batch_prefixes(&attempted, REPLACEMENT[index], LOCAL_ENTRIES[index]);
+        assert!(commands.next().is_none(), "{attempted}");
+        assert_batch_entries(declaration, REPLACEMENT_ENTRIES[index]);
     }
 }
 
@@ -164,10 +163,9 @@ fn native_ipv4_refill_failure_keeps_ipv6_and_promoted_cache_and_retries() {
     assert_eq!(cached_prefixes(&cache), ORIGINAL);
     let old_batches = [fixture.native_batch("ip"), fixture.native_batch("ip6")];
     for (index, batch) in old_batches.iter().enumerate() {
-        assert_batch_prefixes(
+        assert_batch_entries(
             batch.as_deref().expect("initial applied batch"),
-            ORIGINAL[index],
-            LOCAL_ENTRIES[index],
+            INITIAL_ENTRIES[index],
         );
     }
 
@@ -180,12 +178,15 @@ fn native_ipv4_refill_failure_keeps_ipv6_and_promoted_cache_and_retries() {
         "{stderr}"
     );
     assert_eq!(fixture.batch_events(), ["apply ip6", "apply ip"]);
-    assert_attempted_refills(&fixture, &old_batches);
+    assert_attempted_refills(
+        &fixture,
+        [old_batches[0].as_deref(), old_batches[1].as_deref()],
+    );
     assert_eq!(fixture.native_batch("ip"), old_batches[0]);
-    assert_batch_prefixes(
-        &fixture.native_batch("ip6").expect("committed IPv6 refill"),
-        REPLACEMENT[1],
-        LOCAL_ENTRIES[1],
+    let refilled_ipv6 = fixture.native_batch("ip6");
+    assert_batch_entries(
+        refilled_ipv6.as_deref().expect("committed IPv6 refill"),
+        REPLACEMENT_ENTRIES[1],
     );
     let promoted = read_manifest(&manifest_path);
     assert_ne!(promoted, old_manifest);
@@ -200,17 +201,20 @@ fn native_ipv4_refill_failure_keeps_ipv6_and_promoted_cache_and_retries() {
         String::from_utf8_lossy(&retry.stderr)
     );
     assert_eq!(fixture.batch_events(), ["apply ip6", "apply ip"]);
+    assert_attempted_refills(
+        &fixture,
+        [old_batches[0].as_deref(), refilled_ipv6.as_deref()],
+    );
     for (index, family) in ["ip", "ip6"].into_iter().enumerate() {
         assert!(
             fixture.has_unrelated_table(family),
             "lost unrelated {family} table"
         );
-        assert_batch_prefixes(
+        assert_batch_entries(
             &fixture
                 .native_batch(family)
                 .expect("applied replacement batch"),
-            REPLACEMENT[index],
-            LOCAL_ENTRIES[index],
+            REPLACEMENT_ENTRIES[index],
         );
     }
     let old: Value = serde_json::from_str(&old_manifest).expect("initial cache manifest JSON");
@@ -224,4 +228,5 @@ fn native_ipv4_refill_failure_keeps_ipv6_and_promoted_cache_and_retries() {
         "the promoted manifest retains the original generation"
     );
     assert_eq!(cached_prefixes(&cache), REPLACEMENT);
+    fixture.assert_saved_bans();
 }

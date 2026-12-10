@@ -1,17 +1,15 @@
 use std::fs;
 
-use super::native_firewall::Fixture;
+use super::native_firewall::{Fixture, assert_batch_entries};
 
 fn dual_stack_fixture() -> Fixture {
     let fixture = Fixture::new("nftables", true);
     let output = fixture.sync(None);
     assert!(output.status.success(), "{output:?}");
     assert_ipv4_enforced(&fixture);
-    assert!(
-        fixture
-            .native_batch("ip6")
-            .expect("active IPv6 table")
-            .contains("2001:db8::/64")
+    assert_batch_entries(
+        &fixture.native_batch("ip6").expect("active IPv6 table"),
+        &["2001:db8::/64"],
     );
     fixture.clear_events();
     fixture
@@ -19,13 +17,11 @@ fn dual_stack_fixture() -> Fixture {
 
 fn assert_ipv4_enforced(fixture: &Fixture) {
     let batch = fixture.native_batch("ip").expect("active IPv4 table");
-    for entry in [
-        "203.0.113.0/24",
-        "192.0.2.7/32",
-        "ip saddr @blocked_sources counter drop",
-    ] {
-        assert!(batch.contains(entry), "missing {entry} in {batch}");
-    }
+    assert_batch_entries(&batch, &["203.0.113.0/24", "192.0.2.7"]);
+    assert!(
+        batch.contains("ip saddr @blocked_sources counter drop"),
+        "{batch}"
+    );
 }
 
 fn assert_unrelated_state_preserved(fixture: &Fixture) {
