@@ -21,8 +21,8 @@ mod native_cleanup;
 mod native_firewall;
 #[path = "support/native_migration.rs"]
 mod native_migration;
-#[path = "support/native_preflight.rs"]
-mod native_preflight;
+#[path = "support/native_transactions.rs"]
+mod native_transactions;
 
 fn kidobo_binary() -> PathBuf {
     env::var_os("KIDOBO_TEST_BINARY").map_or_else(

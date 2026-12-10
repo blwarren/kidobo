@@ -295,8 +295,9 @@ iptables tools absent from the application command path. It exercises reply-only
 open TCP sessions and verifies candidate migration to nftables and back through live rules,
 set membership, packet counters, and preserved saved bans. The native refresh check widens and
 narrows an HTTP-fed prefix in each family and verifies the corresponding change in traffic.
-It also replays captured IPv4 transactions after a table rebuild and an in-place refresh.
-Both check and apply must reject stale batches and preserve the installed enforcement.
+It captures the IPv4 transactions Kidobo applies during a table rebuild and an in-place refresh.
+Replaying those stale transactions with and without `--check` must preserve the installed enforcement
+and fail at the transaction guard.
 Routine refreshes must retain the set and rule handles and their packet counters.
 
 Blocked traffic requires both a DROP-rule packet-counter increase and working allowed control

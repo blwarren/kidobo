@@ -132,7 +132,7 @@ where
                 AddressFamily::Ipv6 => self.ipv6.take(),
             }
             .ok_or_else(|| {
-                map_migration_error("missing validated nftables transaction".to_owned())
+                map_migration_error("missing prepared nftables transaction".to_owned())
             })?;
             return batch.apply(|args| self.nft(args)).map_err(map_native_error);
         }

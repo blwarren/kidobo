@@ -133,10 +133,11 @@ The application sync use case explicitly preserves this order:
 5. Admit externally controlled safelists without allowing them to empty a
    nonempty enabled-family baseline. Reuse the selected family-separated effective
    lists for capacity checks and enforcement.
-6. Validate both enabled-family capacities before either swap. On nftables,
-   check both generated batches before promoting caches or applying either batch.
+6. Validate each enabled family's capacity before either swap. On nftables,
+   inspect table ownership and prepare each family's sealed batch.
 7. Promote every accepted staged cache manifest; any promotion failure aborts.
-8. Atomically replace IPv6, then IPv4.
+8. Atomically replace IPv6, then IPv4. On nftables, each family gets one
+   `nft --file` invocation that validates and applies its batch.
 9. Activate and normalize fail-closed firewall wiring.
 10. Attempt disabled-family cleanup, then release the firewall lock. Prune expired
     temporary entries under the storage-root lock. Cleanup and pruning are best effort.

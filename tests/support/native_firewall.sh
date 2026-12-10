@@ -35,7 +35,7 @@ nft() {
     local family handle address legacy batch guard old_marker live
     case "$*" in
         '--version') printf 'nftables fixture\n'; return ;;
-        '--check --file '*|'--file '*)
+        '--file '*)
             batch="${@: -1}"
             family=$(sed -nE 's/^(add|flush) set (ip6?) kidobo blocked_sources( \{.*)?$/\2/p' "$batch")
             [[ "$family" == ip || "$family" == ip6 ]] || unexpected "$@"
@@ -45,21 +45,16 @@ nft() {
                 old_marker=${guard##* }
                 grep -Fxq "create chain $family kidobo $old_marker" "$live" || fail 'stale nft marker'
             fi
-            if [[ "$1" == --check ]]; then
-                event check "$family"
-                cp "$batch" "$state/checked-$family"
-                [[ "$fault" != "check-$family" ]] || fail "injected nft check failure for $family"
+            event apply "$family"
+            cp "$batch" "$state/attempted-$family"
+            [[ "$fault" != "apply-$family" ]] || fail "injected nft apply failure for $family"
+            if grep -Fxq "flush set $family kidobo blocked_sources" "$batch"; then
+                # Preserve the installed rules while replacing the marker and membership.
+                sed '/^create chain .* kidobo_refresh_/d; /^add element /d; s/ elements = { [^}]* };//' "$live" > "$live.next"
+                sed -n '/^create chain .* kidobo_refresh_/p; /^add element /p' "$batch" >> "$live.next"
+                mv "$live.next" "$live"
             else
-                event apply "$family"
-                [[ "$fault" != "apply-$family" ]] || fail "injected nft apply failure for $family"
-                if grep -Fxq "flush set $family kidobo blocked_sources" "$batch"; then
-                    # Preserve the installed rules while replacing the marker and membership.
-                    sed '/^create chain .* kidobo_refresh_/d; /^add element /d; s/ elements = { [^}]* };//' "$live" > "$live.next"
-                    sed -n '/^create chain .* kidobo_refresh_/p; /^add element /p' "$batch" >> "$live.next"
-                    mv "$live.next" "$live"
-                else
-                    cp "$batch" "$live"
-                fi
+                cp "$batch" "$live"
             fi
             return ;;
         '-j -t -s -a list table '*) family=$7 ;;

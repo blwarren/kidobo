@@ -96,8 +96,8 @@ impl Fixture {
         self.read_state(&format!("host-{family}")).as_deref() == Some("host_filter")
     }
 
-    pub(super) fn checked_batch(&self, family: &str) -> Option<String> {
-        self.read_state(&format!("checked-{family}"))
+    pub(super) fn attempted_batch(&self, family: &str) -> Option<String> {
+        self.read_state(&format!("attempted-{family}"))
     }
 
     fn read_state(&self, name: &str) -> Option<String> {
@@ -122,7 +122,7 @@ impl Fixture {
     pub(super) fn batch_events(&self) -> Vec<String> {
         self.events()
             .into_iter()
-            .filter(|line| line.starts_with("check ") || line.starts_with("apply "))
+            .filter(|line| line.starts_with("apply "))
             .collect()
     }
 

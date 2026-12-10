@@ -507,10 +507,11 @@ asks for confirmation and leaves firewall and ipset state unchanged.
   entries before their saved expiry. Use `0` if entries should remain until
   a sync applies their removal.
 - **Capacity or enforcement failure:** Sync checks every enabled family's
-  `maxelem` before swapping either set. A later ipset or firewall error can
-  leave an incomplete update; inspect the error and current managed state
-  before retrying. The two family swaps are separate, and Kidobo establishes
-  new firewall enforcement before removing old wiring.
+  `maxelem` before replacing either set. A later firewall error can leave a
+  partial update. For example, if nftables rejects the IPv4 batch, the new
+  cache manifests and the IPv6 update may already be in place. The failed
+  IPv4 transaction preserves its previous state. Inspect the diagnostic,
+  correct the cause, and rerun `sync`.
 - **Cleanup failure:** `sudo kidobo flush` attempts managed firewall/ipset and
   remote-cache cleanup and returns `1` if required cleanup remains incomplete.
   `sudo kidobo flush --cache-only` clears only the remote cache and leaves

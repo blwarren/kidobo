@@ -90,7 +90,7 @@ pub trait EnforcementBackend {
     /// Returns an error when any required firewall or ipset artifact cannot be prepared.
     fn ensure_artifacts(&self, plan: &EnforcementPlan) -> Result<(), AppError>;
 
-    /// Prepares and validates the requested replacements before any live set update.
+    /// Prepares all requested replacements before cache promotion or any live set update.
     ///
     /// # Errors
     ///

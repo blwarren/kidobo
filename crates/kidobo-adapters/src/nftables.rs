@@ -96,28 +96,12 @@ pub(crate) struct PreparedBatch {
 
 impl PreparedBatch {
     pub(crate) fn apply(
-        &self,
+        self,
         run: impl Fn(&[&OsStr]) -> Result<CommandResult, CommandRunnerError>,
     ) -> Result<(), NftError> {
-        self.execute(&run, false)
-    }
-
-    fn execute(&self, run: &Run<'_>, validate: bool) -> Result<(), NftError> {
         let path = format!("/proc/{}/fd/{}", std::process::id(), self.file.as_raw_fd());
-        let file_args = ["--file", path.as_str()];
-        let result = if validate {
-            command(run, &["--check", "--file", &path])?
-        } else {
-            command(run, &file_args)?
-        };
-        checked(
-            result,
-            if validate {
-                "batch validation"
-            } else {
-                "batch application"
-            },
-        )?;
+        let result = command(&run, &["--file", &path])?;
+        checked(result, "batch application")?;
         Ok(())
     }
 }
@@ -140,9 +124,7 @@ pub(crate) fn prepare(
         }
         _ => TableUpdate::Rebuild(table.as_ref()),
     };
-    let batch = build_batch(spec, action, entries, update).map_err(NftError::Batch)?;
-    batch.execute(&run, true)?;
-    Ok(batch)
+    build_batch(spec, action, entries, update).map_err(NftError::Batch)
 }
 
 #[derive(Clone, Copy)]
@@ -157,7 +139,7 @@ fn build_batch(
     entries: &[CanonicalCidr],
     update: TableUpdate<'_>,
 ) -> io::Result<PreparedBatch> {
-    // A sealed anonymous file lets both invocations read the same bytes without a replaceable path.
+    // Seal the prepared input before passing its fd path to the privileged nft process.
     let file = File::from(memfd_create(
         "kidobo-nft",
         MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
@@ -206,7 +188,7 @@ fn write_batch(
         if marker == previous {
             return Err(io::Error::other("duplicate nftables refresh marker"));
         }
-        // Strict deletion makes a checked batch single-use even while table and set handles survive.
+        // Strict deletion makes the batch single-use even while table and set handles survive.
         writeln!(writer, "delete chain {family} {TABLE} {previous}")?;
     }
     if let TableUpdate::Rebuild(table) = update {
@@ -871,46 +853,40 @@ mod tests {
     }
 
     #[test]
-    fn validates_and_applies_the_same_transaction_with_installed_handle() {
+    fn applies_one_transaction_with_the_installed_handle() {
         for (family, name, datatype, prefix) in [
             (AddressFamily::Ipv4, "ip", "ipv4_addr", "192.0.2.26/31"),
             (AddressFamily::Ipv6, "ip6", "ipv6_addr", "2001:db8::26/127"),
         ] {
-            let calls = RefCell::new(Vec::new());
-            let run = |args: &[&OsStr]| {
-                if args.starts_with(&[OsStr::new("-j")]) {
-                    return Ok(success(snapshot(family)));
-                }
-                let path = args.last().expect("batch file path");
-                calls.borrow_mut().push((
-                    args.first()
-                        .expect("batch command")
-                        .to_string_lossy()
-                        .into_owned(),
-                    read_to_string_with_limit(std::path::Path::new(path), 16 * 1024)
-                        .expect("read private batch"),
-                ));
-                Ok(success(Vec::new()))
+            let inspect = |args: &[&OsStr]| {
+                assert_eq!(args[0], "-j");
+                Ok(success(snapshot(family)))
             };
             let mut config = spec(family);
             config.timeout = 7200;
             let entries = [parse_ip_cidr_token(prefix).expect("CIDR")];
             let batch =
-                prepare(run, &config, FirewallAction::Reject, &entries).expect("prepare batch");
-            batch.apply(run).expect("apply batch");
-            let calls = calls.into_inner();
-            assert_eq!(calls.len(), 2);
-            assert_eq!(calls[0].0, "--check");
-            assert_eq!(calls[1].0, "--file");
-            assert_eq!(calls[0].1, calls[1].1);
-            let marker = calls[1]
-                .1
+                prepare(inspect, &config, FirewallAction::Reject, &entries).expect("prepare batch");
+            let calls = RefCell::new(Vec::new());
+            batch
+                .apply(|args| {
+                    assert_eq!(args.len(), 2);
+                    assert_eq!(args[0], "--file");
+                    let input = read_to_string_with_limit(std::path::Path::new(args[1]), 16 * 1024)
+                        .expect("read private batch");
+                    calls.borrow_mut().push(input);
+                    Ok(success(Vec::new()))
+                })
+                .expect("apply batch");
+            let [transaction]: [String; 1] =
+                calls.into_inner().try_into().expect("one batch invocation");
+            let marker = transaction
                 .lines()
                 .find_map(|line| line.strip_prefix(&format!("create chain {name} kidobo ")))
                 .expect("new refresh marker");
             assert!(is_refresh_marker(marker));
             assert_eq!(
-                calls[1].1,
+                transaction,
                 format!(
                     "delete table {name} handle 17\n\
                      create table {name} kidobo\n\
@@ -937,7 +913,7 @@ mod tests {
                 success(Vec::new()),
             ]));
             let run = |args: &[&OsStr]| {
-                if args.first() == Some(&OsStr::new("--check")) {
+                if args.first() == Some(&OsStr::new("--file")) {
                     let path = std::path::Path::new(args.last().expect("path"));
                     let batch = read_to_string_with_limit(path, 16 * 1024).expect("read batch");
                     let table_commands: Vec<_> = batch
@@ -953,7 +929,10 @@ mod tests {
                 }
                 Ok(replies.borrow_mut().pop_front().expect("scripted result"))
             };
-            prepare(run, &spec(family), FirewallAction::Drop, &[]).expect("prepare empty set");
+            prepare(run, &spec(family), FirewallAction::Drop, &[])
+                .expect("prepare empty set")
+                .apply(run)
+                .expect("apply empty set");
             assert!(replies.into_inner().is_empty());
         }
     }
@@ -985,8 +964,8 @@ mod tests {
                 if args[0] == "-t" {
                     return Ok(active_text(family));
                 }
-                assert_eq!(args[0], "--check");
-                let batch = read_to_string_with_limit(std::path::Path::new(args[2]), 16 * 1024)
+                assert_eq!(args[0], "--file");
+                let batch = read_to_string_with_limit(std::path::Path::new(args[1]), 16 * 1024)
                     .expect("read transaction");
                 let mut lines = batch.lines();
                 assert_eq!(
@@ -1011,7 +990,10 @@ mod tests {
                 }
                 Ok(success(Vec::new()))
             };
-            prepare(run, &settings, action, &[]).expect("valid transaction");
+            prepare(run, &settings, action, &[])
+                .expect("prepare transaction")
+                .apply(run)
+                .expect("apply transaction");
         }
     }
 
@@ -1035,24 +1017,25 @@ mod tests {
     }
 
     #[test]
-    fn rejected_validation_leaves_no_applicable_batch() {
+    fn rejected_apply_reports_nft_diagnostic() {
         let family = AddressFamily::Ipv4;
-        let replies = RefCell::new(VecDeque::from([
-            success(snapshot(family)),
-            CommandResult {
-                status: ProcessStatus::Exited(1),
-                stdout: String::new(),
-                stderr: "interval batch rejected".to_owned(),
-            },
-        ]));
-        let run = |args: &[&OsStr]| {
-            assert_ne!(args.first(), Some(&OsStr::new("--file")));
-            Ok(replies.borrow_mut().pop_front().expect("scripted result"))
-        };
-        let error =
-            prepare(run, &spec(family), FirewallAction::Drop, &[]).expect_err("failed validation");
+        let batch = prepare(
+            |_| Ok(success(snapshot(family))),
+            &spec(family),
+            FirewallAction::Drop,
+            &[],
+        )
+        .expect("prepare batch");
+        let error = batch
+            .apply(|_| {
+                Ok(CommandResult {
+                    status: ProcessStatus::Exited(1),
+                    stdout: String::new(),
+                    stderr: "interval batch rejected".to_owned(),
+                })
+            })
+            .expect_err("failed application");
         assert!(error.to_string().contains("interval batch rejected"));
-        assert!(replies.into_inner().is_empty());
     }
 
     #[test]

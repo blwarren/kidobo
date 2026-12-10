@@ -57,10 +57,7 @@ fn disabling_native_ipv6_warns_on_failed_deletion_and_retries() {
     fixture.clear_events();
     let retry = fixture.sync(None);
     assert!(retry.status.success(), "{retry:?}");
-    assert_eq!(
-        fixture.events(),
-        ["verify ip", "check ip", "apply ip", "delete ip6"]
-    );
+    assert_eq!(fixture.events(), ["verify ip", "apply ip", "delete ip6"]);
     assert!(fixture.native_batch("ip6").is_none());
     assert_ipv4_enforced(&fixture);
     assert_unrelated_state_preserved(&fixture);

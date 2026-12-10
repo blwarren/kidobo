@@ -244,20 +244,20 @@ capture_native_refresh() {
   real_sudo=$(command -v sudo)
   install -d -m 0700 "$directory"
   # Copy the sealed IPv4 input while Kidobo still holds the fd. Delegate every
-  # invocation, including the captured check, to the guest's normal sudo/nft.
+  # invocation, including the captured apply, to the guest's normal sudo/nft.
   cat > "$directory/sudo" <<'SH'
 #!/bin/bash
 set -eu
-if [[ $# == 5 && $1 == -n && $2 == nft && $3 == --check && $4 == --file ]] &&
-    grep -Eq '^(add|flush) set ip kidobo blocked_sources( |$)' "$5"; then
-  cp -- "$5" "$CAPTURE_BATCH"
+if [[ $# == 4 && $1 == -n && $2 == nft && $3 == --file ]] &&
+    grep -Eq '^(add|flush) set ip kidobo blocked_sources( |$)' "$4"; then
+  cp -- "$4" "$CAPTURE_BATCH"
 fi
 exec "$CAPTURE_SUDO" "$@"
 SH
   chmod 0700 "$directory/sudo"
   : > "$batch"
   PATH="$directory:$PATH" CAPTURE_BATCH="$batch" CAPTURE_SUDO="$real_sudo" kidobo sync
-  [[ -s "$batch" ]] || fail 'native refresh did not capture the IPv4 preflight batch'
+  [[ -s "$batch" ]] || fail 'native refresh did not capture the IPv4 apply batch'
 }
 
 assert_stale_native_refresh() {

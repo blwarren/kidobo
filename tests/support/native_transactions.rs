@@ -32,7 +32,7 @@ fn serve_feeds(listener: &TcpListener) {
     listener
         .set_nonblocking(true)
         .expect("nonblocking listener");
-    for prefixes in [ORIGINAL, REPLACEMENT, REPLACEMENT, REPLACEMENT] {
+    for prefixes in [ORIGINAL, REPLACEMENT, REPLACEMENT] {
         let mut socket = accept_feed_request(listener);
         let timeout = Some(Duration::from_secs(5));
         socket.set_read_timeout(timeout).expect("request timeout");
@@ -107,28 +107,15 @@ fn read_manifest(path: &Path) -> String {
     read_to_string_with_limit(path, 4096).expect("read remote cache manifest")
 }
 
-fn assert_rejected_preflight(fixture: &Fixture, old_batches: &[Option<String>; 2]) {
-    fixture.clear_events();
-    let failed = fixture.sync(Some("check-ip"));
-    let stderr = String::from_utf8_lossy(&failed.stderr);
-    assert_eq!(failed.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("nft batch validation failed"), "{stderr}");
-    assert!(
-        stderr.contains("injected nft check failure for ip"),
-        "{stderr}"
-    );
-    assert_eq!(fixture.batch_events(), ["check ip6", "check ip"]);
-    assert_eq!(
-        [fixture.native_batch("ip"), fixture.native_batch("ip6")],
-        *old_batches,
-        "failed IPv4 preflight must leave both active batches alone"
-    );
+fn assert_attempted_refills(fixture: &Fixture, old_batches: &[Option<String>; 2]) {
     for (index, family) in ["ip", "ip6"].into_iter().enumerate() {
         assert!(
             fixture.has_unrelated_table(family),
             "lost unrelated {family} table"
         );
-        let checked = fixture.checked_batch(family).expect("checked replacement");
+        let attempted = fixture
+            .attempted_batch(family)
+            .expect("attempted replacement");
         let initial = old_batches[index].as_deref().expect("initial batch");
         let marker_prefix = format!("create chain {family} kidobo ");
         let old_marker = initial
@@ -136,21 +123,21 @@ fn assert_rejected_preflight(fixture: &Fixture, old_batches: &[Option<String>; 2
             .find_map(|line| line.strip_prefix(&marker_prefix))
             .expect("initial refresh marker");
         assert_eq!(
-            checked.lines().next(),
+            attempted.lines().next(),
             Some(format!("delete chain {family} kidobo {old_marker}").as_str())
         );
         assert!(
-            checked
+            attempted
                 .lines()
                 .any(|line| line == format!("flush set {family} kidobo blocked_sources"))
         );
-        assert!(!checked.contains("delete table "), "{checked}");
-        assert_batch_prefixes(&checked, REPLACEMENT[index], LOCAL_ENTRIES[index]);
+        assert!(!attempted.contains("delete table "), "{attempted}");
+        assert_batch_prefixes(&attempted, REPLACEMENT[index], LOCAL_ENTRIES[index]);
     }
 }
 
 #[test]
-fn native_refill_failures_preserve_the_preflight_and_per_family_commit_boundaries() {
+fn native_ipv4_refill_failure_keeps_ipv6_and_promoted_cache_and_retries() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback feed");
     let url = format!(
         "http://{}/feed.txt",
@@ -172,6 +159,7 @@ fn native_refill_failures_preserve_the_preflight_and_per_family_commit_boundarie
         "initial sync: {}",
         String::from_utf8_lossy(&initial.stderr)
     );
+    assert_eq!(fixture.batch_events(), ["apply ip6", "apply ip"]);
     let old_manifest = read_manifest(&manifest_path);
     assert_eq!(cached_prefixes(&cache), ORIGINAL);
     let old_batches = [fixture.native_batch("ip"), fixture.native_batch("ip6")];
@@ -183,10 +171,6 @@ fn native_refill_failures_preserve_the_preflight_and_per_family_commit_boundarie
         );
     }
 
-    assert_rejected_preflight(&fixture, &old_batches);
-    assert_eq!(read_manifest(&manifest_path), old_manifest);
-    assert_eq!(cached_prefixes(&cache), ORIGINAL);
-
     fixture.clear_events();
     let failed = fixture.sync(Some("apply-ip"));
     let stderr = String::from_utf8_lossy(&failed.stderr);
@@ -195,10 +179,8 @@ fn native_refill_failures_preserve_the_preflight_and_per_family_commit_boundarie
         stderr.contains("injected nft apply failure for ip"),
         "{stderr}"
     );
-    assert_eq!(
-        fixture.batch_events(),
-        ["check ip6", "check ip", "apply ip6", "apply ip"]
-    );
+    assert_eq!(fixture.batch_events(), ["apply ip6", "apply ip"]);
+    assert_attempted_refills(&fixture, &old_batches);
     assert_eq!(fixture.native_batch("ip"), old_batches[0]);
     assert_batch_prefixes(
         &fixture.native_batch("ip6").expect("committed IPv6 refill"),
@@ -217,10 +199,7 @@ fn native_refill_failures_preserve_the_preflight_and_per_family_commit_boundarie
         "retry: {}",
         String::from_utf8_lossy(&retry.stderr)
     );
-    assert_eq!(
-        fixture.batch_events(),
-        ["check ip6", "check ip", "apply ip6", "apply ip"]
-    );
+    assert_eq!(fixture.batch_events(), ["apply ip6", "apply ip"]);
     for (index, family) in ["ip", "ip6"].into_iter().enumerate() {
         assert!(
             fixture.has_unrelated_table(family),
@@ -238,7 +217,7 @@ fn native_refill_failures_preserve_the_preflight_and_per_family_commit_boundarie
     let new: Value = serde_json::from_str(&promoted).expect("promoted cache manifest JSON");
     assert_ne!(
         new["current"], old["current"],
-        "successful preflight should allow cache promotion before enforcement"
+        "the IPv4 failure must leave the promoted generation active"
     );
     assert_eq!(
         new["previous"], old["current"],
