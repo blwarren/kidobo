@@ -247,7 +247,8 @@ pub struct SafeConfig {
 /// Remote blocklist configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteConfig {
-    /// Canonical HTTP or HTTPS source URLs in configured order.
+    /// Validated HTTP(S) feed URLs in configured order. Their spelling after trimming
+    /// determines the cache key for each feed.
     pub urls: Vec<String>,
     /// Per-request timeout.
     pub timeout_secs: RemoteTimeoutSecs,

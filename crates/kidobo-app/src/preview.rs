@@ -185,8 +185,8 @@ struct ExternalSafelist {
 ///
 /// # Errors
 ///
-/// Returns missing configuration/lock, required-source failures, hard source budgets, capacity
-/// preflight failures, or cancellation. Optional source failures remain explicit notices.
+/// Returns an error if configuration or lock access fails, capacity is exceeded, or preview is
+/// cancelled. Source failures follow [`FailurePolicy`](crate::source::FailurePolicy).
 pub fn execute(
     request: &PreviewRequest,
     dependencies: &PreviewDependencies<'_>,

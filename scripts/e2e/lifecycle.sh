@@ -134,7 +134,6 @@ start_phase() {
     test_native_interval_refresh
   fi
 
-  # Exercise a temporary source edit, offline lookup, sync boundary, and removal.
   e2e_check_start 'temporary ban and unban sync boundary' 'source and offline lookup update immediately; enforcement changes only on sync'
   kidobo ban 203.0.113.77 --for 1d
   grep -Fq '203.0.113.77/32' /var/lib/kidobo/temporary-bans.toml || fail 'temporary ban was not persisted'

@@ -99,8 +99,8 @@ pub(crate) fn write_string_atomic_with_limit(
 ///
 /// # Errors
 ///
-/// Returns an I/O error when temporary-file creation, writing, synchronization, permission
-/// preservation, replacement, or parent-directory synchronization fails.
+/// Propagates errors from [`write_bytes_atomic`], including a parent-directory sync failure
+/// after the new contents are visible at `path`.
 pub fn write_string_atomic(path: &Path, contents: &str) -> io::Result<()> {
     write_bytes_atomic(path, contents.as_bytes())
 }
@@ -110,7 +110,8 @@ pub fn write_string_atomic(path: &Path, contents: &str) -> io::Result<()> {
 /// # Errors
 ///
 /// Returns an I/O error when temporary-file creation, writing, synchronization, permission
-/// preservation, replacement, or parent-directory synchronization fails.
+/// preservation, replacement, or parent-directory synchronization fails. If the parent-directory
+/// sync fails, the replacement is already visible at `path` and its durability is unconfirmed.
 pub fn write_bytes_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     write_bytes_atomic_with_publication(path, contents).map_err(AtomicWriteError::into_io_error)
 }

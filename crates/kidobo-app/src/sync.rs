@@ -90,11 +90,13 @@ pub trait EnforcementBackend {
     /// Returns an error when any required firewall or ipset artifact cannot be prepared.
     fn ensure_artifacts(&self, plan: &EnforcementPlan) -> Result<(), AppError>;
 
-    /// Prepares all requested replacements before cache promotion or any live set update.
+    /// Runs backend checks after every enabled family passes its capacity check and before
+    /// cache promotion. The nftables backend prepares a batch for each enabled family here.
+    /// The iptables backend builds each temporary set during [`Self::replace_set`].
     ///
     /// # Errors
     ///
-    /// Returns an error if a backend cannot prepare all requested replacements.
+    /// Returns an error if nftables batch preparation or backend migration checks fail.
     fn preflight(
         &self,
         _plan: &EnforcementPlan,
@@ -108,8 +110,8 @@ pub trait EnforcementBackend {
     ///
     /// # Errors
     ///
-    /// Returns an error when the temporary set cannot be created, restored, swapped, or cleaned
-    /// up according to the backend contract.
+    /// Returns an error if the backend cannot apply this family's replacement. A successful
+    /// IPv6 replacement remains in effect if the subsequent IPv4 replacement fails.
     fn replace_set(
         &self,
         plan: &EnforcementPlan,
@@ -338,9 +340,9 @@ struct PendingPromotion {
 ///
 /// # Errors
 ///
-/// Returns an error when required paths, configuration, locking, sources, capacity preflight,
-/// atomic set replacement, or firewall activation fails. Best-effort source and disabled-family
-/// cleanup failures are reported as notices instead.
+/// Returns an error if path resolution, configuration, locking, preflight, cache promotion,
+/// set replacement, or firewall activation fails. Source failures follow
+/// [`FailurePolicy`](crate::source::FailurePolicy). Disabled-family cleanup reports notices.
 pub fn execute(
     request: &PathResolutionInput,
     dependencies: &SyncDependencies<'_>,
@@ -518,7 +520,8 @@ fn prepare_enforcement_entries(
         .collect()
 }
 
-// Finish enforcement once the first replacement starts, including wiring and cleanup.
+// Defer cancellation through replacement, wiring, and cleanup. A failed replacement or
+// activation still stops the update.
 fn apply_enforcement(
     enforcement_plan: &EnforcementPlan,
     ipv4_entries: &[CanonicalCidr],

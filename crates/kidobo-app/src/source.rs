@@ -27,7 +27,9 @@ pub enum SourceRole {
 pub enum FailurePolicy {
     /// A usable result is required for synchronization to continue.
     Required,
-    /// A failure becomes an operator-visible warning and synchronization continues.
+    /// Continue with a warning when the source is unavailable. Interruption and aggregate or
+    /// preview source budget errors are always fatal. After a cache staging failure, sync can
+    /// continue only if a cached fallback passes admission.
     BestEffort,
 }
 
@@ -216,8 +218,8 @@ pub trait SyncSourceProvider: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns an error when the provider cannot produce a usable batch. The registry descriptor
-    /// determines whether the sync workflow treats that failure as required or best effort.
+    /// Returns an error when the provider cannot produce a usable batch. Sync uses the error
+    /// and the provider's [`FailurePolicy`] to decide whether to continue.
     fn load(&self, context: &SyncSourceContext<'_>) -> Result<SyncSourceLoad, AppError>;
 }
 
