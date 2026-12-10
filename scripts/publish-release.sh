@@ -40,7 +40,10 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
-if [[ ! "${requested_version}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+component='(0|[1-9][0-9]*)'
+prerelease_id='(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)'
+version_pattern="${component}[.]${component}[.]${component}(-${prerelease_id}([.]${prerelease_id})*)?"
+if [[ ! "${requested_version}" =~ ^v?${version_pattern}$ ]]; then
     echo "invalid release version: ${requested_version} (expected X.Y.Z or vX.Y.Z)" >&2
     exit 2
 fi
@@ -52,7 +55,7 @@ if [[ "${skip_e2e}" == true ]]; then
     matrix_result="SKIPPED (--skip-e2e)"
     echo "[release] E2E validation skipped (--skip-e2e): harness checks, image operations, and VM matrix"
 fi
-required_commands=(gh cargo cat cmp date docker git grep head install just mkdir mktemp musl-gcc readelf rm rustup sed sha256sum sort tar uname)
+required_commands=(gh cargo cat cmp date docker git grep install just mkdir mktemp musl-gcc readelf rm rustup sed sha256sum sort tar uname)
 if [[ "${skip_e2e}" == false ]]; then
     required_commands+=(incus)
 fi
@@ -190,6 +193,60 @@ if [[ -n "$(git status --porcelain)" ]]; then
     echo "publish-release requires a clean worktree" >&2
     exit 1
 fi
+
+# Publication always uses local main, even when invoked from another branch.
+base_commit="$(git rev-parse refs/heads/main)"
+current_version="$(git show "${base_commit}:Cargo.toml" | sed -n '/^\[package\]$/,/^\[/s/^version = "\(.*\)"$/\1/p')"
+if [[ ! "${current_version}" =~ ^${version_pattern}$ ]]; then
+    echo "unable to read a valid package version from main's Cargo.toml" >&2
+    exit 1
+fi
+published_tag="$(gh release list --repo "${github_repo}" --exclude-drafts --limit 1 --json tagName --jq '.[].tagName')"
+if [[ -n "${published_tag}" && "${published_tag}" != "v${current_version}" ]]; then
+    echo "main is at v${current_version}, but the most recent published GitHub release is ${published_tag}; reconcile them before publishing" >&2
+    exit 1
+fi
+
+# SemVer compares numeric prerelease identifiers numerically and before text.
+later_prerelease() {
+    local LC_ALL=C i left right
+    local -a previous requested
+    IFS=. read -ra previous <<< "$1"
+    IFS=. read -ra requested <<< "$2"
+    for ((i = 0; i < ${#previous[@]} && i < ${#requested[@]}; i++)); do
+        left=${previous[i]} right=${requested[i]}
+        [[ "$left" == "$right" ]] && continue
+        if [[ "$left" =~ ^[0-9]+$ ]]; then
+            [[ "$right" =~ ^[0-9]+$ ]] || return 0
+            if (( ${#left} != ${#right} )); then
+                (( ${#left} < ${#right} ))
+                return
+            fi
+        elif [[ "$right" =~ ^[0-9]+$ ]]; then
+            return 1
+        fi
+        [[ "$left" < "$right" ]]
+        return
+    done
+    (( ${#previous[@]} < ${#requested[@]} ))
+}
+
+current_core=${current_version%%-*}
+requested_core=${release_version%%-*}
+IFS=. read -r major minor patch <<< "${current_core}"
+next_patch="${major}.${minor}.$((patch + 1))"
+next_minor="${major}.$((minor + 1)).0"
+next_major="$((major + 1)).0.0"
+if [[ "${requested_core}" == "${current_core}" && "${current_version}" == *-* ]]; then
+    if [[ "${release_version}" == *-* ]] && ! later_prerelease "${current_version#*-}" "${release_version#*-}"; then
+        echo "v${release_version} must follow v${current_version} in prerelease order" >&2
+        exit 1
+    fi
+elif [[ "${requested_core}" != "${next_patch}" && "${requested_core}" != "${next_minor}" && "${requested_core}" != "${next_major}" ]]; then
+    echo "invalid release step from v${current_version} to ${release_tag}; expected ${next_patch}, ${next_minor}, or ${next_major} (optionally with a prerelease suffix)" >&2
+    exit 1
+fi
+
 mkdir -p -- "${artifact_root%/*}"
 if ! mkdir -- "${artifact_root}"; then
     if [[ -e "${artifact_root}" || -L "${artifact_root}" ]]; then
@@ -207,7 +264,10 @@ fi
 
 echo "[release] refreshing origin/main and tags"
 git fetch --quiet origin main --tags
-base_commit="$(git rev-parse HEAD)"
+if [[ "$(git rev-parse HEAD)" != "${base_commit}" ]]; then
+    echo "local main changed during release version checks; retry publication" >&2
+    exit 1
+fi
 remote_main="$(git rev-parse refs/remotes/origin/main)"
 if ! git merge-base --is-ancestor "${remote_main}" "${base_commit}"; then
     echo "local main must not be behind or diverged from origin/main before publishing" >&2
@@ -227,15 +287,6 @@ if gh release view "${release_tag}" --repo "${github_repo}" >/dev/null 2>&1; the
 fi
 release_date="$(date -u +%F)"
 
-current_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-if [[ -z "${current_version}" ]]; then
-    echo "unable to read the package version from Cargo.toml" >&2
-    exit 1
-fi
-if [[ "${current_version}" == "${release_version}" ]]; then
-    echo "Cargo.toml is already at ${release_version}" >&2
-    exit 1
-fi
 if [[ ! -s release-notes/unreleased.md ]]; then
     echo "release-notes/unreleased.md is empty; refusing to publish an empty release" >&2
     exit 1
@@ -256,7 +307,7 @@ if [[ ! -x ./scripts/verify-release-assets.sh ]]; then
 fi
 candidate_binary="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/kidobo"
 
-sed -i "0,/^version = \"${current_version}\"$/s//version = \"${release_version}\"/" Cargo.toml
+sed -i "/^\\[package\\]$/,/^\\[/s/^version = \".*\"$/version = \"${release_version}\"/" Cargo.toml
 echo "[release] updating Cargo.lock"
 cargo update --package kidobo --precise "${release_version}"
 

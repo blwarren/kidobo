@@ -266,6 +266,89 @@ fn publisher_rejects_invalid_version_before_repository_changes() {
 }
 
 #[test]
+fn publisher_rejects_misnumbered_releases_before_preparing_a_candidate() {
+    let fixture = ReleaseFixture::with_version("0.15.5");
+    for version in [
+        "16.0.0",
+        "v16.0.0-rc.1",
+        "0.15.7",
+        "0.17.0",
+        "0.16.1",
+        "0.15.4",
+    ] {
+        let output = fixture.run_publisher_for(version, "y\n");
+        assert_eq!(output.status.code(), Some(1), "{version}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("0.15.6, 0.16.0, or 1.0.0"), "{stderr}");
+    }
+    assert!(!fixture.repo.join("target/release-artifacts").exists());
+    let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
+    assert!(!events.contains("just "));
+    assert!(!events.contains("git worktree add"));
+    assert!(!events.contains("gh release create"));
+}
+
+#[test]
+fn publisher_accepts_patch_minor_major_and_prerelease_successors() {
+    for (current, requested) in [
+        ("0.15.5", "0.15.6"),
+        ("0.15.5", "v0.16.0"),
+        ("0.15.5", "1.0.0"),
+        ("0.16.0-rc.9", "0.16.0-rc.10"),
+        ("0.16.0-rc.10", "0.16.0"),
+    ] {
+        let fixture = ReleaseFixture::with_version(current);
+        let output = fixture.run_publisher_for(requested, "n\n");
+        assert_success(&output, &format!("prepare {requested} after {current}"));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("is ready to publish"));
+    }
+    let fixture = ReleaseFixture::with_version("0.16.0-rc.10");
+    let output = fixture.run_publisher_for("0.16.0-rc.9", "y\n");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("prerelease order"));
+}
+
+#[test]
+fn publisher_requires_main_to_match_the_published_release() {
+    let fixture = ReleaseFixture::with_version("16.0.0");
+    let output = fixture
+        .publisher_command_for("16.0.1")
+        .env("KIDOBO_TEST_PUBLISHED_TAG", "v0.15.5")
+        .output()
+        .expect("run publisher with misnumbered local main");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("reconcile them before publishing"));
+    assert!(!fixture.repo.join("target/release-artifacts").exists());
+}
+
+#[test]
+fn publisher_checks_the_first_release_against_main_only_after_a_successful_query() {
+    let fixture = ReleaseFixture::with_version("0.15.5");
+    let mut first_release = fixture.publisher_command_for("0.16.0");
+    first_release.env("KIDOBO_TEST_PUBLISHED_TAG", "");
+    let failed = first_release
+        .env("KIDOBO_TEST_FAIL_RELEASE_LIST", "1")
+        .output()
+        .expect("run publisher with GitHub unavailable");
+    assert_eq!(failed.status.code(), Some(47));
+    assert!(!fixture.repo.join("target/release-artifacts").exists());
+
+    let invalid = fixture
+        .publisher_command_for("16.0.0")
+        .env("KIDOBO_TEST_PUBLISHED_TAG", "")
+        .output()
+        .expect("reject misnumbered first release");
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid release step"));
+    assert!(!fixture.repo.join("target/release-artifacts").exists());
+
+    first_release.env_remove("KIDOBO_TEST_FAIL_RELEASE_LIST");
+    let valid = run_with_confirmation(&mut first_release, "n\n");
+    assert_success(&valid, "prepare first release");
+    assert!(String::from_utf8_lossy(&valid.stdout).contains("is ready to publish"));
+}
+
+#[test]
 fn publisher_requires_github_cli() {
     let output = Command::new("/usr/bin/bash")
         .arg(publisher_path())

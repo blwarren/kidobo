@@ -209,7 +209,7 @@ test_native_interval_refresh() {
   assert_native_interval_stage ipv6-narrow allowed allowed
 
   cat "$original" > "$feed"
-  # Removing only the empty marker reproduces the v16.0.2 owned layout.
+  # Removing only the empty marker reproduces the v0.16.2 owned layout.
   marker=$(nft --terse list table ip kidobo | sed -nE 's/^[[:space:]]*chain (kidobo_refresh_[0-9a-f]{32}) \{.*/\1/p')
   [[ "$marker" =~ ^kidobo_refresh_[0-9a-f]{32}$ ]] || fail 'could not identify the IPv4 adoption fixture marker'
   nft delete chain ip kidobo "$marker"

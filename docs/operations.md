@@ -122,10 +122,10 @@ rebuilding them. Subsequent syncs preserve rule counters when the action and
 set timeout match. Each table contains an empty `kidobo_refresh_…` chain that
 protects updates against stale transactions. Leave this chain under Kidobo's control.
 
-Before returning to v16.0.2, use the experimental binary to switch to
+Before returning to v0.16.2, use the experimental binary to switch to
 `backend = "iptables"` as described above. Confirm that sync succeeded and
 that `kidobo status` verifies the iptables wiring for every enabled family.
-Then restore v16.0.2. Its native backend cannot recognize tables with a refresh marker.
+Then restore v0.16.2. Its native backend cannot recognize tables with a refresh marker.
 
 ## Preview a sync
 

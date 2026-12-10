@@ -128,7 +128,13 @@ input hashes, and `environment.json` provide the underlying measurements.
 Authenticate GitHub CLI with `gh auth login` and ensure local `main` contains every change
 intended for the release. Run `just publish-release X.Y.Z` from a clean checkout. The publisher
 switches to local `main` and requires it to include the current `origin/main` before preparing
-the candidate. It installs the pinned deny, audit, and coverage tools before validation.
+the candidate. Before creating release artifacts, it reads the package version from local
+`main`. If GitHub already has published releases, the most recent one, including a prerelease,
+must match that version. Request the next patch, minor, or major version. For example, from
+`0.15.5` the choices are `0.15.6`,
+`0.16.0`, or `1.0.0`. Each can carry a prerelease suffix such as `-rc.1`. To continue a
+prerelease on the same version, advance its suffix or remove it for the stable release.
+The publisher installs the pinned deny, audit, and coverage tools before validation.
 Publication requires a Linux x86_64 host. Release builds require `musl-gcc` and the pinned
 `x86_64-unknown-linux-musl` Rust target. The compatibility gate additionally
 requires `readelf` and Docker access; it runs only offline Kidobo commands in

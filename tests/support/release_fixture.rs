@@ -134,6 +134,7 @@ impl CommandFixture {
 }
 
 pub(crate) struct ReleaseFixture {
+    current_version: &'static str,
     pub(crate) temp: TempDir,
     pub(crate) repo: PathBuf,
     pub(crate) remote: PathBuf,
@@ -145,11 +146,15 @@ pub(crate) struct ReleaseFixture {
 }
 
 impl ReleaseFixture {
+    pub(crate) fn new() -> Self {
+        Self::with_version(CURRENT_VERSION)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "keep the isolated repository setup and embedded release-tool fakes in one fixture"
     )]
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_version(current_version: &'static str) -> Self {
         let temp = TempDir::new().expect("tempdir");
         let repo = temp.path().join("repo");
         let remote = temp.path().join("origin.git");
@@ -180,14 +185,14 @@ impl ReleaseFixture {
         fs::create_dir_all(repo.join("release-notes")).expect("mkdir release notes");
         fs::write(
             repo.join("Cargo.toml"),
-            format!("[package]\nname = \"kidobo\"\nversion = \"{CURRENT_VERSION}\"\n"),
+            format!("[package]\nname = \"kidobo\"\nversion = \"{current_version}\"\n"),
         )
         .expect("write Cargo.toml");
         fs::write(repo.join("Cargo.lock"), "# fixture lockfile\n").expect("write lockfile");
         fs::write(
             repo.join("README.md"),
             format!(
-                "install --version v{CURRENT_VERSION}\n\
+                "install --version v{current_version}\n\
                  [Guide](docs/operations.md#scheduling) and [changes](CHANGELOG.md)\n\
                  [Install](#install) [License](LICENSE) [External](https://example.org/guide.md)\n"
             ),
@@ -301,6 +306,12 @@ if [[ "$1" == "repo" && "$2" == "view" ]]; then
   printf '%s\n' "${KIDOBO_TEST_GITHUB_REPOSITORY}"
   exit 0
 fi
+if [[ "$1 $2" == "release list" ]]; then
+  [[ "$*" == "release list --repo ${KIDOBO_TEST_GITHUB_REPOSITORY} --exclude-drafts --limit 1 --json tagName --jq .[].tagName" ]]
+  if [[ "${KIDOBO_TEST_FAIL_RELEASE_LIST:-0}" == "1" ]]; then exit 47; fi
+  printf '%s\n' "${KIDOBO_TEST_PUBLISHED_TAG}"
+  exit 0
+fi
 if [[ "$1" == "release" && "$2" == "view" ]]; then
   if [[ "$*" == *'--jq .isDraft' ]]; then
     if [[ -e "${KIDOBO_TEST_GH_RELEASE_DIR}/draft" ]]; then
@@ -391,6 +402,7 @@ fi
         );
 
         Self {
+            current_version,
             temp,
             repo,
             remote,
@@ -475,6 +487,10 @@ fi
             .env("KIDOBO_TEST_GH_LOG", &self.gh_log)
             .env("KIDOBO_TEST_GH_RELEASE_DIR", &self.gh_release_dir)
             .env("KIDOBO_TEST_GITHUB_REPOSITORY", GITHUB_REPOSITORY)
+            .env(
+                "KIDOBO_TEST_PUBLISHED_TAG",
+                format!("v{}", self.current_version),
+            )
             .env("KIDOBO_TEST_REAL_GIT", "/usr/bin/git")
             .env(
                 "KIDOBO_TEST_BINARY_VERSION",
