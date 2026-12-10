@@ -1,7 +1,7 @@
 # Dependency release age
 
-Only add or update third-party dependencies after their registry releases have
-aged at least seven full days (168 hours). This applies to direct and transitive
+By default, add or update third-party dependencies after their registry releases
+have aged at least seven full days (168 hours). This applies to direct and transitive
 dependencies, including development and build tools. Verify registry publication
 timestamps; an unknown age does not satisfy the rule. The delay reduces exposure
 to newly published packages but does not establish that a package is safe.
@@ -10,8 +10,11 @@ E2E distro images can be refreshed immediately after publication through the
 [vendor image verification and pinning workflow](e2e.md#image-sources-and-reviewed-updates).
 
 Preserve existing locked versions unless an update is requested or necessary for
-the task. Security fixes follow the same rule unless a narrowly scoped exception
-has a documented reason or an explicit user override.
+the task. When an update is required to fix a confirmed vulnerability, apply it
+as soon as a fixed version is available. Document the vulnerability and the
+versions required to fix it, scope any cooldown exception to those versions,
+and verify the fix. Other exceptions require a documented reason or an explicit
+user override.
 
 ## Repository workflow
 
@@ -30,8 +33,8 @@ resulting manifest and lockfile diff before accepting an update.
 
 [Dependabot configuration](../.github/dependabot.yml) applies a seven-day cooldown
 to version-update PRs. GitHub's [cooldown option](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference#cooldown)
-does not cover security-update PRs. Such a PR still needs publication-age review
-or a documented exception before its dependency changes are adopted.
+does not cover security-update PRs. Check which versions the fix requires and
+apply the normal cooldown to unrelated changes in the same PR.
 
 Raw Cargo commands and tool installations do not inherit `cooldown.toml` policy.
 For additions, tool installations, and other dependency changes outside the

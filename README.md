@@ -12,11 +12,16 @@ with the systemd timer.
   `--help`, and an offline lookup on Debian 11 and Alpine 3.22. The
   [distro lifecycle tests](docs/e2e.md#coverage-and-outcomes) exercise firewall
   enforcement and systemd. Other architectures require a source build and are untested.
-- The installer uses Bash, `curl`, `tar`, `sha256sum`, and standard file
-  installation tools. Custom-root uninstall also requires GNU `realpath`.
-- Firewall enforcement uses iptables and ipset by default. [Native nftables](docs/configuration.md#managed-sets-and-firewall-action) is opt-in.
-  IPv6 (enabled by default), full cleanup, and host uninstall also need
-  `ip6tables`. ASN resolution and the full `doctor` check need `bgpq4`.
+- The installer uses Bash, `curl`, `tar`, `awk`, and GNU coreutils. Custom-root
+  uninstall uses GNU `realpath`.
+- Kidobo runs firewall updates through `sudo -n`. The default backend uses
+  `iptables` and `ipset`. It also needs `ip6tables` for IPv6 (enabled by
+  default) and for full cleanup or uninstall, even on IPv4-only configurations.
+  The opt-in native backend uses `nft` for both families. Keep the previous
+  backend's tools available until a switch completes. See
+  [Switch firewall backends](docs/operations.md#switch-firewall-backends).
+- ASN prefix refreshes require `bgpq4`. Guided setup runs `doctor`, which
+  checks for `bgpq4` even when you have no ASN bans.
 - Scheduled syncs with the supplied timer require systemd.
 
 ## Install
@@ -71,12 +76,17 @@ This example installs a specific binary release with the installer from `main`.
 curl -fsSL https://raw.githubusercontent.com/blwarren/kidobo/main/scripts/install.sh | sudo bash -s -- --version v0.16.4
 ```
 
-To pin the installer as well, replace both occurrences of `vX.Y.Z` with the same
-release tag. The installer checks the archive checksum and the staged binary's
-version before replacing an existing installation.
+To pin and review the installer, replace `vX.Y.Z` with your chosen tag and download the script.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/blwarren/kidobo/vX.Y.Z/scripts/install.sh | sudo bash -s -- --version vX.Y.Z
+curl -fsSL https://raw.githubusercontent.com/blwarren/kidobo/vX.Y.Z/scripts/install.sh -o kidobo-install.sh
+```
+
+Read the downloaded script, then run it with the same tag. The installer checks
+the archive checksum and the staged binary's version before replacing the installed binary.
+
+```bash
+sudo bash ./kidobo-install.sh --version vX.Y.Z
 ```
 
 For noninteractive provisioning, `--init` installs the binary and creates

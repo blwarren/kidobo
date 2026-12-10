@@ -63,12 +63,10 @@ Check the configuration and prerequisites:
 sudo kidobo doctor
 ```
 
-A `FAIL` exits with status `1`. A cache-access `SKIP` means the read-only probe
-could not establish effective writability. The v0.15.5 release checks only that
-the local blocklist exists. Use a [sync preview](#preview-a-sync) on that release
-to validate the file before applying changes. The development build also checks
-blocklist syntax and size in `doctor`. See
-[output formats](#logs-and-output-formats) for human and JSON reports.
+`doctor` validates the local blocklist's syntax and size. A `FAIL` exits with
+status `1`. A cache-access `SKIP` means the read-only probe could not establish
+effective writability. See [output formats](#logs-and-output-formats) for human
+and JSON reports.
 
 After reviewing the report and resolving failures, apply the changes:
 
@@ -117,15 +115,17 @@ with `nft` still available for cleanup. Keep Kidobo's native tables out of
 external firewall persistence scripts. The Kidobo timer rebuilds them after
 reboot. If a host firewall reload removes them, rerun Kidobo sync.
 
-On this experimental branch, the first sync adopts existing native tables by
-rebuilding them. Subsequent syncs preserve rule counters when the action and
-set timeout match. Each table contains an empty `kidobo_refresh_…` chain that
-protects updates against stale transactions. Leave this chain under Kidobo's control.
+When upgrading from v0.16.0–v0.16.2, the first native sync rebuilds each
+recognized Kidobo table to add a refresh marker. Routine syncs preserve rule
+counters when the action and set timeout match. Leave the empty
+`kidobo_refresh_…` chain under Kidobo's control. It protects updates against
+stale transactions.
 
-Before returning to v0.16.2, use the experimental binary to switch to
-`backend = "iptables"` as described above. Confirm that sync succeeded and
-that `kidobo status` verifies the iptables wiring for every enabled family.
-Then restore v0.16.2. Its native backend cannot recognize tables with a refresh marker.
+Before downgrading a native installation to v0.16.0–v0.16.2, use the newer
+binary to switch to iptables. Complete the sync and confirm that
+`sudo kidobo status` verifies the iptables wiring for every enabled family
+before installing the older binary. Those versions cannot recognize tables
+with a refresh marker.
 
 ## Preview a sync
 
@@ -211,14 +211,6 @@ controls log colors, and `NO_COLOR` disables automatic color.
 
 ### Human-readable output and pipes
 
-Human output reports results and relevant observations once. Errors and warnings
-identify conditions encountered by that run, such as unreadable state, stale-cache
-fallback, or incomplete enforcement. Read-only listings do not suggest applying
-changes simply because saved data exists.
-
-For `check` verdicts and the JSON evidence behind them, see
-[live inspection](#inspect-live-state-and-saved-bans).
-
 `lookup` prints labeled, streaming records and a totals line for file input. Its human
 layout wraps to the detected terminal width, with an 80-column fallback, and
 disables color when stdout is redirected, `TERM=dumb`, or `NO_COLOR` is set.
@@ -232,11 +224,10 @@ on stderr. Explicit human output remains plain text when redirected.
 
 ## Inspect live state and saved bans
 
-Running `kidobo` with no arguments opens the read-only status view. It compares
-the configured managed sets with directly observed kernel set headers and
-firewall rules. Entry counts come from the validated live `ipset` header;
-configured feed counts come from configuration and do not mean that feeds were
-fetched or enumerated. Status also counts saved local and temporary bans. It
+Running `kidobo` with no arguments opens the read-only status view. It checks
+the selected backend's live sets and firewall rules. Entry counts come from
+validated live `ipset` headers or nftables set listings. The feed count
+describes the saved URL list. Status also counts saved local and temporary bans. It
 does not create missing files, elevate privileges, or record sync history. If
 permissions or inconsistent observations prevent verification, the affected
 fields remain `unknown`. `last_successful_sync` is `null` because Kidobo does
@@ -250,8 +241,8 @@ state from state that could not be verified. Retry with appropriate privileges
 when live fields are unknown.
 
 `sudo kidobo check 203.0.113.7` reports a verdict, live-set observations, and
-matching sources for one address. The verdict covers Kidobo's managed
-incoming `INPUT` rules. Other host rules can also block traffic.
+matching sources for one address. The verdict covers Kidobo's managed rules on
+the incoming packet path. Other host rules can also block traffic.
 
 - `BLOCKED BY KIDOBO` means the address is in the live set and the blocking rule
   is active. Tracked replies to server-initiated traffic still follow the host's
@@ -261,7 +252,8 @@ incoming `INPUT` rules. Other host rules can also block traffic.
   latter also applies when IPv6 is disabled.
 - `UNKNOWN` means the evidence is incomplete or inconsistent. For example, if
   IPv6 is disabled but its managed blocking rule is still active, inspect the
-  reported wiring and run `sudo kidobo sync` to reconcile it.
+  reported wiring and run `sudo kidobo sync` to reconcile it. An incomplete
+  backend switch can also leave the live state unknown.
 
 With the native nftables backend, `check` allows up to 30 seconds for the
 address lookup. If the lookup times out or fails, the verdict is `UNKNOWN`
@@ -284,9 +276,10 @@ enforcement.
 
 ## Find offline source matches
 
-`sudo kidobo lookup 203.0.113.7` and `sudo kidobo lookup --file targets.txt`
-inspect local, active temporary, and compatible cached sources without network
-access, ASN resolution, or firewall changes. On the default installation,
+`sudo kidobo lookup 203.0.113.7` finds source entries that overlap an address
+or CIDR. Use `sudo kidobo lookup --file targets.txt` for a list with one
+address or CIDR per line. Both forms read local, active temporary, and
+compatible cached sources offline. On the default installation,
 `bans` and `lookup` need access to root-owned state. With a custom `KIDOBO_ROOT`,
 the account that owns the files can run both commands directly.
 
@@ -338,13 +331,6 @@ edit reports a directory-sync failure, retry the same ban or unban command.
 The changed file can already be visible. The retry confirms durability before
 starting a requested sync.
 
-`unban --yes` only approves removal of partially overlapping entries. It does
-not request sync or accept the later application prompt. Without `--yes`,
-noninteractive runs remove exact matches and retain partial overlaps without
-reading stdin. Interactive runs ask a separate default-no overlap question.
-Use `unban --apply`
-to apply after saving, or `unban --no-apply` to save without prompting.
-
 ### Temporary bans
 
 Add an expiring local ban with `sudo kidobo ban 203.0.113.7 --for 12h`,
@@ -378,10 +364,15 @@ the recorded deadline.
 ### Remove a ban
 
 `unban` removes matching entries from both the permanent and temporary local
-stores. Repeated targets that identify the same canonical network count once
-in an unban request. Partial CIDR overlaps are shown and require confirmation;
-`unban --yes` approves their removal. `unban --asn` removes the ASN from both
-permanent and temporary ASN state. Each two-file update writes temporary state
+stores. Repeated targets that identify the same canonical network count once.
+For a partial overlap, approving removal deletes the entire saved entry.
+For example, unbanning `203.0.113.7` can remove a saved `203.0.113.0/24`
+if you approve the overlap. Interactive runs ask first, including with
+`--no-apply`. Noninteractive runs keep partial overlaps unless you pass
+`--yes`. Use `--apply` separately to request a sync.
+
+`unban --asn` removes the ASN from both permanent and temporary ASN state.
+Each two-file update writes temporary state
 first and permanent state second, so a failure on the second write can leave a
 partial change. `flush` and `flush --cache-only` preserve the temporary-ban
 file.
@@ -391,9 +382,11 @@ file.
 Feed and safelist commands edit `remote.urls` and `safe.ips` in the saved
 configuration. A manual or scheduled sync applies the changes.
 `kidobo config path` prints the selected file path even before initialization.
-With an existing valid file, `sudo kidobo config show`
-displays effective values, their origins, and defaults. It redacts URL
-credentials and query or fragment values.
+With a valid file, `sudo kidobo config show` displays effective ipset,
+safelist, feed, and ASN settings and identifies explicit, default, and
+derived values. It redacts URL credentials and query or fragment values.
+The report omits the firewall backend. Read `firewall.backend` in the
+selected file to check that choice. It defaults to `iptables`.
 
 ### Remote feeds
 
@@ -454,10 +447,14 @@ suggestions, including shell names after `kidobo completions`.
 
 ## Remove managed enforcement
 
-`sudo kidobo flush` removes managed firewall rules, ipsets, and remote cache.
-Full cleanup requires working `ipset`, `iptables`, and `ip6tables` commands
-before removing rules or clearing cache, even when IPv6 is disabled in the
-current configuration. Cache-only flush has no firewall-tool prerequisite.
+`sudo kidobo flush` removes managed firewall rules, address sets, and remote cache.
+Full cleanup checks the configured backend's tools before removing rules or clearing
+cache. The iptables backend requires `ipset`, `iptables`, and `ip6tables`
+even when IPv6 is disabled. The native nftables backend requires `nft`.
+Remaining rules from an interrupted backend switch can require both tool sets.
+Both forms of flush clear the remote-feed and GitHub metadata caches. ASN
+prefix caches are stored separately and survive a flush. Cache-only flush
+has no firewall-tool prerequisite.
 Full flush preserves configuration and saved bans. It also leaves scheduling active:
 the next timer-driven sync can recreate enforcement. To keep enforcement
 removed, [disable scheduling](#scheduling), wait for active syncs to finish,
@@ -468,37 +465,37 @@ Full `flush` prints what it will remove and asks for confirmation in an
 interactive terminal. Declining exits successfully without starting cleanup.
 Use `flush --yes` to skip the prompt; noninteractive full flush runs with a
 warning unless `--yes` was supplied. `sudo kidobo flush --cache-only` never
-asks for confirmation and leaves firewall and ipset state unchanged.
+asks for confirmation and preserves live enforcement.
 
 ## When a command fails
 
 - **Configuration or prerequisite failure:** Read the specific `doctor` check
   or command error. Correct the file or missing prerequisite, rerun `doctor`,
-  then run `sync`. Unknown configuration keys and invalid non-header local
-  blocklist lines fail rather than being silently ignored.
-- **Remote feed or GitHub metadata warning:** A failed fetch, invalid nonempty
-  response, or rejected redirect does not replace good cache data. A cached
-  feed containing data lines with zero valid entries is unusable as a fallback. Redirects
-  are limited to ten hops and the configured URL's origin. Kidobo
-  warns and uses a compatible validated cache when available. If a fetch or
-  response validation fails without usable cache data, sync can proceed without
-  that source. Addresses blocked only by the omitted feed can lose coverage,
-  and addresses exempted only by GitHub metadata can become blocked. A whitespace-
-  or comment-only HTTP 200 feed is an intentional empty feed. Other success statuses, including
-  HTTP 202 and 204, cannot publish an empty replacement. Conditional requests apply to the
-  effective resource that supplied the cached representation. Old caches without that identity
-  remain eligible for fallback during a full refresh. If cache
-  staging fails and no validated fallback exists, sync stops before replacing
-  either set. Remote blocklist downloads default to a 16 MiB limit. The
+  then run `sync`. Unknown configuration keys and invalid local blocklist
+  entries fail validation.
+- **Remote feed or GitHub metadata warning:** If a fetch or response
+  validation fails, sync uses a validated cache when available. Otherwise,
+  sync can proceed without that source. Addresses blocked only by an omitted
+  feed can lose coverage, and addresses exempted only by GitHub metadata can
+  become blocked. Check the source and redirect destination. Redirects are
+  limited to ten hops within the configured URL's origin.
+
+  Only a complete HTTP 200 response can supply a new feed. An empty,
+  whitespace-only, or comment-only body supplies an empty list. A matching
+  HTTP 304 reuses the validated cache for that resource. Responses such as
+  204 or 206 trigger fallback. A feed with data lines and zero valid entries
+  is unusable, including as a cached fallback.
+
+  If cache staging fails and no validated fallback exists, sync stops before
+  replacing either set. Remote blocklist downloads default to a 16 MiB limit. The
   `KIDOBO_MAX_HTTP_BODY_BYTES` override is capped at 32 MiB, while GitHub
   metadata remains capped at 8 MiB. Normalized remote lists must fit within
-  16 MiB, even when the HTTP body limit is higher. An oversized normalized
-  refresh uses a validated fallback with a warning; without one, sync stops
-  before publishing that cache or replacing either set. Fix the source or cache
-  problem and rerun `sync`.
+  16 MiB, even when the HTTP body limit is higher. An oversized normalized list
+  counts as a staging failure. Fix the source or cache problem and rerun `sync`.
 - **ASN refresh warning:** A stale cached prefix list can be used when refresh
-  fails. Check `bgpq4` and source connectivity, then rerun `sync` after fixing
-  the cause.
+  fails. Without usable cached prefixes, a failed ASN refresh stops sync
+  before either set is replaced. Check `bgpq4` and source connectivity, then
+  rerun `sync`.
 - **Temporary-ban failure:** Check the temporary state with `kidobo doctor`.
   A missing file means no temporary bans; unreadable or malformed state stops
   sync before set replacement. If an unban reports a partially completed
@@ -512,11 +509,10 @@ asks for confirmation and leaves firewall and ipset state unchanged.
   cache manifests and the IPv6 update may already be in place. The failed
   IPv4 transaction preserves its previous state. Inspect the diagnostic,
   correct the cause, and rerun `sync`.
-- **Cleanup failure:** `sudo kidobo flush` attempts managed firewall/ipset and
+- **Cleanup failure:** `sudo kidobo flush` attempts managed firewall and
   remote-cache cleanup and returns `1` if required cleanup remains incomplete.
   `sudo kidobo flush --cache-only` clears only the remote cache and leaves
-  firewall/ipset state unchanged. Treat `flush` as a removal operation, not a
-  diagnostic. If uninstall cannot confirm config-aware live cleanup, the
+  live enforcement intact. If uninstall cannot confirm config-aware live cleanup, the
   installer retains the binary and runtime files; inspect the failure before
   attempting uninstall again.
 

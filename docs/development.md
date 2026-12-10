@@ -112,6 +112,7 @@ Preserve coverage of these contracts:
 | Collapse, safelist subtraction, and minimal CIDR regeneration | Ignoring later safelist entries, off-by-one carving, subset/supernet assumptions, order dependence, unsorted inputs, and adjacency errors. |
 | IPv4 and IPv6 | Cross-family leakage and mutating one family before validating both enabled-family capacities. |
 | Ipset replacement | Name/suffix limits, restore and swap constraints, and best-effort temporary-set destruction. |
+| Native nftables updates and backend switches | Reject unrecognized tables and stale batches, preserve rule counters on routine refills, and keep previous enforcement until all enabled families verify on the new backend. |
 | Firewall activation and cleanup | Fail-open replacement windows, incorrect chain/rule/jump counts or order, partial failures, repeated cleanup, and incomplete-cleanup exit behavior. |
 | Paths and lookup | Relocation semantics, offline source boundaries, matching, and deterministic results. |
 

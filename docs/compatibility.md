@@ -5,9 +5,9 @@ document the current implementation. The compatibility guarantee across
 releases begins with 1.0; it does not apply to 0.x releases. Consult the
 [release notes](../CHANGELOG.md) before upgrading.
 
-The releases originally numbered `16.0.0`, `16.0.1`, and `16.0.2` were republished as
-`0.16.0`, `0.16.1`, and `0.16.2`, respectively. If you pinned an installer command or
-download URL to an old tag, update the pin and use the checksum from the corrected release.
+If you pinned a download to `v16.0.0`, `v16.0.1`, or `v16.0.2`, update it
+to `v0.16.0`, `v0.16.1`, or `v0.16.2` respectively and use the corresponding
+release checksum.
 
 ## Compatibility policy for 1.x
 
@@ -53,15 +53,16 @@ opens the read-only status view. `status` and `check` use versioned JSON when
 separates configured feed count from verified live set entry counts. On Unix,
 a configuration path containing invalid UTF-8 uses a display string in
 `configuration_path` and includes the exact native bytes in `configuration_path_bytes`.
-Paths representable as UTF-8 omit the byte array. `last_successful_sync` remains `null` until Kidobo has a persisted
-success receipt. Missing observations remain null or `unknown`; they are not
-reported as zero or inferred from configuration.
+Paths representable as UTF-8 omit the byte array. `last_successful_sync` is
+currently always `null`. Unavailable observations appear as `null` or `unknown`.
 
 `check IP` accepts one IPv4 or IPv6 address, not a CIDR. Its verdict is
-`blocked`, `not_blocked`, or `unknown` for Kidobo's managed incoming `INPUT`
-path only. Verified blocked and not-blocked results exit `0`, unknown exits
-`1`, and invalid syntax exits `2`. The optional `offline_matches` list contains
-separate saved/cache overlap evidence and cannot change the live verdict.
+`blocked`, `not_blocked`, or `unknown` for Kidobo's managed rules on the incoming
+packet path. Verified blocked and not-blocked results exit `0`, unknown exits
+`1`, and invalid syntax exits `2`. The `offline_matches` array contains
+saved or cached overlaps independent of the live verdict. An empty array can
+also mean that the lookup could not run. Check `offline_notices` for
+diagnostics.
 `blocked` means incoming traffic is blocked except tracked `ESTABLISHED,RELATED`
 packets in the reply direction. This preserves replies to server-initiated
 requests, subject to the host's other firewall rules. Incoming traffic on
@@ -142,17 +143,22 @@ full flush remains available and warns about the removal unless `--yes` is
 provided. `flush --cache-only` remains confirmation-free and preserves live
 enforcement. Full flush and host uninstall check the selected backend's tools
 and any tools needed to clean up an interrupted switch. On iptables this includes
-`ip6tables` even for IPv4-only configurations.
+`ip6tables` even for IPv4-only configurations. Full cleanup with native
+nftables requires `nft`.
 
 ## Machine-readable lookup output
 
 `lookup --format tsv` keeps its current records:
 
 - A match is `target<TAB>source<TAB>matched-entry`.
-- File-mode misses are `target<TAB>NO_MATCH`.
+- In file mode, unmatched valid targets appear after the matches as `target<TAB>NO_MATCH`.
 - File mode ends with
   `summary: total_ips=N matched_ips=N matched_pct=N%`.
-- Single-target misses retain the existing empty stdout behavior.
+- A valid single target with no matches produces empty stdout and exits successfully.
+
+Invalid targets are reported on stderr and cause exit status `1`. In file
+mode, valid targets still produce output. The summary counts identical target
+lines once and excludes invalid targets.
 
 Target identity and source text remain raw inside core lookup. At the human
 and TSV output boundaries, targets, source labels, and matched entries are

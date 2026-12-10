@@ -30,11 +30,11 @@ when an optional key is omitted. Unknown tables and keys are errors.
 | Key | Default | Accepted value |
 | --- | --- | --- |
 | `firewall.backend` | `iptables` | `iptables` uses the host's iptables commands and ipset. `nftables` uses native nftables tables and sets. |
-| `ipset.set_name` | Required | Nonempty IPv4 set name, at most 31 characters, using only letters, digits, `_`, `-`, or `.`; must not start with `-`. |
-| `ipset.set_name_v6` | `<set_name>-v6` | Explicit names follow the IPv4 name rules and must be distinct. The derived name must fit the 31-character limit when IPv6 is enabled; supply an explicit name if needed. With IPv6 disabled, an overlong derived name is accepted. |
+| `ipset.set_name` | Required | Nonempty IPv4 set name, at most 31 characters, using only ASCII letters, digits, `_`, `-`, or `.`. The first character cannot be `-`. |
+| `ipset.set_name_v6` | `<set_name>-v6` | Explicit names follow the IPv4 name rules and must differ from the IPv4 name. If the derived name exceeds 31 characters and IPv6 is enabled, supply an explicit name. |
 | `ipset.enable_ipv6` | `true` | Boolean. When false, sync skips IPv6 set updates and attempts to remove existing managed IPv6 enforcement. |
 | `ipset.chain_action` | `DROP` | `DROP` or `REJECT` (case insensitive). |
-| `ipset.set_type` | `hash:net` | Nonempty ipset type using only letters, digits, `:`, `,`, `_`, `-`, or `.`; `hash:net` is the supported managed type. |
+| `ipset.set_type` | `hash:net` | Nonempty ipset type using only ASCII letters, digits, `:`, `,`, `_`, `-`, or `.`. Use `hash:net` for managed sets. |
 | `ipset.hashsize` | `65536` | Positive power of two fitting in a 32-bit unsigned integer. |
 | `ipset.maxelem` | `500000` | Integer from `1` through `500000`, per managed set. |
 | `ipset.timeout` | `0` | Integer seconds from `0` through `2147483`; `0` means entries do not expire. |
@@ -47,22 +47,25 @@ backend = "nftables"
 ```
 
 Both backends read `enable_ipv6`, `chain_action`, `maxelem`, and `timeout`
-from `[ipset]`. The set names, `set_type`, and `hashsize` apply to iptables.
-The native backend reserves the `kidobo` table and `blocked_sources` set in
-each enabled address family. See [switching firewall backends](operations.md#switch-firewall-backends).
+from `[ipset]`. Kidobo validates set names, `set_type`, and `hashsize` for
+both backends and uses them for iptables enforcement. The native backend
+reserves the `kidobo` table and `blocked_sources` set in each enabled address
+family. See [switching firewall backends](operations.md#switch-firewall-backends).
 
 The configured action applies after the default `ESTABLISHED,RELATED`
 connection-tracking exemption in the reply direction. No setting is needed to
 preserve replies to server-initiated requests. Existing client-initiated sessions
 remain subject to bans. See [Operations](operations.md) for ban coverage.
 
-With IPv6 disabled, sync attempts to remove managed IPv6 firewall wiring,
-then the configured IPv6 set. If wiring cleanup fails, sync warns and retains
-the set. Existing IPv6 blocking can continue even when sync exits successfully.
-Full `flush` also attempts this cleanup and reports incomplete cleanup as a failure.
-If the derived IPv6 name exceeds 31
-characters, cleanup skips that impossible set name without reporting a failure.
-Explicit IPv6 names must always satisfy the name rules, even with IPv6 disabled.
+With IPv6 disabled, sync attempts to remove the managed IPv6 table on
+nftables. On iptables, sync attempts to remove the managed IPv6 wiring
+before removing its ipset. If wiring cleanup fails, Kidobo retains the set.
+Cleanup failures produce warnings and can leave IPv6 blocking active even
+when sync exits successfully.
+Full `flush` attempts both families and reports incomplete cleanup as a
+failure. Iptables cleanup skips an overlong derived IPv6 set name because
+that set cannot exist. Explicit IPv6 names must satisfy the name rules
+even with IPv6 disabled.
 
 Invalid names and out-of-range timeouts are configuration errors. Correct the
 value before running commands that require valid configuration; Kidobo does
@@ -81,7 +84,7 @@ replacement is atomic, but the two replacements are not one transaction.
 | `safe.github_meta_url` | `https://api.github.com/meta` | HTTP or HTTPS URL with a host. |
 | `safe.github_meta_categories` | Omitted | Omitted: `api`, `git`, `hooks`, and `packages`; `[]`: all categories; nonempty array: only the named categories. |
 | `remote.urls` | `[]` | Array of HTTP or HTTPS blocklist URLs with hosts. |
-| `remote.timeout_secs` | `30` | Integer from `1` through `3600`, per request. |
+| `remote.timeout_secs` | `30` | Integer seconds from `1` through `3600` for each remote feed or GitHub metadata fetch, including redirects. |
 | `remote.cache_stale_after_secs` | No active default | Legacy integer from `1` through `604800`, accepted and validated for existing configurations but no longer used to decide refresh behavior. |
 | `asn.banned` | `[]` | Array of integer ASN values from `1` through `4294967295`; duplicates are removed. |
 | `asn.cache_stale_after_secs` | `86400` | Integer from `1` through `604800`; age after which a cached ASN prefix list is eligible for refresh. |
@@ -98,11 +101,12 @@ rejects IPv4 prefixes broader than `/8`, IPv6 prefixes broader than `/16`, and
 collapsed coverage above one-sixteenth of either family's address space.
 
 The local blocklist lives at `/var/lib/kidobo/blocklist.txt` by default. It
-accepts one IP address or CIDR per line. Permanent IP/CIDR bans are recorded
-there. Sync reads this file as written, preserving separate entries, order,
-comments, and whitespace. Only the effective firewall sets aggregate adjacent
-or overlapping CIDRs. A range already saved by an earlier release remains a
-single entry for unban. `asn.banned` is the configuration source for permanent ASN bans.
+stores permanent IP/CIDR bans, one address or CIDR per line. Blank lines
+and full-line `#` comments are allowed. Trailing text on a data line,
+including an inline comment, is a syntax error. Sync aggregates adjacent and
+overlapping CIDRs for enforcement and preserves the original file, so
+`unban` operates on the individual saved entries. `asn.banned` stores
+permanent ASN bans.
 Temporary entries live separately in `/var/lib/kidobo/temporary-bans.toml`.
 This versioned state file records canonical IP/CIDR or ASN entries with
 absolute Unix expiry times. `init` creates a valid empty file when absent and
@@ -159,7 +163,9 @@ users, rotate those credentials at the feed provider after restricting access.
 
 `KIDOBO_ROOT` relocates these files under a custom root: `config/config.toml`,
 `data/blocklist.txt`, `data/temporary-bans.toml`, `cache/`, and
-`systemd/system/`. With this override, `init` does not enable a live systemd
-timer. Set names and configuration keys remain subject to the same validation.
+`systemd/system/`. With this override, `init` writes the unit files and skips
+host timer activation. Firewall operations still act on the current network
+namespace. A separate storage root alone does not isolate `sync` or `flush`
+from the host firewall.
 See the [compatibility reference](compatibility.md) for current interfaces and
 the 1.x compatibility policy.

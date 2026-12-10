@@ -10,13 +10,14 @@ deterministic computation, operator compatibility, and reliable installation and
   atomicity is per set. Establish new firewall enforcement before removing old wiring, and never
   modify unrelated firewall chains.
 - Each managed input chain must return tracked `RELATED,ESTABLISHED` traffic in conntrack's
-  `REPLY` direction before its source-set `DROP` or `REJECT` rule. Keep exactly one managed `INPUT`
-  jump at position 1. Returned replies remain subject to the host's other firewall rules; incoming
-  traffic on connections initiated by banned clients must remain blocked, including existing sessions.
+  `REPLY` direction before its source-set `DROP` or `REJECT` rule. On iptables, keep exactly one
+  managed `INPUT` jump at position 1. On native nftables, keep one jump in each enabled family's
+  Kidobo-owned input hook chain. Returned replies remain subject to the host's other firewall rules.
+  Incoming traffic on connections initiated by banned clients must remain blocked, including existing sessions.
 - Keep `lookup` offline and `doctor` read-only. `ban` and `unban` save source/config state
   first; immediate application, when requested, runs `sync` after saving.
 - Never validate against the development host's live firewall or systemd using `sync`, `flush`,
-  `init`, the installer, `ipset`, `iptables`, `ip6tables`, `sudo`, or `systemctl`. Use injected runners,
+  `init`, the installer, `ipset`, `iptables`, `ip6tables`, `nft`, `sudo`, or `systemctl`. Use injected runners,
   fake binaries, and a temporary `KIDOBO_ROOT`. Live validation requires explicit direction and a
   disposable environment.
 - Agents must not run mutation tests; execution belongs to the user. Agents may inspect

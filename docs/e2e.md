@@ -81,8 +81,9 @@ host's live firewall or systemd. Mutation-test execution also remains the user's
 
 `just e2e` tests one candidate archive on all eight configured distros with iptables first,
 then native nftables. Each backend gets a fresh VM for each selected distro (16 VM lifecycles
-by default). `--distro` and `--required-only` apply to both backends. To test one backend,
-pass `--firewall-backend iptables` or `--firewall-backend nftables`.
+by default). Choose either `--distro DISTRO` or `--required-only` to apply the same filter
+to both backends. To test one backend, pass `--firewall-backend iptables` or
+`--firewall-backend nftables`.
 
 The required distros are Debian 12/13 and Ubuntu 24.04/26.04. Fedora 44/45 and AlmaLinux 9/10
 are advisory. Publication and `just e2e-artifact` run iptables on the four required distros.
@@ -93,15 +94,17 @@ Check the session's saved `exit-status`, then read each backend's `results.json`
 - To verify every distro you selected, require `status` to be `passed` and
   `all_selected_targets_passed` to be `true`. An advisory-only run can exit zero with status
   `passed` even when its only guest fails. The failed target appears in the results and warnings.
-- For required release coverage, `release_gate_passed` must be `true` in the iptables report.
-  This requires every configured required distro to pass. A single-distro run cannot satisfy that gate.
+- For required release coverage, check `release_gate_passed: true` in the candidate iptables
+  report for the archive being released. This requires every configured required distro to
+  pass, so a single-distro run cannot satisfy that gate.
 
 The [matrix configuration](../config/e2e.toml) records package prerequisites and target security
 requirements. `required` defaults to `true`; advisory targets explicitly set it to `false`.
 Fedora and AlmaLinux require enforcing SELinux; other targets retain their image defaults.
 
-A target's environment or application failure allows the other selected distros and backend
-to run. A failure on any required distro makes the session exit nonzero.
+A target's environment or application failure allows the other selected distros to run.
+If the iptables run finishes with a required-target failure, the launcher still starts the
+nftables run. A failure on any required distro makes the session exit nonzero.
 Cancellation, shared infrastructure/reporting failure, or inability to safely release a VM slot
 stops new work and triggers cleanup. Required assertions, artifact-integrity checks, saving
 authoritative transcripts/results, evidence-archive finalization, and cleanup are mandatory.
@@ -117,7 +120,8 @@ initialize unrelated resources. Release builds need the pinned Rust target, `mus
 and `just`. Install host `tar`, plus `genisoimage` or `mkisofs` for the
 [agent configuration disk](https://linuxcontainers.org/incus/docs/main/reference/devices_disk/#types-of-disk-devices).
 Diagnostic capture uses GNU coreutils `head` and `stdbuf`. Candidate launcher use requires `tmux`.
-Image discovery uses `curl`; vendor-image processing also requires `gpg` and `qemu-img`.
+Image discovery uses `curl`. Vendor targets require `gpg` even with a cached image, and
+fresh vendor disk imports require `qemu-img`.
 The suite never installs these host tools automatically.
 
 Candidate runs require host HTTPS access to the GitHub releases API, raw installer source, and
@@ -144,7 +148,7 @@ Setup owns project/profile `kidobo-e2e`, bridge `kidoboe2e0`, and directory-back
 `kidobo-e2e`. Conflicting resources fail setup; rerunning setup restores missing owned devices
 and applies changed resource settings. The default `max_parallel_vms = 2` permits two running
 VMs, each with 2 vCPUs, 4 GiB memory, and a 30 GiB virtual disk; set it to `1` for diagnosis.
-Preflight reserves 1 GiB of host headroom, reduces concurrency when needed, and refuses to start
+Preflight reserves 1 GiB of host memory, reduces concurrency when needed, and refuses to start
 if one guest cannot fit. A coordinator lock prevents competing operations from exceeding limits.
 Allow disk space for upstream images, disposable guests, candidate artifacts, and retained logs.
 
@@ -159,8 +163,9 @@ vendor cloud images pinned in [the image manifest](../config/e2e-images.toml). E
 the matrix has either `image` or `vendor_image`, never both. Vendor pins record the download URL,
 SHA-256, architecture, publication date, signing identity, and deterministic Incus fingerprint.
 
-On a missing local fingerprint, the runner downloads the pinned disk, verifies its hash and
-qcow2 format, and imports it with deterministic metadata. The vendor disk is not mounted,
+The runner verifies the vendor-signed checksum for each target. When the pinned fingerprint
+is absent locally, it downloads the pinned disk, verifies its hash and qcow2 format, and
+imports it with deterministic metadata. The vendor disk is not mounted,
 converted, provisioned, or repaired during import. A missing or invalid artifact fails that
 target; the runner does not substitute another image. Completed imports remain in Incus for
 reuse as source images. Every target still creates a fresh VM and repeats all provisioning.
@@ -220,9 +225,10 @@ for cloud-init completion and a successful bootstrap status. The identified Fedo
 warnings remain visible but do not fail a completed bootstrap; unexpected cloud-init errors,
 missing completion, or failed bootstrap prevent application admission.
 
-After the application reboot, the existing timer, service, restored-set, and IPv4/IPv6 traffic
-assertions prove that Kidobo restored enforcement. The harness does not preload modules to help
-that boot behavior pass; the requested SELinux state must also persist.
+After the application reboot, the harness checks that the timer is still enabled and waits
+up to 180 seconds for an active timer and a successful sync service run. It then verifies
+restored sets and IPv4/IPv6 traffic enforcement. This check relies on Kidobo's boot behavior
+without preloading modules, and the requested SELinux state must persist.
 
 AlmaLinux enables EPEL/CRB. SELinux setup retains a bounded readiness deadline, observes completion
 of relabeling across boot identities, and requires a saved successful enforcement result plus an
@@ -305,15 +311,16 @@ traffic. Paired IPv4/IPv6 probes run concurrently with one-second blocked-connec
 The expected-check manifest rejects missing, duplicate, unsuccessful, unstarted, or unexpected
 assertions; process exit status alone cannot establish success.
 
-The published lane resolves `latest` once and installs genuine GitHub assets, then tests
-initialization, configuration, doctor, synchronization, flush, and uninstall. It uses the same
-fresh provisioning, but omits candidate post-install reboot and upgrade scenarios. It runs
-independently of publication. Immutable old releases cannot validate candidate fixes.
+The published lane uses iptables. It resolves `latest` once and installs genuine GitHub
+assets, then tests initialization, configuration, doctor, synchronization, flush, and
+uninstall. It uses fresh provisioning and runs independently of publication. Post-install
+reboot and upgrade coverage require the candidate lane.
 
 ## Diagnose and clean up
 
-Results live under `target/e2e/<run-id>/`; `KIDOBO_E2E_RESULTS_DIR` selects another root.
-Publication writes into the original checkout so evidence survives temporary-worktree removal.
+Results live under `target/e2e/<run-id>/`. For standalone commands,
+`KIDOBO_E2E_RESULTS_DIR` selects another root. Publication uses `target/e2e` in the original
+checkout so evidence survives temporary-worktree removal.
 Start with `summary.txt`, then follow the target-specific paths and line references:
 
 | Path | Contents |

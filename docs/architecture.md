@@ -125,20 +125,24 @@ The application sync use case explicitly preserves this order:
    port, then load/validate temporary state once before preparing firewall artifacts.
    A failed config reload aborts without source, cache, or firewall work; a storage
    permission failure aborts before source loading or firewall preparation.
-3. Acquire the firewall lock shared across storage roots in the same network namespace,
-   then ensure sets and chains without activating new wiring.
+3. Acquire the firewall lock shared across storage roots in the same network namespace.
+   For iptables, ensure sets and chains exist without activating new wiring.
 4. Load every registered source and apply provider failure policy. Temporary
    IP and ASN entries are active only when `expires_at` is later than the
    captured cutoff; their source edits become eligible at this sync boundary.
 5. Admit externally controlled safelists without allowing them to empty a
    nonempty enabled-family baseline. Reuse the selected family-separated effective
    lists for capacity checks and enforcement.
-6. Validate each enabled family's capacity before either swap. On nftables,
-   inspect table ownership and prepare each family's sealed batch.
+6. Validate each enabled family's capacity before replacing either set. On nftables,
+   inspect table ownership and prepare each family's sealed batch. Inspect the previous
+   backend and verify any tools needed for migration cleanup.
 7. Promote every accepted staged cache manifest; any promotion failure aborts.
-8. Atomically replace IPv6, then IPv4. On nftables, each family gets one
-   `nft --file` invocation that validates and applies its batch.
-9. Activate and normalize fail-closed firewall wiring.
+8. Replace IPv6 (when enabled), then IPv4. The iptables backend swaps each
+   ipset. Native nftables submits one atomic batch per family with `nft --file`.
+   A rebuild installs the set and rules together. A routine refill retains the rules.
+9. Activate and normalize iptables wiring. When switching backends, verify
+   the destination enforcement in all enabled families before cleaning up the
+   previous backend.
 10. Attempt disabled-family cleanup, then release the firewall lock. Prune expired
     temporary entries under the storage-root lock. Cleanup and pruning are best effort.
 11. Release the storage-root lock before logging the final outcome.
@@ -193,8 +197,9 @@ The CLI signal handler supplies the application cancellation port. Workflows che
 source workers stop taking new work and join active requests, and prompt input polls for cancellation.
 Sync checks cancellation before promotions and immediately before entering enforcement. Once enforcement
 starts, SIGINT does not interrupt family replacements, activation, or disabled-family cleanup. Full
-flush also continues independent cleanup after SIGINT. If firewall cleanup fails for one family, flush
-preserves that family's set and still attempts cleanup for the other family and the remote cache.
+flush also continues independent cleanup after SIGINT. If iptables wiring cleanup fails,
+flush preserves that family's ipset and continues cleanup of the other family
+and the remote cache.
 The CLI preserves operational diagnostics and returns 130 when SIGINT accompanies a failure.
 Subprocess supervision covers both child exit and pipe EOF under one deadline, including pipes inherited
 by descendants after their parent exits; output limits apply independently to stdout and stderr.

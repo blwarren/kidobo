@@ -24,12 +24,12 @@ and pinned validation tools. Use `just --list` to list recipes.
 
 ## Common Commands
 
-- `just commit-check` (nonmutating pre-commit whitespace and staged-change-selected fast Rust checks)
+- `just commit-check` (check staged and unstaged whitespace and run fast Rust checks when staged files affect Rust)
 - `just test-fast` (core, application, and CLI unit tests)
 - `just test-app` (core, application, adapter, and CLI correctness tests; excludes installation and repository tooling)
 - `just test` (non-E2E workspace tests, including documentation, installer, and repository tooling tests)
 - `just test --include-e2e` (complete workspace tests, including E2E-system units and local fixtures; no VM matrix)
-- `just check` (format, non-E2E workspace tests, and lint)
+- `just check` (rewrite formatting, run non-E2E workspace tests, and lint the full workspace)
 - `just ci` (local formatting, lint, dependency-policy, audit, and application correctness test gate)
 - `just coverage` (release-only 90% minimum for stable region, function, and line metrics)
 - `just exercise-release` (release-only build and isolated binary exercise)
@@ -40,13 +40,13 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just e2e` (test one candidate archive with iptables and nftables on every distro in detached tmux session
   `kidobo-e2e`; attach with `tmux attach -t kidobo-e2e` to watch progress; the session closes
   automatically and saves output and exit status under `target/e2e/launcher-*/`)
-- `just e2e --required-only` (build and test only required targets in the detached session)
+- `just e2e --required-only` (build once and test both backends on required targets in the detached session)
 - `just e2e --archive ARCHIVE --tag TAG` (run fresh VMs with an [existing archive and its checksum manifest](../docs/e2e.md#run-the-matrix))
-- `just e2e-artifact ARCHIVE TAG` (select every required target against an existing archive)
-- `just e2e-published [tag]` (test a published release; default latest)
+- `just e2e-artifact ARCHIVE TAG` (test an existing archive with iptables on every required target)
+- `just e2e-published [tag]` (test a published release with iptables; default latest)
 - `just e2e-clean RUN_ID` (clean recorded VMs for one run)
 - `just rustdoc` (workspace documentation with warnings denied)
-- `just update` (install the pinned cooldown tool, update dependencies at least seven days old, and test)
+- `just update` (install the pinned cooldown tool, apply the repository's release-age policy, and run non-E2E tests)
 - `just udeps` (manual nightly-toolchain dependency-usage audit)
 - `just release-notes-check` (required after repository changes and during release validation)
 - `just publish-release X.Y.Z` (complete local preparation, validation, required Incus coverage, upload, verification, and publication)
@@ -55,12 +55,11 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just mutants --shard 1/4`
 
 Use `just update` rather than raw `cargo update`; stable Cargo does not enforce
-the repository's publish-age policy by itself. Dependabot's cooldown does not
-apply to security-update PRs, but those PRs must still meet the repository's
-seven-day rule before adoption unless a narrowly scoped exception has a
-documented reason or an explicit user override. Security urgency alone does
-not grant an automatic exception. See the [dependency release-age
-guide](../docs/dependency-release-age.md) for verification and exception handling.
+the repository's publish-age policy by itself. Updates required to fix an actual
+vulnerability take precedence over the seven-day rule. Document the vulnerability
+and the required versions, limit the bypass to those versions, and verify the fix.
+See the [dependency release-age guide](../docs/dependency-release-age.md) for the
+workflow and exception handling.
 
 ## Performance checks
 
@@ -98,9 +97,10 @@ statistical significance. Keep datasets and machine load comparable. Use
 ### Compare live firewall refreshes
 
 Run the sync comparison as root **inside a dedicated disposable Ubuntu 26.04 KVM guest**
-with nftables 1.1.6, iptables, ipset, iproute2, sudo, and Python 3 installed. Copy the
-benchmark script and two release binaries built with the same toolchain, target, and
-lockfile into the guest. Supply a new output directory and the guest's exact hostname.
+with nftables 1.1.6, iptables, ipset, iproute2, sudo, and Python 3.11 or newer installed. Copy
+[`scripts/perf/benchmark-firewall.py`](perf/benchmark-firewall.py) and two release binaries
+built with the same toolchain, target, and lockfile into the guest. Supply a new output
+directory and the guest's exact hostname.
 
 ```bash
 python3 benchmark-firewall.py --guest kidobo-perf-vm \
@@ -118,8 +118,8 @@ warm fetch. It records a reason when frozen inputs are unavailable or invalid.
 
 The runner measures first population, then six identical and six changed refreshes
 with one warm-up per workload. It rotates the four lanes, verifies kernel address
-coverage outside the timed interval, and captures native check/apply command timings
-in a separate diagnostic run. Copy the output back to `target/perf/<run-id>/` before
+coverage outside the timed interval, and records each native `nft --file`
+invocation in a separate diagnostic run. Copy the output back to `target/perf/<run-id>/` before
 deleting the guest. `report.md` summarizes successful runs; `samples.jsonl`, per-sync logs,
 input hashes, and `environment.json` provide the underlying measurements.
 
@@ -154,7 +154,8 @@ The [E2E scope contract](../docs/e2e.md#scope-and-non-goals) defines the exclude
 
 Packaging reads the validated candidate binary from `CARGO_TARGET_DIR` when
 set, or `target` otherwise. Relative target directories resolve inside the
-candidate worktree; recovery artifacts retain the location below.
+candidate worktree. Recovery artifacts are stored under `target/release-artifacts/`
+in the original checkout regardless of the build directory.
 
 Every publication attempt reruns its validation gates and builds/packages the candidate. The
 publisher checks the validated source tree and artifact hashes again before publishing.

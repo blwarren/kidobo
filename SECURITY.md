@@ -48,7 +48,8 @@ This policy covers vulnerabilities in:
 - Kidobo source code and documented workflows.
 - Official Kidobo release binaries, archives, and checksums.
 - The Kidobo installer and uninstall path.
-- Generated systemd units and Kidobo-managed firewall or ipset behavior.
+- Generated systemd units and the firewall rules and sets Kidobo manages through
+  iptables/ipset or native nftables.
 - Kidobo's use of an upstream dependency, operating-system facility, or remote
   service when that integration creates the vulnerability.
 
@@ -58,8 +59,8 @@ is the cause of the security impact:
 - Vulnerabilities in GitHub or other third-party services.
 - Vulnerabilities in remote-feed operators or the content and availability of
   third-party blocklists.
-- Vulnerabilities in the operating system, `iptables`, `ip6tables`, `ipset`,
-  systemd, or other upstream tools.
+- Vulnerabilities in the operating system, iptables, ipset, nftables, systemd,
+  or other upstream tools.
 - Issues that affect only unsupported older Kidobo releases.
 - Configuration questions, support requests, and ordinary functional defects
   without security impact.
