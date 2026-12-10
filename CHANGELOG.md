@@ -3,19 +3,19 @@
 ## [Unreleased]
 
 
-## [16.0.2] - 2026-12-07
+## [0.16.2] - 2026-12-07
 
 ### Fixed
 
 - `kidobo check` now allows 30 seconds for a native nftables address lookup and explains why membership could not be verified when the lookup fails.
 
-## [16.0.1] - 2026-12-07
+## [0.16.1] - 2026-12-07
 
 ### Fixed
 
 - Native nftables sync can refresh a populated blocklist when a new prefix overlaps an entry from the previous sync.
 
-## [16.0.0] - 2026-12-07
+## [0.16.0] - 2026-12-07
 
 ### Added
 
