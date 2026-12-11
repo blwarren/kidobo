@@ -1083,6 +1083,29 @@ fn installer_rejects_wrong_missing_and_ambiguous_checksums_without_replacement()
 }
 
 #[test]
+fn installer_rejects_partial_checksum_output_without_replacement() {
+    let temp = TempDir::new().expect("tempdir");
+    let install_dir = temp.path().join("bin");
+    let old_binary = install_old_binary(&install_dir);
+    let release_dir =
+        prepare_release_fixture(&temp, "#!/usr/bin/env bash\nprintf 'kidobo 9.8.7\\n'\n");
+    write_executable(
+        &temp.path().join("fake-bin/awk"),
+        "#!/usr/bin/env bash\nset -e\ncat -- SHA256SUMS\nexit 42\n",
+    );
+
+    let output = installer_command(&temp, &release_dir, &install_dir)
+        .output()
+        .expect("run installer");
+
+    assert!(
+        !output.status.success(),
+        "installer accepted a failed checksum extractor"
+    );
+    assert_old_binary_and_no_staging_files(&install_dir, &old_binary);
+}
+
+#[test]
 fn installer_download_failure_preserves_the_existing_binary() {
     let temp = TempDir::new().expect("tempdir");
     let install_dir = temp.path().join("bin");

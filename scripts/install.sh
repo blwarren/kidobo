@@ -338,10 +338,13 @@ validate_scoped_uninstall_directories() {
 }
 
 uninstall_scoped_artifacts() (
-    if [[ "${TARGET_PATH}" != /* ]]; then
-        TARGET_PATH="$(pwd -P)/${TARGET_PATH}"
+    local target_path="${TARGET_PATH}" physical_directory
+    if [[ "${target_path}" != /* ]]; then
+        physical_directory="$(pwd -P)" || return 1
+        target_path="${physical_directory}/${target_path}"
     fi
-    if ! cd -P -- "${KIDOBO_ROOT_OVERRIDE}" || [[ "$(pwd -P)" != "${KIDOBO_ROOT_OVERRIDE}" ]]; then
+    if ! cd -P -- "${KIDOBO_ROOT_OVERRIDE}" || ! physical_directory="$(pwd -P)" \
+        || [[ "${physical_directory}" != "${KIDOBO_ROOT_OVERRIDE}" ]]; then
         echo "uninstall aborted: alternate root could not be pinned; runtime artifacts were preserved" >&2
         return 1
     fi
@@ -354,7 +357,8 @@ uninstall_scoped_artifacts() (
     fi
     local unit_directory_fd=""
     if [[ -d ./systemd/system ]]; then
-        if ! cd -P -- ./systemd/system || [[ "$(pwd -P)" != "${SYSTEMD_DIR}" ]]; then
+        if ! cd -P -- ./systemd/system || ! physical_directory="$(pwd -P)" \
+            || [[ "${physical_directory}" != "${SYSTEMD_DIR}" ]]; then
             echo "uninstall aborted: systemd directory escaped alternate root; runtime artifacts were preserved" >&2
             return 1
         fi
@@ -367,7 +371,7 @@ uninstall_scoped_artifacts() (
     fi
 
     # The child resolves relative state paths from the pinned root, even if its name is replaced.
-    if ! KIDOBO_ROOT=. run_config_aware_flush; then
+    if ! KIDOBO_ROOT=. TARGET_PATH="${target_path}" run_config_aware_flush; then
         echo "uninstall aborted: config-aware flush failed; runtime artifacts were preserved" >&2
         return 1
     fi
@@ -394,7 +398,7 @@ uninstall_scoped_artifacts() (
     remove_path ./cache "cache dir"
     remove_path ./data "data dir"
     remove_path ./config "config dir"
-    remove_path "${TARGET_PATH}" "binary"
+    remove_path "${target_path}" "binary"
 )
 
 run_installed_kidobo() {
@@ -737,16 +741,16 @@ curl -fsSL -o "${workdir}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
 
 (
     cd "${workdir}"
-    mapfile -t expected_lines < <(awk -v archive="${ARCHIVE}" '$2 == archive { print }' SHA256SUMS)
-    if [[ "${#expected_lines[@]}" -eq 0 ]]; then
+    expected_entry="$(awk -v archive="${ARCHIVE}" '$2 == archive { print }' SHA256SUMS)"
+    if [[ -z "${expected_entry}" ]]; then
         echo "checksum entry not found for ${ARCHIVE}" >&2
         exit 1
     fi
-    if [[ "${#expected_lines[@]}" -ne 1 ]]; then
+    if [[ "${expected_entry}" == *$'\n'* ]]; then
         echo "multiple checksum entries found for ${ARCHIVE}" >&2
         exit 1
     fi
-    printf '%s\n' "${expected_lines[0]}" | sha256sum -c -
+    printf '%s\n' "${expected_entry}" | sha256sum -c -
 )
 
 tar -xzf "${workdir}/${ARCHIVE}" -C "${workdir}"

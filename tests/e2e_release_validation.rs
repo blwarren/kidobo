@@ -11,6 +11,16 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 const APPLICATION_PACKAGES: [&str; 4] = ["kidobo", "kidobo-adapters", "kidobo-app", "kidobo-core"];
+const RELEASE_SHELL_SCRIPTS: [&str; 8] = [
+    "scripts/install.sh",
+    "scripts/publish-release.sh",
+    "scripts/package-release.sh",
+    "scripts/verify-release-assets.sh",
+    "scripts/check-release-compat.sh",
+    "scripts/release-validation.sh",
+    "scripts/changelog/format-release-notes.sh",
+    "scripts/changelog/generate.sh",
+];
 
 fn repository() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -31,7 +41,7 @@ impl Fixture {
         let root = TempDir::new().expect("fixture directory");
         let bin = root.path().join("bin");
         fs::create_dir(&bin).expect("fake tool directory");
-        for tool in ["cargo", "rustfmt"] {
+        for tool in ["cargo", "rustfmt", "shellcheck"] {
             executable(
                 &bin.join(tool),
                 r#"#!/bin/bash
@@ -132,6 +142,19 @@ fn invocation<'a>(commands: &'a [Vec<String>], tool: &str, action: &str) -> &'a 
         .expect("expected validation command")
 }
 
+fn assert_release_shellcheck(commands: &[Vec<String>]) {
+    let shellcheck = invocation(commands, "shellcheck", "--norc");
+    assert_eq!(shellcheck.len(), RELEASE_SHELL_SCRIPTS.len() + 3);
+    assert_eq!(shellcheck[2], "--enable=check-extra-masked-returns");
+    assert_eq!(
+        shellcheck[3..]
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        RELEASE_SHELL_SCRIPTS.into()
+    );
+}
+
 struct Inventory {
     tests: BTreeSet<String>,
     roots: BTreeSet<PathBuf>,
@@ -230,7 +253,7 @@ fn scoped_recipes_select_every_application_target_without_e2e() {
     let commands = fixture.commands();
     assert_eq!(
         commands.len(),
-        7,
+        8,
         "unexpected tools or validation actions: {commands:?}"
     );
     for command in &commands {
@@ -240,7 +263,9 @@ fn scoped_recipes_select_every_application_target_without_e2e() {
                 .any(|arg| arg.contains("e2e_") || arg.contains("distro-e2e")),
             "{command:?}"
         );
-        assert!(!has(command, "--all-targets"), "{command:?}");
+        for flag in ["--all-targets", "--tests"] {
+            assert!(!has(command, flag), "{command:?}");
+        }
     }
     let format = invocation(&commands, "rustfmt", "--check");
     assert_eq!(
@@ -272,6 +297,7 @@ fn scoped_recipes_select_every_application_target_without_e2e() {
         }
     }
     let lint = invocation(&commands, "cargo", "clippy");
+    assert!(has(lint, "--locked"));
     assert_eq!(selection(lint, &["--bench"]), inventory.benches);
     assert_eq!(selection(lint, &["--example"]), inventory.examples);
     assert!(lint.ends_with(&["--".into(), "-D".into(), "warnings".into()]));
@@ -288,6 +314,7 @@ fn scoped_recipes_select_every_application_target_without_e2e() {
     }
     assert!(has(invocation(&commands, "cargo", "doc"), "--no-deps"));
     assert_eq!(fixture.text("rustdoc"), "-D warnings\n");
+    assert_release_shellcheck(&commands);
     assert_application_correctness_and_dependencies(&commands);
 }
 
@@ -335,6 +362,7 @@ fn scoped_checks_propagate_each_gate_failure_without_later_work() {
     for (action, failure) in [
         ("ci", "rustfmt"),
         ("ci", "cargo:clippy"),
+        ("ci", "shellcheck"),
         ("ci", "cargo:deny"),
         ("ci", "cargo:audit"),
         ("ci", "cargo:test"),
@@ -361,6 +389,22 @@ fn scoped_checks_propagate_each_gate_failure_without_later_work() {
 }
 
 #[test]
+fn developer_lint_propagates_shellcheck_failure() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command("just")
+        .arg("lint")
+        .env("VALIDATION_FAIL", "shellcheck")
+        .output()
+        .expect("run developer lint with failing ShellCheck");
+    assert!(!output.status.success(), "{output:?}");
+    let commands = fixture.commands();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0][..2], ["cargo", "clippy"]);
+    assert_eq!(commands[1][0], "shellcheck");
+}
+
+#[test]
 fn explicit_e2e_tests_and_other_developer_gates_cover_workspace() {
     let fixture = Fixture::new();
     let output = fixture
@@ -374,13 +418,19 @@ fn explicit_e2e_tests_and_other_developer_gates_cover_workspace() {
         assert!(output.status.success(), "{recipe}: {output:?}");
     }
     let commands = fixture.commands();
-    assert_eq!(commands.len(), 5);
+    assert_eq!(commands.len(), 6);
     for action in ["test", "clippy", "llvm-cov", "doc"] {
         let arguments = invocation(&commands, "cargo", action);
         assert!(has(arguments, "--workspace"));
         assert!(!has(arguments, "--exclude"));
         assert!(!has(arguments, "--test"));
     }
+    let lint = invocation(&commands, "cargo", "clippy");
+    for flag in ["--locked", "--all-targets", "--all-features"] {
+        assert!(has(lint, flag));
+    }
+    assert!(lint.ends_with(&["--".into(), "-D".into(), "warnings".into()]));
+    assert_release_shellcheck(&commands);
     assert_eq!(
         invocation(&commands, "cargo", "fmt"),
         ["cargo", "fmt", "--all", "--check"]

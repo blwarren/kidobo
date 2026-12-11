@@ -10,9 +10,10 @@ update: _install-cooldown && test
 build-release:
     @env CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc cargo build --release --locked --package kidobo --bin kidobo --target x86_64-unknown-linux-musl
 
-# Run clippy with the repository lint policy.
+# Lint the Rust workspace and the installer and release scripts.
 lint:
-    @cargo clippy --workspace --all-targets --all-features -- -D warnings
+    @cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+    @bash ./scripts/lint-shell.sh
 
 # Run non-E2E tests and doctests; add --include-e2e for E2E-system tests.
 [positional-arguments]

@@ -31,8 +31,8 @@ trap 'rm -f "${tmp_file}"' EXIT
     echo
   fi
 
-  mapfile -t release_files < <(find "${release_notes_dir}" -maxdepth 1 -type f -name 'v*.md' | sort -rV)
-  for file in "${release_files[@]}"; do
+  find "${release_notes_dir}" -maxdepth 1 -type f -name 'v*.md' -print0 | sort -zrV |
+  while IFS= read -r -d '' file; do
     file_name="$(basename "${file}" .md)"
     version="${file_name#v}"
     release_date="${release_dates[${file_name}]:-}"

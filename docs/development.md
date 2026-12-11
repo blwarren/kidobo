@@ -17,8 +17,9 @@ it with `RUSTUP_TOOLCHAIN=1.97.1 just test` when changing toolchain compatibilit
 new scripts or documentation. See the [command reference](../scripts/README.md) for prerequisites,
 available recipes, and release recovery.
 
-From the checkout root, enable the repository's Git hooks for this clone, install the pinned
-tools, and run the checks. Tool versions follow the [release-age policy](dependency-release-age.md).
+Install ShellCheck on the development host and make `shellcheck` available on `PATH`.
+The tested version is 0.9.0. From the checkout root, enable the Git hooks, install the
+pinned Cargo tools, and run the checks. Tool versions follow the [release-age policy](dependency-release-age.md).
 
 ```bash
 git config --local core.hooksPath .githooks
@@ -86,10 +87,17 @@ checks does not establish that the aggregate recipe ran.
 
 Every package uses `[lints] workspace = true` to inherit the shared policy in `Cargo.toml`.
 This covers libraries, the binary, integration tests, and benchmarks. The policy forbids unsafe
-code, denies dead code and `clippy::all`, and warns on `clippy::pedantic`; `just lint` denies
-all warnings. It also denies `allow_attributes_without_reason`, `assertions_on_result_states`,
-`cargo_common_metadata`, `wildcard_dependencies`, `collection_is_never_read`, `needless_collect`,
-and `needless_pass_by_ref_mut`.
+code and denies dead code, `clippy::all`, and uses of `dbg!`, `todo!`, and `unimplemented!`.
+`just lint` runs Clippy with the committed lockfile and denies all warnings, including
+`clippy::pedantic`. The workspace also denies `allow_attributes_without_reason`,
+`assertions_on_result_states`, `cargo_common_metadata`, `wildcard_dependencies`,
+`collection_is_never_read`, `needless_collect`, and `needless_pass_by_ref_mut`.
+Use bounded readers for files and HTTP responses. Clippy rejects
+whole-response `bytes()` and `text()` calls on both Reqwest response types.
+
+The same recipe runs ShellCheck on the installer and release scripts, including the changelog
+tools. It enables `check-extra-masked-returns` to catch commands whose output is used after
+their exit status has been lost. Both publication modes run this shell check.
 
 Library roots retain `missing_docs` and conditional production restrictions in
 `cfg_attr(not(test), deny(...))`. Tests and benchmarks may use assertions, `expect`, and diagnostic

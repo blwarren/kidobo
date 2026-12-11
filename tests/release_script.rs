@@ -20,6 +20,45 @@ use tempfile::TempDir;
 const PRERELEASE_VERSION: &str = "0.12.0-rc.1";
 const PRERELEASE_TAG: &str = "v0.12.0-rc.1";
 
+#[test]
+fn failed_release_note_listing_preserves_the_previous_changelog() {
+    let temp = TempDir::new().expect("tempdir");
+    let generator = Path::new("scripts/changelog/generate.sh");
+    let fixture_generator = temp.path().join(generator);
+    fs::create_dir_all(fixture_generator.parent().expect("generator parent")).expect("mkdir");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(generator),
+        &fixture_generator,
+    )
+    .expect("copy generator");
+    let notes = temp.path().join("release-notes");
+    fs::create_dir(&notes).expect("create release notes directory");
+    fs::write(notes.join("v1.2.3.md"), "Release notes\n").expect("write release notes");
+    let changelog = temp.path().join("CHANGELOG.md");
+    let previous = "# Changelog\n\nPrevious content\n";
+    fs::write(&changelog, previous).expect("write previous changelog");
+
+    for tool in ["find", "sort"] {
+        let bin = temp.path().join(tool);
+        write_executable(
+            &bin.join(tool),
+            &format!(
+                "#!/usr/bin/env bash\nset -e\ncommand -p {tool} \"$@\"\necho 'injected {tool} failure' >&2\nexit 42\n"
+            ),
+        );
+        let output = Command::new("bash")
+            .arg(&fixture_generator)
+            .env("PATH", path_with_prefix(&bin))
+            .output()
+            .expect("run changelog generator");
+        assert!(!output.status.success(), "changelog accepted failed {tool}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&format!("injected {tool} failure"))
+        );
+        assert_eq!(read_to_string_with_limit(&changelog, 1024), previous);
+    }
+}
+
 fn compatibility_script_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/check-release-compat.sh")
 }
@@ -415,6 +454,61 @@ fn publisher_rejects_a_dirty_worktree_before_switching_or_fetching() {
     let log = read_to_string_with_limit(&fixture.git_log, FIXTURE_LOG_READ_LIMIT);
     assert!(!log.contains("switch main"));
     assert!(!log.contains("fetch --quiet"));
+}
+
+#[test]
+fn publisher_stops_and_cleans_up_when_git_cannot_check_release_state() {
+    for query in [
+        "initial-status",
+        "remote-tag",
+        "candidate-untracked",
+        "confirmed-candidate-untracked",
+        "final-status",
+    ] {
+        let fixture = ReleaseFixture::new();
+        fixture.git_success(&["switch", "-c", "feature"], "create feature branch");
+        let original_head = fixture.head();
+        let mut publisher = fixture.publisher_command();
+        publisher.env("KIDOBO_TEST_FAIL_GIT_QUERY", query).env(
+            "KIDOBO_TEST_READY_MARKER",
+            fixture.temp.path().join("candidate-ready"),
+        );
+
+        let output = run_with_confirmation(&mut publisher, "y\n");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("injected Git query failure: {query}")),
+            "{query} did not run: {stderr}"
+        );
+        assert!(!output.status.success(), "{query} failure was ignored");
+        assert_eq!(fixture.branch(), "feature", "{query}");
+        assert_eq!(fixture.head(), original_head, "{query}");
+        assert!(!fixture.tag_exists(), "{query}");
+        assert!(!fixture.remote_tag_exists(RELEASE_TAG), "{query}");
+        assert!(!fixture.artifact_root(RELEASE_TAG).exists(), "{query}");
+
+        let remote_main = run_git_at(&fixture.remote, &["rev-parse", "refs/heads/main"]);
+        assert_success(&remote_main, "read fixture origin main");
+        assert_eq!(
+            String::from_utf8_lossy(&remote_main.stdout).trim(),
+            original_head,
+            "{query}"
+        );
+        let worktrees = fixture.git(&["worktree", "list", "--porcelain"]);
+        assert_success(&worktrees, "list worktrees after failure");
+        assert_eq!(
+            String::from_utf8_lossy(&worktrees.stdout)
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1,
+            "{query} leaked a candidate worktree"
+        );
+        let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
+        assert!(!events.contains(" push --atomic "), "{query}");
+        assert!(!events.contains("gh release create "), "{query}");
+    }
 }
 
 #[test]

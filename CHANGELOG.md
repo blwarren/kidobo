@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The installer preserves the installed binary if reading the release checksum fails after returning a matching entry.
 
 ## [0.16.4] - 2026-12-10
 

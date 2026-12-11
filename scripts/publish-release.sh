@@ -55,7 +55,7 @@ if [[ "${skip_e2e}" == true ]]; then
     matrix_result="SKIPPED (--skip-e2e)"
     echo "[release] E2E validation skipped (--skip-e2e): harness checks, image operations, and VM matrix"
 fi
-required_commands=(gh cargo cat cmp date docker git grep install just mkdir mktemp musl-gcc readelf rm rustup sed sha256sum sort tar uname)
+required_commands=(gh cargo cat cmp date docker git grep install just mkdir mktemp musl-gcc readelf rm rustup sed sha256sum shellcheck sort tar uname)
 if [[ "${skip_e2e}" == false ]]; then
     required_commands+=(incus)
 fi
@@ -70,7 +70,9 @@ if [[ "${skip_e2e}" == false ]] \
     echo "Incus agent CD-ROM requires host genisoimage or mkisofs" >&2
     exit 1
 fi
-if [[ "$(uname -s)" != "Linux" || "$(uname -m)" != "x86_64" ]]; then
+host_os="$(uname -s)"
+host_arch="$(uname -m)"
+if [[ "${host_os}" != "Linux" || "${host_arch}" != "x86_64" ]]; then
     echo "publish-release requires a Linux x86_64 host" >&2
     exit 1
 fi
@@ -124,6 +126,8 @@ if [[ ! "${release_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     is_prerelease=true
 fi
 
+# The operator's shell expands the printed commands during recovery.
+# shellcheck disable=SC2016
 print_recovery() {
     echo >&2
     echo "Git refs for ${release_tag} were pushed, but its GitHub release was not confirmed published." >&2
@@ -189,7 +193,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ -n "$(git status --porcelain)" ]]; then
+worktree_status="$(git status --porcelain)"
+if [[ -n "${worktree_status}" ]]; then
     echo "publish-release requires a clean worktree" >&2
     exit 1
 fi
@@ -256,7 +261,8 @@ if ! mkdir -- "${artifact_root}"; then
     exit 1
 fi
 artifacts_created=true
-if [[ "$(git branch --show-current)" != "main" ]]; then
+current_branch="$(git branch --show-current)"
+if [[ "${current_branch}" != "main" ]]; then
     echo "[release] switching to main"
     git switch main
     switched_to_main=true
@@ -264,7 +270,8 @@ fi
 
 echo "[release] refreshing origin/main and tags"
 git fetch --quiet origin main --tags
-if [[ "$(git rev-parse HEAD)" != "${base_commit}" ]]; then
+current_head="$(git rev-parse HEAD)"
+if [[ "${current_head}" != "${base_commit}" ]]; then
     echo "local main changed during release version checks; retry publication" >&2
     exit 1
 fi
@@ -277,7 +284,8 @@ if git rev-parse --verify --quiet "refs/tags/${release_tag}" >/dev/null; then
     echo "local tag already exists: ${release_tag}" >&2
     exit 1
 fi
-if [[ -n "$(git ls-remote --tags origin "refs/tags/${release_tag}")" ]]; then
+remote_tag="$(git ls-remote --tags origin "refs/tags/${release_tag}")"
+if [[ -n "${remote_tag}" ]]; then
     echo "remote tag already exists: ${release_tag}" >&2
     exit 1
 fi
@@ -359,7 +367,9 @@ fi
 just exercise-release
 just release-compat
 git diff --check --cached
-if [[ "$(git write-tree)" != "${validated_tree}" ]] || ! git diff --quiet || [[ -n "$(git ls-files --others --exclude-standard)" ]]; then
+current_tree="$(git write-tree)"
+untracked_files="$(git ls-files --others --exclude-standard)"
+if [[ "${current_tree}" != "${validated_tree}" || -n "${untracked_files}" ]] || ! git diff --quiet; then
     echo "validation produced uncommitted changes outside the staged release update" >&2
     git status --short >&2
     exit 1
@@ -370,16 +380,14 @@ echo "[release] packaging locally built artifacts"
 install -m 0644 "${release_notes_path}" "${release_notes_copy}"
 
 # Keep the packaged archive and checksum manifest unchanged through validation.
-archive_digest="$(sha256sum "${archive_path}")"
-checksums_digest="$(sha256sum "${checksums_path}")"
+artifact_digests="$(sha256sum "${archive_path}" "${checksums_path}")"
 release_notes_digest="$(sha256sum "${release_notes_copy}")"
 if [[ "${skip_e2e}" == false ]]; then
     echo "[release] running required distro lifecycle matrix"
     KIDOBO_E2E_RESULTS_DIR="${repo_root}/target/e2e" just e2e-artifact "${archive_path}" "${release_tag}"
     matrix_result="PASSED (required targets; advisory coverage separate)"
 fi
-if [[ "$(sha256sum "${archive_path}")" != "${archive_digest}" \
-    || "$(sha256sum "${checksums_path}")" != "${checksums_digest}" ]]; then
+if ! sha256sum --check --status <<< "${artifact_digests}"; then
     echo "release artifacts changed during distro validation" >&2
     exit 1
 fi
@@ -405,11 +413,11 @@ if [[ ! "${confirmation}" =~ ^[Yy]$ ]]; then
     exit 0
 fi
 
-if [[ "$(git write-tree)" != "${validated_tree}" \
-    || "$(sha256sum "${archive_path}")" != "${archive_digest}" \
-    || "$(sha256sum "${checksums_path}")" != "${checksums_digest}" \
-    || "$(sha256sum "${release_notes_copy}")" != "${release_notes_digest}" ]] \
-    || ! git diff --quiet || [[ -n "$(git ls-files --others --exclude-standard)" ]]; then
+current_tree="$(git write-tree)"
+untracked_files="$(git ls-files --others --exclude-standard)"
+if [[ "${current_tree}" != "${validated_tree}" || -n "${untracked_files}" ]] || ! git diff --quiet \
+    || ! sha256sum --check --status <<< "${artifact_digests}" \
+    || ! sha256sum --check --status <<< "${release_notes_digest}"; then
     echo "validated candidate changed before publication; start a fresh candidate" >&2
     exit 1
 fi
@@ -419,22 +427,25 @@ git -c core.hooksPath=/dev/null commit -m "Prepare ${release_tag} release"
 release_commit="$(git rev-parse HEAD)"
 git tag -a "${release_tag}" -m "Release ${release_tag}"
 captured_tag="$(git rev-parse --verify "refs/tags/${release_tag}^{tag}")"
-if [[ "$(git rev-parse "${captured_tag}^{commit}")" != "${release_commit}" ]]; then
+tag_commit="$(git rev-parse "${captured_tag}^{commit}")"
+if [[ "${tag_commit}" != "${release_commit}" ]]; then
     echo "local tag target changed before publication; preserving the tag" >&2
     exit 1
 fi
 tag_object="${captured_tag}"
 
-if [[ "$(git -C "${repo_root}" branch --show-current)" != "main" ]] \
-    || [[ "$(git -C "${repo_root}" rev-parse HEAD)" != "${base_commit}" ]] \
-    || [[ -n "$(git -C "${repo_root}" status --porcelain)" ]]; then
+current_branch="$(git -C "${repo_root}" branch --show-current)"
+current_head="$(git -C "${repo_root}" rev-parse HEAD)"
+worktree_status="$(git -C "${repo_root}" status --porcelain)"
+if [[ "${current_branch}" != "main" || "${current_head}" != "${base_commit}" || -n "${worktree_status}" ]]; then
     echo "the original main worktree changed during validation; publication cancelled" >&2
     exit 1
 fi
 
 echo "[release] confirming origin/main has not changed"
 git fetch --quiet origin main
-if [[ "$(git rev-parse refs/remotes/origin/main)" != "${remote_main}" ]]; then
+current_remote_main="$(git rev-parse refs/remotes/origin/main)"
+if [[ "${current_remote_main}" != "${remote_main}" ]]; then
     echo "origin/main changed during release validation; publication cancelled" >&2
     exit 1
 fi

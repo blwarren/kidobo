@@ -48,8 +48,11 @@ allow_attributes_without_reason = "deny"
 assertions_on_result_states = "deny"
 cargo_common_metadata = "deny"
 collection_is_never_read = "deny"
+dbg_macro = "deny"
 needless_collect = "deny"
 needless_pass_by_ref_mut = "deny"
+todo = "deny"
+unimplemented = "deny"
 wildcard_dependencies = "deny"
 
 [package]

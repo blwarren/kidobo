@@ -40,6 +40,7 @@ case "$action" in
         rustfmt --check --edition 2024 "${format_roots[@]}"
         cargo clippy --locked "${packages[@]}" --all-features --lib --bins \
             "${tests[@]}" "${extras[@]}" -- -D warnings
+        bash ./scripts/lint-shell.sh
         just deny
         just audit
         just test-app

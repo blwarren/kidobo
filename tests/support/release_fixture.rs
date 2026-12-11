@@ -108,7 +108,7 @@ impl CommandFixture {
         let fake_bin = temp.path().join("fake-bin");
         let event_log = temp.path().join("events.log");
         fs::create_dir_all(repo.join("scripts")).expect("create recipe directory");
-        for tool in ["git", "cargo", "gh"] {
+        for tool in ["git", "cargo", "gh", "shellcheck"] {
             write_executable(
                 &fake_bin.join(tool),
                 "#!/bin/bash\nprintf 'unexpected tool: %s\\n' \"$0\" >> \"$KIDOBO_TEST_EVENT_LOG\"\nexit 99\n",
@@ -245,6 +245,25 @@ impl ReleaseFixture {
 set -euo pipefail
 printf '%s\n' "$*" >> "${KIDOBO_TEST_GIT_LOG}"
 printf 'git %s\n' "$*" >> "${KIDOBO_TEST_EVENT_LOG}"
+if [[ -n "${KIDOBO_TEST_FAIL_GIT_QUERY:-}" ]]; then
+  query=
+  case "$*" in
+    'status --porcelain') query=initial-status ;;
+    'ls-remote --tags origin refs/tags/'*) query=remote-tag ;;
+    'ls-files --others --exclude-standard')
+      if [[ -e "${KIDOBO_TEST_READY_MARKER:-}" ]]; then
+        query=confirmed-candidate-untracked
+      else
+        query=candidate-untracked
+      fi
+      ;;
+    "-C ${KIDOBO_TEST_REPO_ROOT} status --porcelain") query=final-status ;;
+  esac
+  if [[ "$query" == "${KIDOBO_TEST_FAIL_GIT_QUERY}" ]]; then
+    printf 'injected Git query failure: %s\n' "$query" >&2
+    exit 73
+  fi
+fi
 if [[ -n "${KIDOBO_TEST_READY_MARKER:-}" && "$*" == '--no-pager diff --cached' ]]; then
   : > "${KIDOBO_TEST_READY_MARKER}"
 fi
@@ -285,7 +304,7 @@ fi
 exit 0
 "#,
         );
-        for command in ["docker", "musl-gcc", "readelf"] {
+        for command in ["docker", "musl-gcc", "readelf", "shellcheck"] {
             write_executable(
                 &fake_bin.join(command),
                 "#!/usr/bin/env bash\nset -euo pipefail\nexit 0\n",

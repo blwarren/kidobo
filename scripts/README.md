@@ -29,6 +29,7 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just test-app` (core, application, adapter, and CLI correctness tests; excludes installation and repository tooling)
 - `just test` (non-E2E workspace tests, including documentation, installer, and repository tooling tests)
 - `just test --include-e2e` (complete workspace tests, including E2E-system units and local fixtures; no VM matrix)
+- `just lint` (locked workspace Clippy and ShellCheck for the installer and release scripts)
 - `just check` (rewrite formatting, run non-E2E workspace tests, and lint the full workspace)
 - `just ci` (local formatting, lint, dependency-policy, audit, and application correctness test gate)
 - `just coverage` (release-only 90% minimum for stable region, function, and line metrics)
@@ -135,7 +136,7 @@ must match that version. Request the next patch, minor, or major version. For ex
 `0.16.0`, or `1.0.0`. Each can carry a prerelease suffix such as `-rc.1`. To continue a
 prerelease on the same version, advance its suffix or remove it for the stable release.
 The publisher installs the pinned deny, audit, and coverage tools before validation.
-Publication requires a Linux x86_64 host. Release builds require `musl-gcc` and the pinned
+Publication requires a Linux x86_64 host with ShellCheck on `PATH`. Release builds require `musl-gcc` and the pinned
 `x86_64-unknown-linux-musl` Rust target. The compatibility gate additionally
 requires `readelf` and Docker access; it runs only offline Kidobo commands in
 the containers and never invokes firewall or systemd operations.
