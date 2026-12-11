@@ -25,11 +25,14 @@ just update
 ```
 
 This installs the pinned `cargo-cooldown` tool, updates dependencies using
-[cooldown.toml](../cooldown.toml), and then runs the non-E2E workspace tests. Run
+[cooldown.toml](../cooldown.toml), checks [dependency policy and notices](development.md#dependency-licenses)
+with `just deny`, then runs the non-E2E workspace tests. Run
 `just test --include-e2e` as well when an update affects the E2E system. The
 configuration sets a seven-day minimum registry publish age, denies incompatible
 publish ages, and uses the existing lockfile as the version floor. Inspect the
-resulting manifest and lockfile diff before accepting an update.
+resulting manifest and lockfile diff before accepting an update. Check registry
+timestamps for newly locked optional packages too. The updater can miss versions
+outside the active dependency graph.
 
 [Dependabot configuration](../.github/dependabot.yml) applies a seven-day cooldown
 to version-update PRs. GitHub's [cooldown option](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference#cooldown)

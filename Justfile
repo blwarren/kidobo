@@ -2,8 +2,8 @@
 default:
     @just --list
 
-# Update dependencies after the publish-age cooldown, then run the test suite.
-update: _install-cooldown && test
+# Apply the publish-age cooldown and check dependency policy before testing.
+update: _install-cooldown && deny test
     @cargo cooldown update --verbose
 
 # Build the release binary.
@@ -43,9 +43,15 @@ test-fast:
 commit-check:
     @./scripts/check-commit.sh
 
-# Run cargo-deny policy checks.
+# Check workspace dependencies, reviewed AWS-LC licenses and release notices.
 deny:
-    @cargo deny check advisories bans licenses sources
+    @cargo deny --locked --workspace check advisories bans licenses sources
+    @python3 scripts/licenses.py
+
+# Refresh release notices for review without approving AWS-LC license changes.
+licenses-refresh:
+    @cargo deny --locked --workspace check licenses
+    @python3 scripts/licenses.py --refresh
 
 # Run cargo-audit.
 audit:

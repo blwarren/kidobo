@@ -27,7 +27,7 @@ cmp -- "${retained_checksums}" "${download_directory}/SHA256SUMS"
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "${scratch}"' EXIT
 printf '%s\n' "${archive_root}/" "${archive_root}/LICENSE" \
-    "${archive_root}/README.md" "${archive_root}/kidobo" \
+    "${archive_root}/README.md" "${archive_root}/THIRD-PARTY-NOTICES.txt" "${archive_root}/kidobo" \
     | LC_ALL=C sort > "${scratch}/expected-listing"
 tar -tzf "${archive}" | LC_ALL=C sort > "${scratch}/actual-listing"
 if ! cmp "${scratch}/expected-listing" "${scratch}/actual-listing"; then
@@ -36,6 +36,15 @@ if ! cmp "${scratch}/expected-listing" "${scratch}/actual-listing"; then
 fi
 
 tar -C "${scratch}" -xzf "${archive}"
+# Recovery can run outside the checkout that owns the release tag.
+script_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+git -C "${script_dir}/.." show "refs/tags/${tag}:THIRD-PARTY-NOTICES.txt" > "${scratch}/expected-notices"
+notices="${scratch}/${archive_root}/THIRD-PARTY-NOTICES.txt"
+if [[ ! -f "${notices}" || -L "${notices}" || ! -s "${notices}" ]] ||
+    ! cmp -- "${scratch}/expected-notices" "${notices}"; then
+    echo 'downloaded third-party notices differ from the release tag' >&2
+    exit 1
+fi
 binary="${scratch}/${archive_root}/kidobo"
 if [[ ! -x "${binary}" ]]; then
     echo 'downloaded release binary is not executable' >&2

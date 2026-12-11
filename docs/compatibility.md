@@ -178,7 +178,8 @@ cache metadata. Public URLs and other printable text retain their spelling.
 ## Published artifact
 
 The release archive `kidobo-vX.Y.Z-linux-x86_64.tar.gz` contains a static
-`x86_64-unknown-linux-musl` executable. The compatibility check runs
+`x86_64-unknown-linux-musl` executable, README, Kidobo's MIT license and
+[`THIRD-PARTY-NOTICES.txt`](../THIRD-PARTY-NOTICES.txt). The compatibility check runs
 `--version`, `--help`, and an offline lookup on Debian 11 and Alpine 3.22.
 See [lifecycle coverage](e2e.md#coverage-and-outcomes) for distributions used
 to test firewall enforcement, systemd, upgrades, and uninstall.

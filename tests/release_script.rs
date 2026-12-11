@@ -748,6 +748,7 @@ fn publisher_atomically_pushes_then_verifies_and_publishes_local_artifacts() {
             format!("kidobo-{RELEASE_TAG}-linux-x86_64/"),
             format!("kidobo-{RELEASE_TAG}-linux-x86_64/LICENSE"),
             format!("kidobo-{RELEASE_TAG}-linux-x86_64/README.md"),
+            format!("kidobo-{RELEASE_TAG}-linux-x86_64/THIRD-PARTY-NOTICES.txt"),
             format!("kidobo-{RELEASE_TAG}-linux-x86_64/kidobo"),
         ]
     );
@@ -894,6 +895,25 @@ fn publisher_retains_recovery_state_after_post_push_failures() {
 }
 
 #[test]
+fn stale_notices_stop_packaging_before_publication() {
+    let fixture = ReleaseFixture::new();
+    let output = run_with_confirmation(
+        fixture
+            .publisher_command()
+            .env("KIDOBO_TEST_FAIL_LICENSES", "1"),
+        "y\n",
+    );
+    assert_eq!(output.status.code(), Some(43), "{output:?}");
+    assert!(
+        !fixture
+            .artifact_root(RELEASE_TAG)
+            .join("SHA256SUMS")
+            .exists()
+    );
+    assert!(!fixture.gh_release_dir.join("draft").exists());
+}
+
+#[test]
 fn printed_recovery_checks_archive_contents_before_publishing() {
     let fixture = ReleaseFixture::new();
     let output = run_with_confirmation(
@@ -911,7 +931,7 @@ fn printed_recovery_checks_archive_contents_before_publishing() {
     let publisher = fixture.publisher_command();
     command
         .args(["-c", recovery])
-        .current_dir(&fixture.repo)
+        .current_dir(&fixture.fake_bin)
         .envs(
             publisher
                 .get_envs()
@@ -933,40 +953,49 @@ fn printed_recovery_checks_archive_contents_before_publishing() {
             .expect("extract fixture archive"),
         "extract fixture archive",
     );
-    fs::write(
-        scratch.path().join(&archive_root).join("extra"),
-        "extra entry\n",
-    )
-    .expect("add extra archive entry");
-    assert_success(
-        &Command::new("tar")
-            .arg("-czf")
-            .arg(&archive)
-            .arg(&archive_root)
-            .current_dir(scratch.path())
-            .output()
-            .expect("rebuild fixture archive"),
-        "rebuild fixture archive",
-    );
-    let checksum = Command::new("sha256sum")
-        .arg(&archive_name)
-        .current_dir(assets)
-        .output()
-        .expect("hash fixture archive");
-    assert_success(&checksum, "hash fixture archive");
     let retained = fixture.artifact_root(RELEASE_TAG);
     let retained_checksums = retained.join("SHA256SUMS");
-    fs::write(assets.join("SHA256SUMS"), &checksum.stdout).expect("write draft checksums");
-    fs::write(&retained_checksums, &checksum.stdout).expect("write retained checksums");
+    // Match both checksums to the modified archive to isolate the content checks.
+    let verify_rejection = |command: &mut Command, error: &str| {
+        assert_success(
+            &Command::new("tar")
+                .arg("-czf")
+                .arg(&archive)
+                .arg(&archive_root)
+                .current_dir(scratch.path())
+                .output()
+                .expect("rebuild fixture archive"),
+            "rebuild fixture archive",
+        );
+        let checksum = Command::new("sha256sum")
+            .arg(&archive_name)
+            .current_dir(assets)
+            .output()
+            .expect("hash fixture archive");
+        assert_success(&checksum, "hash fixture archive");
+        fs::write(assets.join("SHA256SUMS"), &checksum.stdout).expect("write draft checksums");
+        fs::write(&retained_checksums, &checksum.stdout).expect("write retained checksums");
 
-    let failed = command
-        .output()
-        .expect("run printed recovery against extra entry");
-    assert_eq!(failed.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("unexpected contents"));
-    assert!(assets.join("draft").exists());
-    let gh_log = read_to_string_with_limit(&fixture.gh_log, FIXTURE_LOG_READ_LIMIT);
-    assert!(!gh_log.lines().any(|line| line.starts_with("release edit ")));
+        let failed = command.output().expect("run printed recovery");
+        assert_eq!(failed.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains(error),
+            "{failed:?}"
+        );
+        assert!(assets.join("draft").exists());
+        let gh_log = read_to_string_with_limit(&fixture.gh_log, FIXTURE_LOG_READ_LIMIT);
+        assert!(!gh_log.lines().any(|line| line.starts_with("release edit ")));
+    };
+
+    let root = scratch.path().join(&archive_root);
+    let notices = root.join("THIRD-PARTY-NOTICES.txt");
+    fs::write(&notices, "altered\n").expect("tamper with notices");
+    verify_rejection(&mut command, "third-party notices differ");
+    fs::remove_file(&notices).expect("omit notices");
+    verify_rejection(&mut command, "unexpected contents");
+    fs::write(&notices, "fixture notices\n").expect("restore notices");
+    fs::write(root.join("extra"), "extra entry\n").expect("add extra archive entry");
+    verify_rejection(&mut command, "unexpected contents");
 
     fs::copy(retained.join(&archive_name), archive).expect("restore fixture archive");
     fs::write(assets.join("SHA256SUMS"), &original_checksums).expect("restore draft checksums");

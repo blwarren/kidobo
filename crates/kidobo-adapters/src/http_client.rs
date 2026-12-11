@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{
@@ -26,7 +25,6 @@ pub const DEFAULT_HTTP_REQUEST_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration =
     Duration::from_secs(DEFAULT_HTTP_REQUEST_TIMEOUT_SECS);
 const MAX_HTTP_REDIRECTS: usize = 10;
-static RUSTLS_PROVIDER_INIT: Once = Once::new();
 
 /// One bounded conditional HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +115,6 @@ impl ReqwestHttpClient {
     }
 
     fn new_with_timeout(user_agent: impl Into<String>, request_timeout: Duration) -> Self {
-        ensure_rustls_provider_installed();
         let client = reqwest::blocking::Client::builder()
             .redirect(redirect::Policy::none())
             .build()
@@ -136,12 +133,6 @@ fn has_same_http_origin(initial_url: &Url, redirect_url: &Url) -> bool {
     matches!(initial_url.scheme(), "http" | "https")
         && matches!(redirect_url.scheme(), "http" | "https")
         && initial_url.origin() == redirect_url.origin()
-}
-
-fn ensure_rustls_provider_installed() {
-    RUSTLS_PROVIDER_INIT.call_once(|| {
-        let _install_result = rustls::crypto::ring::default_provider().install_default();
-    });
 }
 
 impl HttpClient for ReqwestHttpClient {

@@ -17,8 +17,9 @@ it with `RUSTUP_TOOLCHAIN=1.97.1 just test` when changing toolchain compatibilit
 new scripts or documentation. See the [command reference](../scripts/README.md) for prerequisites,
 available recipes, and release recovery.
 
-Install ShellCheck on the development host and make `shellcheck` available on `PATH`.
-The tested version is 0.9.0. From the checkout root, enable the Git hooks, install the
+Install a C compiler for bundled AWS-LC and Python 3.11 or later for the
+[license checks](#dependency-licenses). Make `python3` and ShellCheck (tested with 0.9.0)
+available on `PATH`. From the checkout root, enable the Git hooks, install the
 pinned Cargo tools, and run the checks. Tool versions follow the [release-age policy](dependency-release-age.md).
 
 ```bash
@@ -104,6 +105,58 @@ Library roots retain `missing_docs` and conditional production restrictions in
 output. Use function-local lint expectations with a reason (`#[expect(lint, reason = "...")]`)
 so obsolete exceptions produce warnings. A cohesive scenario or embedded shell fixture can justify
 a length exception; avoid extracting helpers solely to meet a line limit.
+
+## Dependency licenses
+
+`just deny` checks the locked workspace, including all features, build dependencies and
+dev dependencies, for x86-64 and AArch64 Linux with GNU libc and musl. This includes
+`kidobo-e2e` even when publication skips the VM matrix. Dependencies used only on
+other platforms, such as WebAssembly, are outside this check.
+
+[Cargo-deny](https://embarkstudios.github.io/cargo-deny/checks/licenses/index.html)
+uses the six licenses in [deny.toml](../deny.toml). An SPDX `OR` needs one allowed choice.
+An `AND` requires every component. Keep the allowlist unchanged during updates.
+Local exception files, including those in parent directories, private crate exclusions
+and inline license overrides block validation.
+
+### AWS-LC review
+
+[Cargo configuration](../.cargo/config.toml) selects bundled AWS-LC on all four targets.
+Unset `AWS_LC_SYS_SYSTEM_DIR` and target-specific variants if the build reports a conflict.
+Review the actual crate contents because SPDX metadata can omit bundled terms.
+
+- [AWS-LC's relicensing change](https://github.com/aws/aws-lc/pull/3091) and the
+  [bundled revision's license](https://github.com/aws/aws-lc/blob/cd481c207e38f06aeb5766f4a1cdfce10a4c0af8/LICENSE)
+  identify OpenSSL-derived code, including files with SSLeay copyright, as Apache-2.0.
+  Preserve the attribution. Reject a return to the legacy OpenSSL or SSLeay terms.
+- Use BSD-3-Clause for Jitter Entropy and Apache-2.0 where offered for s2n-bignum.
+  Accept only the documented public-domain CC0 contributions to Keccak and AES in this
+  bundle. Neither CC0 nor MIT-0 is a general Cargo allowance.
+
+### Reviewing updates
+
+1. Follow the [release-age policy](dependency-release-age.md). If `just update` stops
+   at `just deny`, review the proposed lockfile before continuing. Identify the exact
+   crate directories from `cargo metadata --locked --format-version 1` and compare
+   upstream source, notices and copyright headers, including bundled native code.
+2. For added, changed or removed AWS-LC license or notice files, stop until the terms have
+   been explicitly reviewed. Verify each affected file with `sha256sum` and manually update
+   [licenses/aws-lc.toml](../licenses/aws-lc.toml) only after approval.
+3. Run `just licenses-refresh` and review the diff of
+   [THIRD-PARTY-NOTICES.txt](../THIRD-PARTY-NOTICES.txt). The recipe cannot approve new
+   AWS-LC hashes. Resolve missing or ambiguous texts before proceeding. Check in the reviewed
+   notices alongside the dependency changes. Rerun `just deny`, `just test` and `just ci`.
+
+The release inventory follows the binary's normal Cargo dependencies for
+`x86_64-unknown-linux-musl`, excluding build tools, proc macros and dev dependencies.
+It preserves additional attributions such as the Unicode data in `regex-syntax`.
+Review [runtime notices](../licenses/runtime.txt) when changing the pinned toolchain,
+target or linker. These cover the Rust sysroot, musl, LLVM libunwind and
+[compiler-rt startup objects](https://github.com/llvm/llvm-project/blob/main/compiler-rt/lib/builtins/crtbegin.c).
+File discovery and hashes cannot detect every condition embedded in source code.
+
+Run `pytest -q scripts/test_licenses.py` when changing this policy or the notice generator.
+Only these tests require pytest. Normal checks use the Python standard library.
 
 ## Safety-critical regressions
 

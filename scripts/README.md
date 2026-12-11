@@ -13,6 +13,7 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `cooldown.toml`: fail-closed seven-day minimum publish age for dependency updates.
 - `scripts/install.sh`: public install/uninstall flow used by operators.
 - `scripts/test.sh`: non-E2E test selection, with `--include-e2e` for the full workspace suite.
+- `scripts/licenses.py` verifies the AWS-LC bundle and reproduces release notices.
 - `scripts/publish-release.sh`: guarded, transactional release preparation and publication.
 - `scripts/release-validation.sh`: internal application-only CI, coverage, and rustdoc selection
   for the publisher's `--skip-e2e` path.
@@ -47,7 +48,9 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just e2e-published [tag]` (test a published release with iptables; default latest)
 - `just e2e-clean RUN_ID` (clean recorded VMs for one run)
 - `just rustdoc` (workspace documentation with warnings denied)
-- `just update` (install the pinned cooldown tool, apply the repository's release-age policy, and run non-E2E tests)
+- `just update` (apply the pinned cooldown tool, run `just deny`, then run non-E2E tests)
+- `just deny` (check advisories, bans, licenses, sources, AWS-LC and release notices)
+- `just licenses-refresh` (regenerate [third-party notices for review](../docs/development.md#dependency-licenses))
 - `just udeps` (manual nightly-toolchain dependency-usage audit)
 - `just release-notes-check` (required after repository changes and during release validation)
 - `just publish-release X.Y.Z` (complete local preparation, validation, required Incus coverage, upload, verification, and publication)
@@ -136,7 +139,8 @@ must match that version. Request the next patch, minor, or major version. For ex
 `0.16.0`, or `1.0.0`. Each can carry a prerelease suffix such as `-rc.1`. To continue a
 prerelease on the same version, advance its suffix or remove it for the stable release.
 The publisher installs the pinned deny, audit, and coverage tools before validation.
-Publication requires a Linux x86_64 host with ShellCheck on `PATH`. Release builds require `musl-gcc` and the pinned
+Publication requires a Linux x86_64 host with ShellCheck and Python 3.11+ on `PATH`.
+Release builds require `musl-gcc` and the pinned
 `x86_64-unknown-linux-musl` Rust target. The compatibility gate additionally
 requires `readelf` and Docker access; it runs only offline Kidobo commands in
 the containers and never invokes firewall or systemd operations.
@@ -155,7 +159,9 @@ The [E2E scope contract](../docs/e2e.md#scope-and-non-goals) defines the exclude
 
 Packaging reads the validated candidate binary from `CARGO_TARGET_DIR` when
 set, or `target` otherwise. Relative target directories resolve inside the
-candidate worktree. Recovery artifacts are stored under `target/release-artifacts/`
+candidate worktree. Packaging checks the reviewed notices before including them in the
+archive. Draft verification compares those bytes with the release tag, including on recovery.
+Recovery artifacts are stored under `target/release-artifacts/`
 in the original checkout regardless of the build directory.
 
 Every publication attempt reruns its validation gates and builds/packages the candidate. The

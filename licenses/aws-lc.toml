@@ -1,0 +1,9 @@
+# Review the upstream terms and bundled components before changing these SHA-256s.
+# See docs/development.md#dependency-licenses. Never regenerate this on update.
+[aws-lc-rs]
+LICENSE = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7"
+
+[aws-lc-sys]
+LICENSE = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
+"aws-lc/LICENSE" = "977c541bd25ffe36975dde25c028c0cd15ddf3d08243983b58e8a6a3d9447523"
+"aws-lc/third_party/fiat/LICENSE" = "43e358d7b6eb109d0f51f7b3a090fd82607965767c25fadee39e922475de2061"

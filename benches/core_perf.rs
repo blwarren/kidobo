@@ -366,8 +366,6 @@ fn fetch_remote_cache_from_config(root: &Path, config: &Config) {
     }
 
     let timeout = Duration::from_secs(u64::from(config.remote.timeout_secs.get()));
-    // The standalone benchmark builds its own client with rustls-no-provider.
-    let _install_result = rustls::crypto::ring::default_provider().install_default();
     let client = match reqwest::blocking::Client::builder()
         .timeout(timeout)
         .build()

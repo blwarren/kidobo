@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- HTTPS downloads now support hybrid post-quantum key exchange with compatible servers through AWS-LC. Existing TLS 1.2 servers remain supported.
+- Release archives now include `THIRD-PARTY-NOTICES.txt` alongside Kidobo's MIT license.
+
 ### Fixed
 
 - The installer preserves the installed binary if reading the release checksum fails after returning a matching entry.

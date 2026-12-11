@@ -28,12 +28,13 @@ if [[ "${dynamic}" == *NEEDED* ]]; then
     exit 1
 fi
 root="kidobo-${tag}-linux-x86_64"
+python3 scripts/licenses.py
 staging="$(mktemp -d)"
 trap 'rm -rf "${staging}"' EXIT
 mkdir -p "${staging}/${root}" "${output}"
 install -m 0755 "${binary}" "${staging}/${root}/kidobo"
-install -m 0644 README.md LICENSE "${staging}/${root}/"
-# The archive contains only the binary, README, and license. Link guides to this release.
+install -m 0644 README.md LICENSE THIRD-PARTY-NOTICES.txt "${staging}/${root}/"
+# The guides live outside the archive. Link to this release.
 docs_url="https://github.com/${repository}/blob/${tag}"
 sed -Ei "s@\]\(([[:alnum:]_./-]+\.md)([#)])@](${docs_url}/\\1\\2@g" "${staging}/${root}/README.md"
 tar -C "${staging}" -czf "${output}/${root}.tar.gz" "${root}"

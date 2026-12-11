@@ -41,7 +41,7 @@ impl Fixture {
         let root = TempDir::new().expect("fixture directory");
         let bin = root.path().join("bin");
         fs::create_dir(&bin).expect("fake tool directory");
-        for tool in ["cargo", "rustfmt", "shellcheck"] {
+        for tool in ["cargo", "rustfmt", "shellcheck", "python3"] {
             executable(
                 &bin.join(tool),
                 r#"#!/bin/bash
@@ -253,7 +253,7 @@ fn scoped_recipes_select_every_application_target_without_e2e() {
     let commands = fixture.commands();
     assert_eq!(
         commands.len(),
-        8,
+        9,
         "unexpected tools or validation actions: {commands:?}"
     );
     for command in &commands {
@@ -324,12 +324,18 @@ fn assert_application_correctness_and_dependencies(commands: &[Vec<String>]) {
         [
             "cargo",
             "deny",
+            "--locked",
+            "--workspace",
             "check",
             "advisories",
             "bans",
             "licenses",
             "sources"
         ]
+    );
+    assert_eq!(
+        invocation(commands, "python3", "scripts/licenses.py"),
+        ["python3", "scripts/licenses.py"]
     );
     assert_eq!(invocation(commands, "cargo", "audit"), ["cargo", "audit"]);
     let tests = invocation(commands, "cargo", "test");
@@ -364,6 +370,7 @@ fn scoped_checks_propagate_each_gate_failure_without_later_work() {
         ("ci", "cargo:clippy"),
         ("ci", "shellcheck"),
         ("ci", "cargo:deny"),
+        ("ci", "python3"),
         ("ci", "cargo:audit"),
         ("ci", "cargo:test"),
         ("coverage", "cargo:llvm-cov"),
@@ -386,6 +393,24 @@ fn scoped_checks_propagate_each_gate_failure_without_later_work() {
             "work continued after failure"
         );
     }
+}
+
+#[test]
+fn update_stops_before_tests_when_notices_need_review() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command("just")
+        .arg("update")
+        .env("VALIDATION_FAIL", "python3")
+        .output()
+        .expect("run guarded update with fake tools");
+    assert!(!output.status.success(), "{output:?}");
+    let commands = fixture.commands();
+    assert_eq!(commands.len(), 4);
+    assert_eq!(commands[0][..2], ["cargo", "install"]);
+    assert_eq!(commands[1][..3], ["cargo", "cooldown", "update"]);
+    assert_eq!(commands[2][..2], ["cargo", "deny"]);
+    assert_eq!(commands[3], ["python3", "scripts/licenses.py"]);
 }
 
 #[test]

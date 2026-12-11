@@ -199,6 +199,8 @@ impl ReleaseFixture {
         )
         .expect("write README");
         fs::write(repo.join("LICENSE"), "fixture license\n").expect("write license");
+        fs::write(repo.join("THIRD-PARTY-NOTICES.txt"), "fixture notices\n")
+            .expect("write third-party notices");
         fs::write(
             repo.join("release-notes/unreleased.md"),
             "- Test release behavior.\n",
@@ -209,6 +211,11 @@ impl ReleaseFixture {
         fs::write(repo.join(".gitignore"), "/target\n").expect("write gitignore");
         fs::copy(publisher_path(), repo.join("publish-release.sh")).expect("copy publisher");
         fs::create_dir_all(repo.join("scripts")).expect("mkdir scripts");
+        fs::write(
+            repo.join("scripts/licenses.py"),
+            "import os\nif os.getenv('KIDOBO_TEST_FAIL_LICENSES'): raise SystemExit(43)\n",
+        )
+        .expect("write fixture license check");
         for script in [
             "scripts/package-release.sh",
             "scripts/verify-release-assets.sh",

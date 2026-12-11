@@ -13,6 +13,9 @@ yanked = "deny"
 
 [licenses]
 version = 2
+include-build = true
+include-dev = true
+unused-license-exception = "deny"
 allow = [
     "Apache-2.0",
     "MIT",
@@ -21,7 +24,7 @@ allow = [
     "Unicode-3.0",
     "Unlicense",
 ]
-confidence-threshold = 0.8
+confidence-threshold = 0.95
 
 [bans]
 multiple-versions = "warn"

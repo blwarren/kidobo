@@ -55,7 +55,7 @@ if [[ "${skip_e2e}" == true ]]; then
     matrix_result="SKIPPED (--skip-e2e)"
     echo "[release] E2E validation skipped (--skip-e2e): harness checks, image operations, and VM matrix"
 fi
-required_commands=(gh cargo cat cmp date docker git grep install just mkdir mktemp musl-gcc readelf rm rustup sed sha256sum shellcheck sort tar uname)
+required_commands=(gh cargo cat cmp date docker git grep install just mkdir mktemp musl-gcc python3 readelf rm rustup sed sha256sum shellcheck sort tar uname)
 if [[ "${skip_e2e}" == false ]]; then
     required_commands+=(incus)
 fi

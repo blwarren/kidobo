@@ -35,9 +35,11 @@ adapters or Clap.
 locks, bgpq4, ipset, iptables, nftables, and systemd. Adapter errors are mapped to application port errors at the
 boundary.
 
-Within the adapters, `http_client` owns bounded HTTP transport, TLS initialization, request timeouts,
-same-origin redirects, and the body-size environment override. Both `http_fetch` (conditional request
-policy) and the source adapters consume its transport types. `http_cache` owns remote-feed parsing,
+Within the adapters, `http_client` owns bounded HTTP transport, request timeouts,
+same-origin redirects, and the body-size environment override. The adapter and benchmark share
+Reqwest's Rustls configuration with [bundled AWS-LC](development.md#dependency-licenses).
+Both `http_fetch` (conditional request policy) and the source adapters consume its transport types.
+`http_cache` owns remote-feed parsing,
 validation, fallback, and generation persistence; GitHub metadata retains its own admission and cache
 policy. Transport does not depend on either source's cache implementation.
 
