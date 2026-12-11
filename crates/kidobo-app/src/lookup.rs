@@ -1,7 +1,8 @@
 //! Deterministic offline lookup with borrowed match batches and a compact summary.
 
 pub use kidobo_core::lookup::LookupSourceEntry;
-use kidobo_core::lookup::try_run_lookup_by_target;
+use kidobo_core::lookup::{parse_target_strict, try_run_lookup_by_target};
+use kidobo_core::network::{CanonicalCidr, Ipv4Cidr, six_to_four_ipv4_overlap};
 use std::path::PathBuf;
 
 use crate::AppError;
@@ -17,6 +18,15 @@ pub enum LookupInput {
     Single(String),
     /// File containing line-oriented targets.
     File(PathBuf),
+}
+
+/// The IPv4 range searched alongside an IPv6 target that overlaps the 6to4 prefix.
+#[must_use]
+pub fn six_to_four_lookup_range(target: &str) -> Option<Ipv4Cidr> {
+    let CanonicalCidr::V6(cidr) = parse_target_strict(target).ok()? else {
+        return None;
+    };
+    six_to_four_ipv4_overlap(cidr)
 }
 
 /// Request to search local and cached source data without network access.

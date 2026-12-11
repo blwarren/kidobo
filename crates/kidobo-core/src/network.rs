@@ -98,6 +98,28 @@ pub fn split_by_family(cidrs: &[CanonicalCidr]) -> FamilyCidrs {
     separated
 }
 
+/// The RFC 3056 site prefix fixes the first 16 bits, then embeds the IPv4 network.
+pub(crate) fn six_to_four_prefix(cidr: Ipv4Cidr) -> Ipv6Cidr {
+    Ipv6Cidr::from_parts(
+        (0x2002_u128 << 112) | (u128::from(cidr.network) << 80),
+        16 + cidr.prefix,
+    )
+}
+
+/// Returns the IPv4 range represented by the portion of an IPv6 target inside `2002::/16`.
+#[must_use]
+pub fn six_to_four_ipv4_overlap(cidr: Ipv6Cidr) -> Option<Ipv4Cidr> {
+    let space = six_to_four_prefix(Ipv4Cidr::from_parts(0, 0));
+    if !cidr_overlaps(CanonicalCidr::V6(cidr), CanonicalCidr::V6(space)) {
+        return None;
+    }
+    let [_, _, a, b, c, d, ..] = cidr.network.to_be_bytes();
+    Some(Ipv4Cidr::from_parts(
+        u32::from_be_bytes([a, b, c, d]),
+        cidr.prefix.saturating_sub(16).min(32),
+    ))
+}
+
 /// Merges overlapping or adjacent IPv4 ranges and emits minimal canonical CIDRs.
 #[must_use]
 pub fn collapse_ipv4(cidrs: &[Ipv4Cidr]) -> Vec<Ipv4Cidr> {

@@ -467,6 +467,55 @@ fn status_json_separates_kernel_header_counts_from_configured_feed_count() {
 }
 
 #[test]
+fn six_to_four_lookup_and_check_preserve_original_sources_and_live_verdict() {
+    let target = "2002:b280:d04d::b280:d04d";
+    let fixture = Fixture::new(
+        Some(
+            "[ipset]\nset_name = 'kidobo'\n[safe]\ninclude_github_meta = false\nips = ['178.128.208.77']\n",
+        ),
+        Some("178.128.208.77\n178.128.208.78\n2002:b280:d04d::/48\n"),
+        None,
+    );
+    let tsv = fixture.run(&["lookup", target, "--format", "tsv"], &[]);
+    assert!(tsv.status.success(), "{tsv:?}");
+    assert_eq!(
+        String::from_utf8(tsv.stdout).expect("lookup TSV"),
+        format!(
+            "{target}\tinternal:blocklist\t178.128.208.77\n\
+             {target}\tinternal:blocklist\t2002:b280:d04d::/48\n\
+             {target}\tsafelist:config\t178.128.208.77/32\n"
+        ),
+    );
+    let absent = [("KIDOBO_TEST_MEMBERSHIP", "absent")];
+    let check = fixture.run(&["check", target, "--format", "json"], &absent);
+    assert!(check.status.success(), "{check:?}");
+    let report = json_output(&check);
+    assert_eq!(report["verdict"], "not_blocked");
+    assert_eq!(
+        report["offline_matches"],
+        serde_json::json!([
+            {"source": "internal:blocklist", "entry": "178.128.208.77"},
+            {"source": "internal:blocklist", "entry": "2002:b280:d04d::/48"},
+            {"source": "safelist:config", "entry": "178.128.208.77/32"},
+        ])
+    );
+    assert!(
+        fixture
+            .tool_log()
+            .contains(&format!("ipset test kidobo-v6 {target}"))
+    );
+    for command in ["lookup", "check"] {
+        let human = fixture.run(&[command, target], &absent);
+        assert!(human.status.success(), "{human:?}");
+        let stdout = String::from_utf8(human.stdout).expect("human output");
+        assert!(
+            stdout.contains("6to4 IPv4 range: 178.128.208.77/32"),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
 fn check_verifies_membership_and_keeps_offline_matches_separate() {
     let fixture = Fixture::new(
         Some(&config(true)),

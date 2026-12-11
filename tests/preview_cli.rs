@@ -725,15 +725,16 @@ fn offline_preview_fails_without_required_asn_cache_without_partial_success() {
 }
 
 #[test]
-fn preview_rejects_a_family_capacity_excess_without_claiming_success() {
+fn preview_rejects_ipv6_capacity_exceeded_by_six_to_four_entries() {
     let config = fixture_config(None, &[], false).replace("maxelem = 100", "maxelem = 1");
-    let fixture = Fixture::new(&config, "192.0.2.0/24\n198.51.100.0/24\n2001:db8::/64\n");
+    let fixture = Fixture::new(&config, "192.0.2.0/24\n2001:db8::/64\n");
     let before = inventory(&fixture.root);
     let output = fixture.run(&["sync", "--dry-run"]);
     let after = inventory(&fixture.root);
 
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("ipv6"), "unexpected error: {stderr}");
     assert!(stderr.contains("entries=2"), "unexpected error: {stderr}");
     assert!(stderr.contains("maxelem=1"), "unexpected error: {stderr}");
     assert!(!String::from_utf8_lossy(&output.stdout).contains("Preview completed"));
@@ -779,7 +780,7 @@ fn online_preview_uses_only_the_loopback_feed_and_in_memory_bgpq_result() {
     );
     for expected in [
         &["IPv4", "4", "4"][..],
-        &["IPv6", "1", "1"],
+        &["IPv6", "5", "5"],
         &[url.as_str(), "Fresh", "network", "read"],
         &["AS64512", "Fresh", "network", "read"],
     ] {

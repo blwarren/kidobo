@@ -3,11 +3,8 @@
 pub use kidobo_core::AddressFamily;
 pub use kidobo_core::config::FirewallBackend;
 use kidobo_core::config::{Config, FirewallAction};
-use kidobo_core::network::{
-    CanonicalCidr, Ipv4Cidr, Ipv6Cidr, split_by_family, subtract_safelist_ipv4,
-    subtract_safelist_ipv6,
-};
-use kidobo_core::sync::{EffectiveBlocklists, compute_effective_blocklists};
+use kidobo_core::network::{CanonicalCidr, Ipv4Cidr, Ipv6Cidr};
+use kidobo_core::sync::{BlocklistPolicy, EffectiveBlocklists};
 
 use crate::AppError;
 use crate::paths::{ConfigRequirement, PathResolutionInput};
@@ -697,7 +694,7 @@ fn promote_pending_caches(
 }
 
 fn admit_external_safelists(
-    mut effective: EffectiveBlocklists,
+    mut effective: BlocklistPolicy,
     external_safelists: Vec<LoadedExternalSafelist>,
     pending_promotions: &mut Vec<PendingPromotion>,
     summaries: &mut [SourceSummary],
@@ -734,7 +731,7 @@ fn admit_external_safelists(
         );
     }
 
-    Ok(effective)
+    Ok(effective.into_effective())
 }
 
 pub(crate) enum ExternalSafelistSelection<'a> {
@@ -745,7 +742,7 @@ pub(crate) enum ExternalSafelistSelection<'a> {
 
 fn rejected_safelist_notice(provider: &str) -> Notice {
     Notice::warning(format!(
-        "externally controlled safelist `{provider}` was rejected because it would empty an enabled address family"
+        "externally controlled safelist `{provider}` was rejected because it would empty an enabled address family or erase all independently sourced IPv6 bans"
     ))
 }
 
@@ -787,51 +784,29 @@ pub(crate) fn compute_operator_baseline(
     mut candidates: Vec<CanonicalCidr>,
     mut safelist: Vec<CanonicalCidr>,
     enable_ipv6: bool,
-) -> EffectiveBlocklists {
+) -> BlocklistPolicy {
     candidates.sort_unstable();
     candidates.dedup();
     safelist.sort_unstable();
     safelist.dedup();
-    compute_effective_blocklists(&candidates, &safelist, enable_ipv6)
+    BlocklistPolicy::new(&candidates, &safelist, enable_ipv6)
 }
 
 pub(crate) fn select_external_safelist<'a>(
-    effective: &mut EffectiveBlocklists,
+    effective: &mut BlocklistPolicy,
     primary: &[CanonicalCidr],
     fallback: &'a [SyncSourceBatch],
 ) -> ExternalSafelistSelection<'a> {
-    if try_admit(effective, primary) {
+    if effective.try_admit_safelist(primary) {
         ExternalSafelistSelection::Primary
     } else if let Some(batch) = fallback
         .iter()
-        .find(|batch| try_admit(effective, &batch.networks))
+        .find(|batch| effective.try_admit_safelist(&batch.networks))
     {
         ExternalSafelistSelection::Fallback(batch)
     } else {
         ExternalSafelistSelection::Unavailable
     }
-}
-
-fn try_admit(effective: &mut EffectiveBlocklists, networks: &[CanonicalCidr]) -> bool {
-    if networks.is_empty() {
-        return true;
-    }
-    let additions = split_by_family(networks);
-    let ipv4 = (!additions.ipv4.is_empty() && !effective.ipv4.is_empty())
-        .then(|| subtract_safelist_ipv4(&effective.ipv4, &additions.ipv4));
-    let ipv6 = (!additions.ipv6.is_empty() && !effective.ipv6.is_empty())
-        .then(|| subtract_safelist_ipv6(&effective.ipv6, &additions.ipv6));
-    // A rejected batch must leave both families available to the next fallback.
-    if ipv4.as_ref().is_some_and(Vec::is_empty) || ipv6.as_ref().is_some_and(Vec::is_empty) {
-        return false;
-    }
-    if let Some(ipv4) = ipv4 {
-        effective.ipv4 = ipv4;
-    }
-    if let Some(ipv6) = ipv6 {
-        effective.ipv6 = ipv6;
-    }
-    true
 }
 
 fn ensure_within_capacity(spec: &ManagedSetSpec, entries: usize) -> Result<(), AppError> {
@@ -1712,14 +1687,22 @@ mod tests {
             (
                 99,
                 vec![cidr("198.51.100.0/26"), cidr("198.51.100.128/25")],
-                vec![cidr("2001:db8::/64")],
+                vec![
+                    cidr("2001:db8::/64"),
+                    cidr("2002:c633:6400::/42"),
+                    cidr("2002:c633:6480::/41"),
+                ],
             ),
             (
                 100,
                 vec![cidr("198.51.100.0/26")],
-                vec![cidr("2001:db8::/64")],
+                vec![cidr("2001:db8::/64"), cidr("2002:c633:6400::/42")],
             ),
-            (101, vec![cidr("198.51.100.0/26")], Vec::new()),
+            (
+                101,
+                vec![cidr("198.51.100.0/26")],
+                vec![cidr("2002:c633:6400::/42")],
+            ),
         ] {
             ledger.lock().expect("ledger").clear();
             enforcement
@@ -1924,8 +1907,8 @@ mod tests {
         assert!(matches!(
             error,
             AppError::IpsetCapacityExceeded {
-                family: "ipv4",
-                entries: 2,
+                family: "ipv6",
+                entries: 3,
                 ..
             }
         ));
@@ -2022,7 +2005,7 @@ mod tests {
             let replacements = enforcement.replacements.lock().expect("replacements");
             if finishes {
                 let outcome = result.expect("finish enforcement");
-                assert_eq!((outcome.ipv4_entries, outcome.ipv6_entries), (1, 1));
+                assert_eq!((outcome.ipv4_entries, outcome.ipv6_entries), (1, 2));
                 assert_eq!(
                     replacements
                         .iter()
@@ -2129,7 +2112,7 @@ mod tests {
                     assert_eq!(
                         notices.as_slice(),
                         [
-                            "externally controlled safelist `external` was rejected because it would empty an enabled address family"
+                            "externally controlled safelist `external` was rejected because it would empty an enabled address family or erase all independently sourced IPv6 bans"
                         ]
                     );
                 } else {
@@ -2173,15 +2156,18 @@ mod tests {
         };
         let observer = RecordingObserver::default();
 
-        let outcome = execute_with(&ledger, config(true, 1), &sources, &enforcement, &observer)
+        let outcome = execute_with(&ledger, config(true, 2), &sources, &enforcement, &observer)
             .expect("sync");
 
         assert_eq!(outcome.ipv4_entries, 1);
-        assert_eq!(outcome.ipv6_entries, 1);
+        assert_eq!(outcome.ipv6_entries, 2);
         let replacements = enforcement.replacements.lock().expect("replacements");
         assert_eq!(
             replacements[0],
-            (AddressFamily::Ipv6, vec![cidr("2001:db8::/64")])
+            (
+                AddressFamily::Ipv6,
+                vec![cidr("2001:db8::/64"), cidr("2002:c633:6400::/41")]
+            )
         );
         assert_eq!(
             replacements[1],
@@ -2310,7 +2296,7 @@ mod tests {
                         if erase {
                             vec![cidr("0.0.0.0/0"), cidr("::/0")]
                         } else {
-                            vec![cidr("128.0.0.0/1"), cidr("8000::/1")]
+                            vec![cidr("128.0.0.0/1"), cidr("::/1")]
                         },
                     ),
                 ],
@@ -2337,7 +2323,11 @@ mod tests {
                 vec![
                     (
                         AddressFamily::Ipv6,
-                        if erase { vec![] } else { vec![cidr("::/1")] }
+                        if erase {
+                            vec![]
+                        } else {
+                            vec![cidr("8000::/1")]
+                        }
                     ),
                     (
                         AddressFamily::Ipv4,
@@ -2409,21 +2399,17 @@ mod tests {
 
     #[test]
     fn rejects_over_capacity_before_cache_promotion_or_enforcement() {
-        let ordinary_v4 = ["192.0.2.0/24", "198.51.100.0/24", "2001:db8::/64"];
+        let ordinary_v4 = ["192.0.2.0/24", "198.51.100.0/24", "2002::/16"];
         for (enable_ipv6, staged, family, networks) in [
             (true, false, "ipv4", &ordinary_v4[..]),
-            (
-                true,
-                false,
-                "ipv6",
-                &["192.0.2.0/24", "2001:db8::/64", "2001:db8:1::/64"],
-            ),
+            (true, false, "ipv6", &["192.0.2.0/24", "2001:db8::/64"]),
+            (true, true, "ipv6", &["192.0.2.0/24", "2001:db8::/64"]),
             (false, true, "ipv4", &ordinary_v4[..2]),
             (
                 true,
                 true,
                 "ipv4",
-                &["0.0.0.0/1", "128.0.0.0/1", "2001:db8::/64"],
+                &["0.0.0.0/1", "128.0.0.0/1", "2002::/16"],
             ),
             (true, true, "ipv6", &["192.0.2.0/24", "::/1", "8000::/1"]),
         ] {
@@ -2583,8 +2569,7 @@ mod tests {
             notices: Vec::new(),
         }];
         for enable_ipv6 in [true, false] {
-            let mut effective =
-                super::compute_effective_blocklists(&candidates, &[operator], enable_ipv6);
+            let mut effective = super::BlocklistPolicy::new(&candidates, &[operator], enable_ipv6);
             assert!(matches!(
                 super::select_external_safelist(&mut effective, &[first], &[]),
                 super::ExternalSafelistSelection::Primary
@@ -2609,9 +2594,57 @@ mod tests {
                 ));
                 admitted.extend(proposed);
             }
-            let expected = super::compute_effective_blocklists(&candidates, &admitted, enable_ipv6);
-            assert_eq!(effective, expected);
+            let expected = kidobo_core::sync::compute_effective_blocklists(
+                &candidates,
+                &admitted,
+                enable_ipv6,
+            );
+            assert_eq!(effective.into_effective(), expected);
         }
+    }
+
+    #[test]
+    fn external_safelist_admission_checks_mapped_exemptions_and_projected_only_coverage() {
+        let host = cidr("178.128.208.77");
+        let mut policy = super::BlocklistPolicy::new(
+            &[cidr("192.0.2.0/24"), cidr("2002:b280:d04d::/48")],
+            &[],
+            true,
+        );
+        let fallback = [SyncSourceBatch {
+            networks: vec![cidr("178.128.208.76"), cidr("192.0.2.128/25")],
+            notices: Vec::new(),
+        }];
+        // Exempting the embedded host would erase the only directly sourced IPv6 ban.
+        assert!(matches!(
+            super::select_external_safelist(&mut policy, &[host], &fallback),
+            super::ExternalSafelistSelection::Fallback(_)
+        ));
+        let effective = policy.into_effective();
+        assert_eq!(
+            effective
+                .ipv6
+                .into_iter()
+                .map(CanonicalCidr::V6)
+                .collect::<Vec<_>>(),
+            [cidr("2002:b280:d04d::/48"), cidr("2002:c000:200::/41")]
+        );
+
+        let mut policy = super::BlocklistPolicy::new(&[host], &[], true);
+        // An IPv6-only exemption would empty the enabled IPv6 family while IPv4 still has a ban.
+        assert!(matches!(
+            super::select_external_safelist(&mut policy, &[cidr("2002::/16")], &[]),
+            super::ExternalSafelistSelection::Unavailable
+        ));
+        assert_eq!(
+            policy
+                .into_effective()
+                .ipv6
+                .into_iter()
+                .map(CanonicalCidr::V6)
+                .collect::<Vec<_>>(),
+            [cidr("2002:b280:d04d::/48")]
+        );
     }
 
     #[test]

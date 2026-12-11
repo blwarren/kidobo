@@ -100,6 +100,20 @@ succeeds, `status` and `check` report legacy wiring as unknown and request sync.
 An established-traffic exemption without the reply-direction restriction is also
 reported as unknown. Missing connection-tracking support causes sync to fail visibly.
 
+### 6to4 bans and exemptions
+
+When IPv6 is enabled, each IPv4 ban also covers its corresponding IPv6 range
+under `2002::/16`. For example, banning `203.0.113.7` covers every address in
+`2002:cb00:7107::/48`. This applies to local bans, active temporary bans, ASN
+prefixes, and remote feeds. An IPv4 exemption covers the same 6to4 range,
+including addresses independently banned by an IPv6 source. An IPv6 exemption
+affects only its specified IPv6 range.
+
+After upgrading, run `sudo kidobo sync --dry-run` to review IPv6 capacity.
+If the preview succeeds, run `sudo kidobo sync` to apply the policy to existing
+sources. Verify a specific IPv6 address with `sudo kidobo check 2002:cb00:7107::1`,
+substituting the address you want to inspect.
+
 ### Switch firewall backends
 
 Set `backend = "nftables"` under `[firewall]`, install the distro's `nft`
@@ -283,8 +297,11 @@ compatible cached sources offline. On the default installation,
 `bans` and `lookup` need access to root-owned state. With a custom `KIDOBO_ROOT`,
 the account that owns the files can run both commands directly.
 
-Lookup reports raw source overlaps, including safelist exemptions. A removed
-feed can still appear while its cache exists. Use
+Lookup reports raw source overlaps, including safelist exemptions. A target
+overlapping `2002::/16` also finds IPv4 sources for the embedded address range.
+The match identifies the original IPv4 entry and its source even when IPv6
+enforcement is disabled or the changes are pending sync. A removed feed can
+still appear while its cache exists. Use
 [live inspection](#inspect-live-state-and-saved-bans) to check enforcement for
 one address. An invalid or missing configuration limits lookup to
 the local blocklist, active temporary entries, and cached remote sources and
@@ -416,7 +433,8 @@ Adding an address or CIDR that expands coverage asks for confirmation in a
 terminal. Use `--yes` to approve it in automation. An exact canonical duplicate
 leaves the list unchanged. If a broader range already covers the address,
 Kidobo saves the narrower exemption without prompting, so it can remain exempt
-if you remove the broader range later.
+if you remove the broader range later. An existing IPv4 exemption also covers
+its [6to4 range](#6to4-bans-and-exemptions) for this comparison.
 
 `sudo kidobo allow remove 203.0.113.7` removes the exact canonical entry.
 If `203.0.113.0/24` is also on the safelist, that range still exempts the

@@ -1,4 +1,4 @@
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -14,11 +14,23 @@ const ORIGINAL: [&str; 2] = ["192.0.2.27/32", "2001:db8:10::27/128"];
 const REPLACEMENT: [&str; 2] = ["192.0.2.26/31", "2001:db8:10::34/127"];
 const INITIAL_ENTRIES: [&[&str]; 2] = [
     &["203.0.113.0/24", "192.0.2.7", "192.0.2.27"],
-    &["2001:db8::/64", ORIGINAL[1]],
+    &[
+        "2001:db8::/64",
+        ORIGINAL[1],
+        "2002:cb00:7100::/40",
+        "2002:c000:207::/48",
+        "2002:c000:21b::/48",
+    ],
 ];
 const REPLACEMENT_ENTRIES: [&[&str]; 2] = [
     &["203.0.113.0/24", "192.0.2.7", REPLACEMENT[0]],
-    &["2001:db8::/64", REPLACEMENT[1]],
+    &[
+        "2001:db8::/64",
+        REPLACEMENT[1],
+        "2002:cb00:7100::/40",
+        "2002:c000:207::/48",
+        "2002:c000:21a::/47",
+    ],
 ];
 
 fn accept_feed_request(listener: &TcpListener) -> TcpStream {
@@ -39,7 +51,7 @@ fn serve_feeds(listener: &TcpListener) {
     listener
         .set_nonblocking(true)
         .expect("nonblocking listener");
-    for prefixes in [ORIGINAL, REPLACEMENT, REPLACEMENT] {
+    for prefixes in [ORIGINAL, REPLACEMENT, REPLACEMENT, REPLACEMENT] {
         let mut socket = accept_feed_request(listener);
         let timeout = Some(Duration::from_secs(5));
         socket.set_read_timeout(timeout).expect("request timeout");
@@ -94,6 +106,66 @@ fn configure_feed(root: &Path, url: &str) {
 
 fn read_manifest(path: &Path) -> String {
     read_to_string_with_limit(path, 4096).expect("read remote cache manifest")
+}
+
+fn assert_ipv6_capacity_failure_preserves_state(fixture: &Fixture, manifest_path: &Path) {
+    let config = fixture.root.path().join("config/config.toml");
+    let original = read_to_string_with_limit(&config, 4096).expect("read fixture config");
+    let manifest = read_manifest(manifest_path);
+    let ipv4 = fixture.native_batch("ip");
+    let ipv6 = fixture.native_batch("ip6");
+    let preview = fixture.run(&["sync", "--dry-run"], None);
+    assert!(preview.status.success(), "{preview:?}");
+    let stdout = String::from_utf8_lossy(&preview.stdout);
+    for (family, entries) in ["IPv4", "IPv6"].into_iter().zip(INITIAL_ENTRIES) {
+        let count = entries.len().to_string();
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.split_whitespace().eq([family, &count, &count])),
+            "{stdout}"
+        );
+    }
+
+    fs::write(&config, original.replace("[ipset]", "[ipset]\nmaxelem = 4"))
+        .expect("reduce capacity for three IPv4 and five IPv6 entries");
+    fixture.clear_events();
+    let failed = fixture.sync(None);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("ipv6") && stderr.contains("entries=5") && stderr.contains("maxelem=4"),
+        "{stderr}"
+    );
+    assert!(fixture.batch_events().is_empty(), "{:?}", fixture.events());
+    assert_eq!(fixture.native_batch("ip"), ipv4);
+    assert_eq!(fixture.native_batch("ip6"), ipv6);
+    assert_eq!(read_manifest(manifest_path), manifest);
+    fs::write(&config, original).expect("restore capacity");
+}
+
+#[test]
+fn ipv4_exemption_carves_an_independent_six_to_four_ban_until_removed() {
+    let fixture = Fixture::new("nftables", true);
+    let data = fixture.root.path().join("data");
+    fs::write(data.join("temporary-bans.toml"), "version = 1\n").expect("empty temporary state");
+    fs::write(
+        data.join("blocklist.txt"),
+        "178.128.208.77\n2002:b280:d04c::/47\n",
+    )
+    .expect("independent IPv4 and IPv6 bans");
+    let host = "178.128.208.77";
+    for (edit, expected) in [
+        (&["allow", "add", host, "--yes"][..], "2002:b280:d04c::/48"),
+        (&["allow", "remove", host], "2002:b280:d04c::/47"),
+    ] {
+        let saved = fixture.run(edit, None);
+        assert!(saved.status.success(), "{saved:?}");
+        let applied = fixture.sync(None);
+        assert!(applied.status.success(), "{applied:?}");
+        let batch = fixture.native_batch("ip6").expect("applied IPv6 batch");
+        assert_batch_entries(&batch, &[expected]);
+    }
 }
 
 fn assert_attempted_refills(fixture: &Fixture, old_batches: [Option<&str>; 2]) {
@@ -168,6 +240,7 @@ fn native_ipv4_refill_failure_keeps_ipv6_and_promoted_cache_and_retries() {
             INITIAL_ENTRIES[index],
         );
     }
+    assert_ipv6_capacity_failure_preserves_state(&fixture, &manifest_path);
 
     fixture.clear_events();
     let failed = fixture.sync(Some("apply-ip"));

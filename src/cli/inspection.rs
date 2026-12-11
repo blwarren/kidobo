@@ -265,6 +265,7 @@ fn render_check(report: &inspection::CheckReport, io: &mut CliIo<'_>) -> Result<
         }
     }
     view.heading(io.stdout, "Source matches")?;
+    super::lookup::render_six_to_four_range(view, io.stdout, &report.target)?;
     let rows = report
         .offline_matches
         .iter()

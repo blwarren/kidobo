@@ -71,9 +71,9 @@ Invalid names and out-of-range timeouts are configuration errors. Correct the
 value before running commands that require valid configuration; Kidobo does
 not rename sets, clamp timeouts, or rewrite these settings automatically.
 
-IPv4 and IPv6 lists are computed and capacity checked separately. Sync checks
-both enabled families against `maxelem` before replacing either set. Each set
-replacement is atomic, but the two replacements are not one transaction.
+IPv6 capacity includes [6to4 coverage derived from IPv4 sources](operations.md#6to4-bans-and-exemptions).
+Sync checks each enabled family against `maxelem` before replacing either set.
+Atomic replacement applies per set.
 
 ## Safelist and sources
 

@@ -119,6 +119,7 @@ Preserve coverage of these contracts:
 | --- | --- |
 | Collapse, safelist subtraction, and minimal CIDR regeneration | Ignoring later safelist entries, off-by-one carving, subset/supernet assumptions, order dependence, unsorted inputs, and adjacency errors. |
 | IPv4 and IPv6 | Cross-family leakage and mutating one family before validating both enabled-family capacities. |
+| 6to4 policy | Check both ends of a mapped range and adjacent sites, IPv4 exemptions overriding independent IPv6 bans, one-way mapping, and IPv6 capacity after mapping. An external safelist must preserve a nonempty native IPv6 baseline even if derived entries survive. |
 | Ipset replacement | Name/suffix limits, restore and swap constraints, and best-effort temporary-set destruction. |
 | Native nftables updates and backend switches | Reject unrecognized tables and stale batches, preserve rule counters on routine refills, and keep previous enforcement until all enabled families verify on the new backend. |
 | Firewall activation and cleanup | Fail-open replacement windows, incorrect chain/rule/jump counts or order, partial failures, repeated cleanup, and incomplete-cleanup exit behavior. |

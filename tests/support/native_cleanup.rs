@@ -9,7 +9,7 @@ fn dual_stack_fixture() -> Fixture {
     assert_ipv4_enforced(&fixture);
     assert_batch_entries(
         &fixture.native_batch("ip6").expect("active IPv6 table"),
-        &["2001:db8::/64"],
+        &["2001:db8::/64", "2002:c000:207::/48", "2002:cb00:7100::/40"],
     );
     fixture.clear_events();
     fixture

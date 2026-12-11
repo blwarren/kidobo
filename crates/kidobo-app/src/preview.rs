@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use kidobo_core::network::CanonicalCidr;
-use kidobo_core::sync::EffectiveBlocklists;
+use kidobo_core::sync::{BlocklistPolicy, EffectiveBlocklists};
 pub use kidobo_core::temporary_bans::TemporaryBans;
 
 use crate::AppError;
@@ -323,7 +323,7 @@ fn load_sources(
 }
 
 fn admit_external_safelists(
-    mut effective: EffectiveBlocklists,
+    mut effective: BlocklistPolicy,
     external_safelists: Vec<ExternalSafelist>,
     summaries: &mut [SourceSummary],
     notices: &mut Vec<Notice>,
@@ -344,7 +344,7 @@ fn admit_external_safelists(
             },
         );
     }
-    Ok(effective)
+    Ok(effective.into_effective())
 }
 
 #[cfg(test)]
@@ -729,7 +729,7 @@ mod tests {
     #[test]
     fn external_safelist_uses_the_shared_primary_fallback_and_unavailable_choices() {
         let rejection = Notice::warning(
-            "externally controlled safelist `external` was rejected because it would empty an enabled address family",
+            "externally controlled safelist `external` was rejected because it would empty an enabled address family or erase all independently sourced IPv6 bans",
         );
         for (primary, fallback, expected, provenance, notices) in [
             (

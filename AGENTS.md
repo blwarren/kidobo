@@ -6,9 +6,10 @@ deterministic computation, operator compatibility, and reliable installation and
 ## Always apply
 
 - Keep the process one-shot; do not add a daemon, watcher, or internal scheduler.
-- Keep IPv4 and IPv6 separate. Validate every enabled family's capacity before swapping either set;
-  atomicity is per set. Establish new firewall enforcement before removing old wiring, and never
-  modify unrelated firewall chains.
+- Keep separate IPv4 and IPv6 sets. IPv4 bans and exemptions also cover their corresponding 6to4
+  prefixes when IPv6 is enabled. A mapped IPv4 exemption overrides an independent IPv6 ban.
+  Validate every enabled family's capacity before swapping either set. Atomicity is per set.
+  Establish new firewall enforcement before removing old wiring, and never modify unrelated chains.
 - Each managed input chain must return tracked `RELATED,ESTABLISHED` traffic in conntrack's
   `REPLY` direction before its source-set `DROP` or `REJECT` rule. On iptables, keep exactly one
   managed `INPUT` jump at position 1. On native nftables, keep one jump in each enabled family's

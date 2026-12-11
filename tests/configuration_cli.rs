@@ -253,25 +253,22 @@ fn exact_allow_duplicate_is_a_no_op_without_confirmation() {
 #[test]
 fn covered_distinct_allow_can_be_saved_without_a_confirmation_prompt() {
     let fixture = Fixture::new(INLINE_CONFIG, "");
-    let output = fixture
-        .spawn(
-            &["allow", "add", "192.0.2.7"],
-            80,
-            OutputDestination::Pipe,
-            &[],
-        )
-        .wait();
+    for target in ["192.0.2.7", "2002:c000:2ff::/48"] {
+        let output = fixture
+            .spawn(&["allow", "add", target], 80, OutputDestination::Pipe, &[])
+            .wait();
 
-    assert!(output.status.success(), "{}", output.stderr);
-    assert!(output.stdout.contains("Action: Added exemption"));
-    assert!(
-        !output
-            .stdout
-            .contains("Expand the saved safelist exemption?")
-    );
-    let saved = saved_config(&fixture);
-    assert!(saved.contains("192.0.2.0/24"));
-    assert!(saved.contains("192.0.2.7"));
+        assert!(output.status.success(), "{}", output.stderr);
+        assert!(output.stdout.contains("Action: Added exemption"));
+        assert!(
+            !output
+                .stdout
+                .contains("Expand the saved safelist exemption?")
+        );
+        let saved = saved_config(&fixture);
+        assert!(saved.contains("192.0.2.0/24"));
+        assert!(saved.contains(target));
+    }
     assert_eq!(fixture.tool_log(), "");
 }
 

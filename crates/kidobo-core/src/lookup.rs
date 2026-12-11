@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::network::{CanonicalCidr, ipv4_to_interval, ipv6_to_interval, parse_ip_cidr_strict};
+use crate::network::{
+    CanonicalCidr, ipv4_to_interval, ipv6_to_interval, parse_ip_cidr_strict,
+    six_to_four_ipv4_overlap,
+};
 
 /// One canonical CIDR retained with its operator-visible source context.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +30,7 @@ pub struct LookupMatch {
     pub source_label: String,
     /// Original source entry containing the matched CIDR.
     pub matched_source_entry: String,
-    /// Canonical source CIDR that overlaps the target.
+    /// Original source CIDR that overlaps the target directly or through 6to4.
     pub matched_cidr: CanonicalCidr,
 }
 
@@ -151,29 +154,6 @@ fn compare_source_entries(a: &LookupSourceEntry, b: &LookupSourceEntry) -> std::
     ))
 }
 
-fn same_source_entry(a: &LookupSourceEntry, b: &LookupSourceEntry) -> bool {
-    a.source_label == b.source_label && a.source_line == b.source_line && a.cidr == b.cidr
-}
-
-fn target_matches<'a, T: Copy + Ord + Default>(
-    sources: &'a [LookupSourceEntry],
-    index: &IntervalIndex<T>,
-    start: T,
-    end: T,
-) -> Vec<&'a LookupSourceEntry> {
-    let mut matched_sources = Vec::new();
-    index.visit_overlaps(start, end, |source_idx| {
-        if let Some(source) = sources.get(source_idx) {
-            matched_sources.push(source);
-        }
-    });
-
-    matched_sources.sort_unstable_by(|left, right| compare_source_entries(left, right));
-    matched_sources.dedup_by(|left, right| same_source_entry(left, right));
-
-    matched_sources
-}
-
 /// Runs indexed lookup once per valid target and emits each target's complete match slice.
 ///
 /// Targets and matches are emitted deterministically. The returned strings are sorted, unique
@@ -254,20 +234,30 @@ where
 
     let mut invalid_targets = Vec::new();
     for raw in raw_targets {
-        let matched_sources = match parse_target_strict(raw) {
-            Ok(CanonicalCidr::V4(cidr)) => {
-                let interval = ipv4_to_interval(cidr);
-                target_matches(sources, &v4_index, interval.start, interval.end)
+        let mut matched_sources = Vec::new();
+        let mut collect_source = |source_idx| {
+            if let Some(source) = sources.get(source_idx) {
+                matched_sources.push(source);
             }
+        };
+        let ipv4_query = match parse_target_strict(raw) {
+            Ok(CanonicalCidr::V4(cidr)) => Some(cidr),
             Ok(CanonicalCidr::V6(cidr)) => {
                 let interval = ipv6_to_interval(cidr);
-                target_matches(sources, &v6_index, interval.start, interval.end)
+                v6_index.visit_overlaps(interval.start, interval.end, &mut collect_source);
+                six_to_four_ipv4_overlap(cidr)
             }
             Err(_) => {
                 invalid_targets.push(raw.to_string());
                 continue;
             }
         };
+        if let Some(ipv4) = ipv4_query {
+            let interval = ipv4_to_interval(ipv4);
+            v4_index.visit_overlaps(interval.start, interval.end, collect_source);
+        }
+        matched_sources.sort_unstable_by(|left, right| compare_source_entries(left, right));
+        matched_sources.dedup();
         emit(raw, &matched_sources)?;
     }
 
@@ -318,7 +308,7 @@ mod tests {
         LookupSourceEntry, LookupTargetParseError, parse_target_strict, run_lookup,
         run_lookup_by_target, run_lookup_streaming,
     };
-    use crate::network::{CanonicalCidr, Ipv4Cidr, Ipv6Cidr, cidr_overlaps};
+    use crate::network::{CanonicalCidr, Ipv4Cidr, Ipv6Cidr, cidr_overlaps, six_to_four_prefix};
 
     #[test]
     fn fallible_batches_stop_at_first_error_in_sorted_target_order() {
@@ -714,6 +704,8 @@ mod tests {
             "2001:db8::/120",
             "10.0.0.0/24",
             "255.255.255.255",
+            "2002:a00:80::/48",
+            "2002:ffff:ffff::/48",
         ];
         let sources = source_text.map(|line| LookupSourceEntry {
             source_label: "fixture".into(),
@@ -733,6 +725,9 @@ mod tests {
             "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
             "0.0.0.0/0",
             "::/0",
+            "2002:a00:80::cafe",
+            "2002:a00::/40",
+            "2002::/15",
         ];
         let expected = std::collections::BTreeSet::from(valid_targets)
             .into_iter()
@@ -740,7 +735,11 @@ mod tests {
                 let cidr = parse_target_strict(target).expect("target");
                 let mut matches = sources
                     .iter()
-                    .filter(|source| cidr_overlaps(source.cidr, cidr))
+                    .filter(|source| {
+                        cidr_overlaps(source.cidr, cidr)
+                            || matches!(source.cidr, CanonicalCidr::V4(v4)
+                                if cidr_overlaps(CanonicalCidr::V6(six_to_four_prefix(v4)), cidr))
+                    })
                     .collect::<Vec<_>>();
                 matches.sort_unstable_by_key(|source| source.source_line.as_str());
                 matches.dedup();

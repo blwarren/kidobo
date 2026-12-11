@@ -130,9 +130,10 @@ The application sync use case explicitly preserves this order:
 4. Load every registered source and apply provider failure policy. Temporary
    IP and ASN entries are active only when `expires_at` is later than the
    captured cutoff; their source edits become eligible at this sync boundary.
-5. Admit externally controlled safelists without allowing them to empty a
-   nonempty enabled-family baseline. Reuse the selected family-separated effective
-   lists for capacity checks and enforcement.
+5. With IPv6 enabled, map each IPv4 candidate and exemption of prefix length
+   `n` to its `/(16+n)` IPv6 prefix under `2002::/16`. Carve native and mapped
+   exemptions out of the combined IPv6 candidates. Admit external safelists
+   against the same policy and use the final CIDRs for capacity checks and enforcement.
 6. Validate each enabled family's capacity before replacing either set. On nftables,
    inspect table ownership and prepare each family's sealed batch. Inspect the previous
    backend and verify any tools needed for migration cleanup.
@@ -266,10 +267,11 @@ cache; aggregate rejection aborts before enforcement.
 GitHub metadata is an externally controlled safelist. Fresh and cached batches
 share the same 4,096-entry, IPv4 `/8`, IPv6 `/16`, and one-sixteenth-per-family
 coverage envelope. The application separately rejects an otherwise valid batch
-when it would empty an enabled family that remains nonempty after applying only
-the operator's `safe.ips` baseline. Try admissible data in order from the fresh response, current
-generation, previous generation, then compatible legacy cache. Only an admitted fresh response
-qualifies for promotion.
+when it would erase a nonempty enabled family's blocklist after operator exemptions.
+If independently supplied IPv6 coverage remains, a batch that erases all of it
+is also rejected even when mapped 6to4 entries survive. Try admissible data in
+order from the fresh response, current generation, previous generation, then
+compatible legacy cache. Only an admitted fresh response qualifies for promotion.
 
 ## Validation and release
 

@@ -7,7 +7,19 @@ use kidobo_app::lookup::{
     self, LookupDependencies, LookupInput, LookupRequest, LookupSourceEntry, LookupSummary,
 };
 
+use super::presentation::Presentation;
 use crate::error::KidoboError;
+
+pub(super) fn render_six_to_four_range(
+    view: Presentation,
+    output: &mut dyn std::io::Write,
+    target: &str,
+) -> std::io::Result<()> {
+    if let Some(ipv4) = lookup::six_to_four_lookup_range(target) {
+        view.record(output, &[("6to4 IPv4 range", &ipv4.to_string())])?;
+    }
+    Ok(())
+}
 
 pub(super) fn execute_offline(
     input: LookupInput,

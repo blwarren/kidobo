@@ -197,6 +197,7 @@ impl LookupRenderer<'_> {
                         ),
                     ],
                 )?;
+                super::lookup::render_six_to_four_range(self.view, self.output, target)?;
                 for source in matches {
                     self.view.record(
                         self.output,

@@ -60,7 +60,8 @@ currently always `null`. Unavailable observations appear as `null` or `unknown`.
 `blocked`, `not_blocked`, or `unknown` for Kidobo's managed rules on the incoming
 packet path. Verified blocked and not-blocked results exit `0`, unknown exits
 `1`, and invalid syntax exits `2`. The `offline_matches` array contains
-saved or cached overlaps independent of the live verdict. An empty array can
+saved or cached overlaps independent of the live verdict. For a 6to4 target,
+an IPv4 match retains its original source label and IPv4 entry. An empty array can
 also mean that the lookup could not run. Check `offline_notices` for
 diagnostics.
 `blocked` means incoming traffic is blocked except tracked `ESTABLISHED,RELATED`
@@ -150,7 +151,8 @@ nftables requires `nft`.
 
 `lookup --format tsv` keeps its current records:
 
-- A match is `target<TAB>source<TAB>matched-entry`.
+- A match is `target<TAB>source<TAB>matched-entry`. A 6to4 match can pair an
+  IPv6 target with the original IPv4 source entry.
 - In file mode, unmatched valid targets appear after the matches as `target<TAB>NO_MATCH`.
 - File mode ends with
   `summary: total_ips=N matched_ips=N matched_pct=N%`.

@@ -1835,7 +1835,10 @@ fn sync_preserves_non_unicode_restore_paths() {
                 .map(|entry| entry.split_once(' ').expect("set and CIDR").1)
         })
         .collect();
-    assert_eq!(entries, ["2001:db8::/64", "203.0.113.0/24"]);
+    assert_eq!(
+        entries,
+        ["2001:db8::/64", "2002:cb00:7100::/40", "203.0.113.0/24"]
+    );
     assert_eq!(
         scripts
             .lines()
@@ -3801,9 +3804,10 @@ fn temporary_timeout_warns_when_recording_and_syncing_active_bans() {
 
 #[test]
 fn temporary_ban_is_restored_until_expiry_then_pruned_after_sync() {
+    let permanent = "2002:cb00:7107:1::/64";
     let root = create_root(
-        "[ipset]\nset_name='kidobo'\nenable_ipv6=false\nmaxelem=2\n[safe]\ninclude_github_meta=false\n",
-        "",
+        "[ipset]\nset_name='kidobo'\nenable_ipv6=true\nmaxelem=2\n[safe]\ninclude_github_meta=false\n",
+        permanent,
     );
     let target = "203.0.113.7/32";
     let temporary_file = temporary_bans_path(root.path());
@@ -3829,6 +3833,11 @@ fn temporary_ban_is_restored_until_expiry_then_pruned_after_sync() {
         first_restore.contains(target),
         "first sync did not restore the saved temporary target: {first_restore}"
     );
+    assert!(
+        first_restore.contains("2002:cb00:7107::/48"),
+        "{first_restore}"
+    );
+    assert!(!first_restore.contains(permanent), "{first_restore}");
 
     fs::write(
         &temporary_file,
@@ -3853,6 +3862,11 @@ fn temporary_ban_is_restored_until_expiry_then_pruned_after_sync() {
         "expired target remained in restore input: {second_restore}"
     );
     assert!(
+        !second_restore.contains("2002:cb00:7107::/48"),
+        "{second_restore}"
+    );
+    assert!(second_restore.contains(permanent), "{second_restore}");
+    assert!(
         FileTemporaryBanRepository
             .load(&temporary_file)
             .expect("pruned temporary state")
@@ -3860,13 +3874,13 @@ fn temporary_ban_is_restored_until_expiry_then_pruned_after_sync() {
             .is_empty(),
         "successful sync should prune expired temporary records"
     );
-    assert!(
+    assert_eq!(
         read_to_string_with_limit(
             &root.path().join("data/blocklist.txt"),
             BLOCKLIST_READ_LIMIT
         )
-        .expect("permanent source unchanged")
-        .is_empty(),
+        .expect("permanent source unchanged"),
+        permanent,
         "temporary sync lifecycle must leave the permanent blocklist unchanged"
     );
 }
