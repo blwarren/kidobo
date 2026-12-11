@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [0.17.0] - 2026-12-11
+
 ### Changed
 
 - HTTPS downloads now support hybrid post-quantum key exchange with compatible servers through AWS-LC. Existing TLS 1.2 servers remain supported.

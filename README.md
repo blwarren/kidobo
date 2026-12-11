@@ -73,7 +73,7 @@ feed. See [sync warnings and recovery](docs/operations.md#when-a-command-fails).
 This example installs a specific binary release with the installer from `main`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/blwarren/kidobo/main/scripts/install.sh | sudo bash -s -- --version v0.16.4
+curl -fsSL https://raw.githubusercontent.com/blwarren/kidobo/main/scripts/install.sh | sudo bash -s -- --version v0.17.0
 ```
 
 To pin and review the installer, replace `vX.Y.Z` with your chosen tag and download the script.
