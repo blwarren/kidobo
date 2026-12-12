@@ -60,11 +60,10 @@ licenses-refresh:
 audit:
     @cargo audit
 
-# Install and run cargo-udeps with nightly Rust.
+# Audit dependency usage with the pinned compiler. Only udeps needs -Z binary-dep-depinfo.
 udeps:
-    @rustup toolchain install nightly --component rust-src
-    @cargo +nightly install --locked cargo-udeps --version "${CARGO_UDEPS_VERSION:-0.1.60}"
-    @cargo +nightly udeps --workspace --all-targets --all-features
+    @cargo install --locked cargo-udeps --version "${CARGO_UDEPS_VERSION:-0.1.60}"
+    @env RUSTC_BOOTSTRAP=1 cargo udeps --locked --workspace --all-targets --all-features
 
 # Format, test, and lint local changes.
 check: format test lint

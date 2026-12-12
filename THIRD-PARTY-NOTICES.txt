@@ -131,8 +131,8 @@ zmij v1.0.23 — MIT
 Rust and native runtime notices
 ===============================
 
-Rust standard library and runtime 1.99.1 (x86_64-unknown-linux-musl)
--------------------------------------------------------------------
+Rust standard library and runtime 1.100.1 (x86_64-unknown-linux-musl)
+--------------------------------------------------------------------
 
 Copyright (c) The Rust Project Developers (https://thanks.rust-lang.org).
 Licensed under Apache-2.0 or MIT, except where noted below.
@@ -176,17 +176,16 @@ the contributors listed in CREDITS.TXT.
 https://github.com/llvm/llvm-project/blob/main/compiler-rt/CREDITS.TXT
 
 Rust sources for this release:
-https://github.com/rust-lang/rust/tree/58cf8f9c35b355199727627d07ae34a4e2846d67/library
+https://github.com/rust-lang/rust/tree/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library
 
-Unicode data used by Rust core (Unicode 17.0.0)
+Unicode data used by Rust core (Unicode 18.0.0)
 ----------------------------------------------
 
 UNICODE LICENSE V3
 
 COPYRIGHT AND PERMISSION NOTICE
 
-Copyright © 1991-2024 Unicode, Inc.
-Copyright © 2025 Unicode, Inc.
+Copyright © 1991-2026 Unicode, Inc.
 
 NOTICE TO USER: Carefully read the following legal agreement. BY
 DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR

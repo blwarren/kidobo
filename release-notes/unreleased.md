@@ -1,3 +1,7 @@
+### Changed
+
+- Source builds now require Rust 1.100.1 or later.
+
 ### Fixed
 
 - Sync stops before replacing bans if a symlink to the local blocklist, temporary-ban file, or data directory has lost its target.

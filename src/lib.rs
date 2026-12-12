@@ -32,7 +32,6 @@ pub mod logging;
 
 use std::process::ExitCode;
 
-#[must_use]
 /// Runs the command-line application and returns its stable process exit status.
 pub fn run() -> ExitCode {
     cli::run()

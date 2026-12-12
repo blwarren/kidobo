@@ -10,7 +10,7 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "MIT"
-rust-version = "1.97.1"
+rust-version = "1.100.1"
 
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
@@ -62,10 +62,9 @@ license = "MIT"
 description = "One-shot Linux firewall blocklist manager with atomic ipset updates"
 readme = "README.md"
 repository = "https://github.com/blwarren/kidobo"
-homepage = "https://github.com/blwarren/kidobo"
 keywords = ["firewall", "ipset", "iptables", "blocklist", "cli"]
 categories = ["command-line-utilities", "network-programming"]
-rust-version = "1.97.1"
+rust-version.workspace = true
 
 [lints]
 workspace = true

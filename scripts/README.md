@@ -51,7 +51,7 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just update` (apply the pinned cooldown tool, run `just deny`, then run non-E2E tests)
 - `just deny` (check advisories, bans, licenses, sources, AWS-LC and release notices)
 - `just licenses-refresh` (regenerate [third-party notices for review](../docs/development.md#dependency-licenses))
-- `just udeps` (manual nightly-toolchain dependency-usage audit)
+- `just udeps` (manual dependency-usage audit, enables unstable dependency tracking only for this command)
 - `just release-notes-check` (required after repository changes and during release validation)
 - `just publish-release X.Y.Z` (complete local preparation, validation, required Incus coverage, upload, verification, and publication)
 - `just publish-release X.Y.Z --skip-e2e` (publish with the [non-E2E gates](#publication))

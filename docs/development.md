@@ -8,10 +8,9 @@ other tasks to their relevant guides. Runtime design and ordering belong in
 
 ## Toolchain and validation
 
-Development uses Rust 1.99.1, pinned in [rust-toolchain.toml](../rust-toolchain.toml) with
-Clippy, rustfmt, rust-analyzer, and the `x86_64-unknown-linux-musl` target. The minimum supported
-Rust version is 1.97.1 in the Cargo manifests. Keep code compatible with that minimum and verify
-it with `RUSTUP_TOOLCHAIN=1.97.1 just test` when changing toolchain compatibility.
+Rust 1.100.1 is the workspace minimum and the toolchain for development and releases.
+[rust-toolchain.toml](../rust-toolchain.toml) pins it with
+Clippy, rustfmt, rust-analyzer, and the `x86_64-unknown-linux-musl` target.
 `just build-release` uses Python 3.11+ to read the pin and rustup to resolve
 its compiler. It overrides inherited `RUSTUP_TOOLCHAIN` and `RUSTC` for that build
 so the runtime matches the reviewed notices.

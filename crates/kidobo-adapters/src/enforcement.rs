@@ -540,14 +540,12 @@ mod tests {
                 .filter(|(command, _)| command == "ipset")
                 .map(|(_, args)| args.clone())
                 .collect::<Vec<_>>();
-            let expected = expected_v6
-                .map(|name| {
-                    vec![
-                        vec!["list".to_string(), name.clone(), "-terse".to_string()],
-                        vec!["destroy".to_string(), name],
-                    ]
-                })
-                .unwrap_or_default();
+            let expected = expected_v6.map_or_default(|name| {
+                vec![
+                    vec!["list".to_string(), name.clone(), "-terse".to_string()],
+                    vec!["destroy".to_string(), name],
+                ]
+            });
             assert_eq!(ipset_calls, expected);
         }
     }
