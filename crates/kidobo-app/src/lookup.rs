@@ -9,7 +9,7 @@ use crate::AppError;
 use crate::paths::{ConfigRequirement, PathResolutionInput};
 use crate::ports::{ConfigRepository, PathResolver, TargetFileReader};
 use crate::source::{Notice, OfflineLookupContext, OfflineLookupRegistry};
-use crate::temporary_bans::{Clock, TemporaryBanRepository};
+use crate::temporary_bans::{Clock, TemporaryBanReader};
 
 /// One lookup target supplied directly or through a bounded file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,7 +68,7 @@ pub struct LookupDependencies<'a> {
     /// Time source for one consistent expiry decision per lookup.
     pub clock: &'a dyn Clock,
     /// Read-only access to persistent temporary bans.
-    pub temporary_bans: &'a dyn TemporaryBanRepository,
+    pub temporary_bans: &'a dyn TemporaryBanReader,
 }
 
 /// Performs deterministic offline lookup against local and cached source registries.
@@ -152,7 +152,7 @@ mod tests {
     use crate::paths::{ConfigRequirement, PathResolutionInput, ResolvedPaths};
     use crate::ports::{ConfigRepository, PathResolver, TargetFileReader};
     use crate::source::{OfflineLookupContext, OfflineLookupProvider, OfflineLookupRegistry};
-    use crate::temporary_bans::{Clock, TemporaryBanRepository};
+    use crate::temporary_bans::{Clock, TemporaryBanReader};
 
     struct TemporaryState;
 
@@ -162,14 +162,10 @@ mod tests {
         }
     }
 
-    impl TemporaryBanRepository for TemporaryState {
+    impl TemporaryBanReader for TemporaryState {
         fn load(&self, path: &Path) -> Result<TemporaryBans, AppError> {
             assert_eq!(path, Path::new("/root/data/temporary-bans.toml"));
             Ok(TemporaryBans::default())
-        }
-
-        fn save(&self, _: &Path, _: &TemporaryBans) -> Result<(), AppError> {
-            panic!("offline lookup must not write temporary state")
         }
     }
 
@@ -311,16 +307,13 @@ mod tests {
                 Ok(100)
             }
         }
-        impl TemporaryBanRepository for Snapshot {
+        impl TemporaryBanReader for Snapshot {
             fn load(&self, _: &Path) -> Result<TemporaryBans, AppError> {
                 self.load_calls.set(self.load_calls.get() + 1);
                 Ok(TemporaryBans {
                     ips: [(parse_ip_cidr_token("198.51.100.0/24").expect("cidr"), 101)].into(),
                     asns: [(64512, 101)].into(),
                 })
-            }
-            fn save(&self, _: &Path, _: &TemporaryBans) -> Result<(), AppError> {
-                panic!("lookup must not mutate records")
             }
         }
         struct SnapshotProvider;

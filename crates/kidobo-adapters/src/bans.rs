@@ -3,7 +3,7 @@
 use kidobo_app::AppError;
 use kidobo_app::bans::{SavedBanReader, SavedBanSources};
 use kidobo_app::paths::ResolvedPaths;
-use kidobo_app::temporary_bans::TemporaryBanRepository;
+use kidobo_app::temporary_bans::TemporaryBanReader;
 
 use crate::blocklist_file::load_blocklist_networks;
 use crate::temporary_bans::FileTemporaryBanRepository;

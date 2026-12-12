@@ -353,8 +353,7 @@ impl Report {
             for check in checks {
                 if check["command"] == command
                     && (check["status"] == "running"
-                        || (matches!(status, "passed" | "incomplete")
-                            && check["status"] == "not-run"))
+                        || (status == "incomplete" && check["status"] == "not-run"))
                 {
                     check["status"] = json!(if status == "interrupted" {
                         "interrupted"
@@ -726,11 +725,12 @@ mod tests {
     }
 
     #[test]
-    fn successful_command_cannot_pass_an_unfinished_assertion() -> Result<()> {
+    fn successful_command_marks_a_planned_check_that_never_starts_as_failed() -> Result<()> {
         let dir = Directory::new();
         let mut report = Report::open(&dir.0)?;
-        report.output(1, "stderr", b"E2E_CHECK\tsnapshot\tSTART\tunchanged\n")?;
-        report.finish_checks(1, "passed");
+        report.output(1, "stderr", b"E2E_CHECK\tsnapshot\tPLAN\tunchanged\n")?;
+        assert_eq!(report.document["checks"][0]["status"], "not-run");
+        report.finish_checks(1, "incomplete");
         assert_eq!(report.document["checks"][0]["status"], "failed");
         Ok(())
     }
@@ -814,7 +814,7 @@ mod tests {
                     worker.output(id, "stderr", b"E2E_CHECK\tsame name\tSTA")?;
                     worker.output(id, "stderr", b"RT\texpected\n")?;
                     worker.output(id, "stderr", b"E2E_CHECK\tsame name\tPASS\tobserved\n")?;
-                    worker.finish_checks(id, "passed");
+                    worker.finish_checks(id, "incomplete");
                     worker.finish_stage("passed")
                 }));
             }

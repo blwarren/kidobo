@@ -85,6 +85,15 @@ pub struct TemporaryBans {
 }
 
 impl TemporaryBans {
+    /// Returns whether any IP or ASN ban expires strictly after the cutoff.
+    #[must_use]
+    pub fn has_active(&self, cutoff: u64) -> bool {
+        self.ips
+            .values()
+            .chain(self.asns.values())
+            .any(|&expiry| expiry > cutoff)
+    }
+
     /// Returns IP/CIDR entries whose deadlines are strictly later than the cutoff.
     #[must_use]
     pub fn active_ips(&self, cutoff: u64) -> Vec<CanonicalCidr> {
@@ -246,6 +255,21 @@ fn validate_asn(asn: u32) -> Result<(), TemporaryBanError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_bans_require_a_future_ip_or_asn_deadline() {
+        let mut state = TemporaryBans::default();
+        assert!(!state.has_active(100));
+        state
+            .ips
+            .insert(parse_ip_cidr_strict("203.0.113.7").expect("ip"), 101);
+        assert!(state.has_active(100));
+        assert!(!state.has_active(101));
+        state.asns.insert(64512, 103);
+        assert!(state.has_active(102));
+        assert!(!state.has_active(103));
+        assert!(!state.has_active(104));
+    }
 
     #[test]
     fn duration_accepts_only_positive_whole_hours_and_days() {

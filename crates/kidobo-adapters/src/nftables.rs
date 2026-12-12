@@ -1070,15 +1070,18 @@ mod tests {
     #[test]
     fn removal_targets_only_the_verified_handle() {
         let family = AddressFamily::Ipv6;
+        let deletions = std::cell::Cell::new(0);
         let run = |args: &[&OsStr]| {
             if args.first() == Some(&OsStr::new("-j")) {
                 return Ok(success(snapshot(family)));
             }
             let expected = ["delete", "table", "ip6", "handle", "17"].map(OsStr::new);
             assert_eq!(args, expected.as_slice());
+            deletions.set(deletions.get() + 1);
             Ok(success(Vec::new()))
         };
         remove(run, family).expect("scoped removal");
+        assert_eq!(deletions.get(), 1);
     }
 
     #[test]

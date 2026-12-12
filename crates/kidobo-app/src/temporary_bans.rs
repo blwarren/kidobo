@@ -17,15 +17,18 @@ pub trait Clock {
     fn now_unix_secs(&self) -> Result<u64, AppError>;
 }
 
-/// Bounded, atomic storage for operator-managed temporary ban records.
-pub trait TemporaryBanRepository {
+/// Read-only access to operator-managed temporary ban records.
+pub trait TemporaryBanReader {
     /// Reads and validates all records; a missing file represents empty state.
     ///
     /// # Errors
     ///
     /// Returns an error on any other read failure or invalid state.
     fn load(&self, path: &Path) -> Result<TemporaryBans, AppError>;
+}
 
+/// Bounded, atomic storage for operator-managed temporary ban records.
+pub trait TemporaryBanRepository: TemporaryBanReader {
     /// Validates and atomically writes all records while the caller holds the lock.
     ///
     /// # Errors

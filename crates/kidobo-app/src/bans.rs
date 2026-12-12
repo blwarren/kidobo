@@ -22,26 +22,13 @@ pub enum BanLifetimeFilter {
     Permanent,
 }
 
-/// Identity class of an operator-managed saved ban.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BanKind {
-    /// One canonical IPv4 or IPv6 network, including individual addresses.
-    Ip,
-    /// One autonomous system number.
-    Asn,
-}
-
 /// One saved source record; it does not establish live firewall enforcement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedBan {
     /// Canonical CIDR or AS-prefixed ASN identity.
     pub target: String,
-    /// Whether the identity is an IP/CIDR or ASN.
-    pub kind: BanKind,
     /// Absolute Unix expiry, or `None` for a permanent record.
     pub expires_at: Option<u64>,
-    /// Whether the saved source is eligible at the inventory cutoff, independent of live state.
-    pub active: bool,
 }
 
 /// Boundedly parsed operator-managed IP and temporary source state.
@@ -137,7 +124,10 @@ pub fn execute(
             sources.local.dedup();
             total += sources.local.len();
             for target in sources.local.into_iter().take(limit) {
-                records.push(record(target.to_string(), BanKind::Ip, None, cutoff));
+                records.push(SavedBan {
+                    target: target.to_string(),
+                    expires_at: None,
+                });
             }
         }
         if request.lifetime != BanLifetimeFilter::Permanent {
@@ -148,12 +138,10 @@ pub fn execute(
                 .into_iter()
                 .take(limit - records.len())
             {
-                records.push(record(
-                    target.to_string(),
-                    BanKind::Ip,
-                    Some(expiry),
-                    cutoff,
-                ));
+                records.push(SavedBan {
+                    target: target.to_string(),
+                    expires_at: Some(expiry),
+                });
             }
         }
     }
@@ -163,7 +151,10 @@ pub fn execute(
         config.asn.banned.dedup();
         total += config.asn.banned.len();
         for asn in config.asn.banned.into_iter().take(limit - records.len()) {
-            records.push(record(format!("AS{asn}"), BanKind::Asn, None, cutoff));
+            records.push(SavedBan {
+                target: format!("AS{asn}"),
+                expires_at: None,
+            });
         }
     }
     if request.lifetime != BanLifetimeFilter::Permanent {
@@ -174,12 +165,10 @@ pub fn execute(
             .into_iter()
             .take(limit - records.len())
         {
-            records.push(record(
-                format!("AS{asn}"),
-                BanKind::Asn,
-                Some(expiry),
-                cutoff,
-            ));
+            records.push(SavedBan {
+                target: format!("AS{asn}"),
+                expires_at: Some(expiry),
+            });
         }
     }
     dependencies.cancellation.check()?;
@@ -189,15 +178,6 @@ pub fn execute(
         cutoff,
         total,
     })
-}
-
-fn record(target: String, kind: BanKind, expires_at: Option<u64>, cutoff: u64) -> SavedBan {
-    SavedBan {
-        target,
-        kind,
-        active: expires_at.is_none_or(|expiry| expiry > cutoff),
-        expires_at,
-    }
 }
 
 #[cfg(test)]
@@ -310,63 +290,50 @@ mod tests {
     }
 
     #[test]
-    fn inventory_deduplicates_saved_identities_and_retains_expired_and_dual_lifetimes() {
-        let clock = FixedClock(Cell::new(0));
-        let outcome = run(&request(), &clock);
-        assert_eq!(outcome.cutoff, 100);
-        assert_eq!(clock.0.get(), 1);
-        assert_eq!(outcome.total, 8);
-        assert_eq!(outcome.omitted, 0);
-        assert_eq!(
-            outcome.records,
-            vec![
-                record("203.0.113.7/32".to_string(), BanKind::Ip, None, 100),
-                record("2001:db8::1/128".to_string(), BanKind::Ip, None, 100),
-                record("198.51.100.9/32".to_string(), BanKind::Ip, Some(101), 100),
-                record("203.0.113.7/32".to_string(), BanKind::Ip, Some(100), 100),
-                record("AS64496".to_string(), BanKind::Asn, None, 100),
-                record("AS64498".to_string(), BanKind::Asn, None, 100),
-                record("AS64496".to_string(), BanKind::Asn, Some(99), 100),
-                record("AS64497".to_string(), BanKind::Asn, Some(200), 100),
-            ]
-        );
-        let expired = outcome
-            .records
-            .iter()
-            .filter(|ban| !ban.active)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            expired
-                .iter()
-                .map(|ban| ban.target.as_str())
-                .collect::<Vec<_>>(),
-            vec!["203.0.113.7/32", "AS64496"]
-        );
-    }
+    fn inventory_filters_preserve_order_and_distinct_lifetimes_including_expired_bans() {
+        use BanLifetimeFilter::{All, Permanent, Temporary};
 
-    #[test]
-    fn lifetime_and_asn_filters_compose_without_importing_feed_entries() {
+        let permanent_ips = [("203.0.113.7/32", None), ("2001:db8::1/128", None)];
+        let temporary_ips = [
+            ("198.51.100.9/32", Some(101)),
+            ("203.0.113.7/32", Some(100)),
+        ];
+        let permanent_asns = [("AS64496", None), ("AS64498", None)];
+        let temporary_asns = [("AS64496", Some(99)), ("AS64497", Some(200))];
         for (lifetime, asn_only, expected) in [
-            (BanLifetimeFilter::All, false, 8),
-            (BanLifetimeFilter::Permanent, false, 4),
-            (BanLifetimeFilter::Temporary, false, 4),
-            (BanLifetimeFilter::All, true, 4),
-            (BanLifetimeFilter::Permanent, true, 2),
-            (BanLifetimeFilter::Temporary, true, 2),
+            (
+                All,
+                false,
+                [permanent_ips, temporary_ips, permanent_asns, temporary_asns].concat(),
+            ),
+            (Permanent, false, [permanent_ips, permanent_asns].concat()),
+            (Temporary, false, [temporary_ips, temporary_asns].concat()),
+            (All, true, [permanent_asns, temporary_asns].concat()),
+            (Permanent, true, permanent_asns.to_vec()),
+            (Temporary, true, temporary_asns.to_vec()),
         ] {
             let mut request = request();
             request.lifetime = lifetime;
             request.asn_only = asn_only;
-            let outcome = run(&request, &FixedClock(Cell::new(0)));
-            assert_eq!(outcome.total, expected, "{lifetime:?}, ASN only={asn_only}");
-            if asn_only {
-                assert!(outcome.records.iter().all(|ban| ban.kind == BanKind::Asn));
-            }
-            if lifetime == BanLifetimeFilter::Permanent {
-                assert!(outcome.records.iter().all(|ban| ban.expires_at.is_none()));
-            } else if lifetime == BanLifetimeFilter::Temporary {
-                assert!(outcome.records.iter().all(|ban| ban.expires_at.is_some()));
-            }
+            let clock = FixedClock(Cell::new(0));
+            let outcome = run(&request, &clock);
+            assert_eq!(clock.0.get(), 1);
+            assert_eq!(outcome.cutoff, 100);
+            assert_eq!(outcome.omitted, 0);
+            assert_eq!(
+                outcome.total,
+                expected.len(),
+                "{lifetime:?}, ASN only={asn_only}"
+            );
+            assert_eq!(
+                outcome
+                    .records
+                    .iter()
+                    .map(|ban| (ban.target.as_str(), ban.expires_at))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{lifetime:?}, ASN only={asn_only}"
+            );
         }
     }
 
@@ -388,7 +355,7 @@ mod tests {
         assert_eq!(filtered.total, 2);
         assert_eq!(filtered.omitted, 1);
         assert_eq!(filtered.records[0].target, "AS64496");
-        assert!(!filtered.records[0].active);
+        assert_eq!(filtered.records[0].expires_at, Some(99));
     }
 
     #[test]

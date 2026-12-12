@@ -9,6 +9,7 @@ use crate::cli::blocklist::{run_ban_command, run_unban_command};
 use crate::cli::doctor::run_doctor_command;
 use crate::cli::flush::{run_flush_command, run_flush_preflight};
 use crate::cli::init::run_init_command;
+use crate::cli::presentation::{escape, redact_urls};
 use crate::cli::sync::run_sync_command;
 use crate::error::KidoboError;
 use kidobo_app::lookup::{LookupInput, LookupSourceEntry, LookupSummary};
@@ -145,11 +146,7 @@ fn run_lookup_command(
     renderer.finish(&outcome)?;
 
     for invalid in &outcome.invalid_targets {
-        writeln!(
-            io.stderr,
-            "invalid target: {}",
-            encode_lookup_field(invalid)
-        )?;
+        writeln!(io.stderr, "invalid target: {}", escape(invalid))?;
     }
 
     if !outcome.invalid_targets.is_empty() {
@@ -210,16 +207,14 @@ impl LookupRenderer<'_> {
                 writeln!(self.output)?;
             }
             LookupFormat::Tsv => {
-                let target = encode_lookup_field(target);
+                let target = escape(target);
                 for source in matches {
                     writeln!(
                         self.output,
                         "{}\t{}\t{}",
                         target,
-                        encode_lookup_field(&crate::cli::presentation::redact_urls(
-                            &source.source_label
-                        )),
-                        encode_lookup_field(&source.source_line)
+                        escape(&redact_urls(&source.source_label)),
+                        escape(&source.source_line)
                     )?;
                 }
                 if matches.is_empty() {
@@ -255,8 +250,8 @@ impl LookupRenderer<'_> {
                 }
                 writeln!(
                     self.output,
-                    "summary: total_ips={total_count} matched_ips={matched_count} matched_pct={}",
-                    percent_str(matched_count, total_count)
+                    "summary: total_ips={total_count} matched_ips={matched_count} matched_pct={}%",
+                    percent(matched_count, total_count)
                 )?;
             }
             LookupFormat::Human | LookupFormat::Tsv => {}
@@ -265,19 +260,11 @@ impl LookupRenderer<'_> {
     }
 }
 
-fn encode_lookup_field(value: &str) -> String {
-    crate::cli::presentation::escape(value)
-}
-
 fn percent(numerator: usize, denominator: usize) -> usize {
     if denominator == 0 {
         return 0;
     }
     numerator.saturating_mul(100) / denominator
-}
-
-fn percent_str(numerator: usize, denominator: usize) -> String {
-    format!("{}%", percent(numerator, denominator))
 }
 
 #[cfg(test)]

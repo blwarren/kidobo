@@ -5,7 +5,6 @@ use std::path::Path;
 
 use kidobo_core::network::CanonicalCidr;
 use kidobo_core::sync::{BlocklistPolicy, EffectiveBlocklists};
-pub use kidobo_core::temporary_bans::TemporaryBans;
 
 use crate::AppError;
 use crate::paths::{ConfigRequirement, PathResolutionInput};
@@ -18,7 +17,7 @@ use crate::sync::{
     EnforcementPlan, PreparedSyncEntries, SourceSummary, compute_operator_baseline,
     prepare_sync_entries, select_external_safelist,
 };
-use crate::temporary_bans::{Clock, kernel_timeout_notice};
+use crate::temporary_bans::{Clock, TemporaryBanReader, kernel_timeout_notice};
 
 /// Literal source data accepted by preview; no persistence or promotion handles are present.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -103,16 +102,6 @@ impl PreviewSourceRegistry {
             .map(|provider| provider.descriptor())
             .collect()
     }
-}
-
-/// Loads temporary state without exposing a save or pruning capability to preview.
-pub trait TemporaryBanReader {
-    /// Reads and validates saved state; a missing file is empty.
-    ///
-    /// # Errors
-    ///
-    /// Returns bounded read or validation failures.
-    fn load(&self, path: &Path) -> Result<TemporaryBans, AppError>;
 }
 
 /// Coordinates with mutations using only an existing regular lock file.
@@ -221,10 +210,7 @@ pub fn execute(
         mut summaries,
         mut notices,
     } = load_sources(dependencies.sources, &context)?;
-    if config.ipset.timeout != 0
-        && (!temporary_bans.active_ips(cutoff).is_empty()
-            || !temporary_bans.active_asns(cutoff).is_empty())
-    {
+    if config.ipset.timeout != 0 && temporary_bans.has_active(cutoff) {
         notices.push(kernel_timeout_notice());
     }
     dependencies.cancellation.check()?;
@@ -355,6 +341,7 @@ mod tests {
 
     use kidobo_core::config::Config;
     use kidobo_core::network::parse_ip_cidr_strict;
+    use kidobo_core::temporary_bans::TemporaryBans;
 
     use super::*;
     use crate::paths::ResolvedPaths;
@@ -860,11 +847,10 @@ mod tests {
     }
 
     #[test]
-    fn one_cutoff_keeps_snapshot_active_entries_and_never_prunes_saved_temporary_records() {
+    fn one_cutoff_selects_active_entries_even_when_the_clock_advances() {
         let mut fixture = Fixture::new(config(true, 10));
         fixture.temporary.state.ips.insert(cidr("203.0.113.7"), 101);
         fixture.temporary.state.ips.insert(cidr("203.0.113.8"), 100);
-        let saved = fixture.temporary.state.clone();
         let mut registry = PreviewSourceRegistry::new();
         let mut temporary = source(
             &fixture,
@@ -888,7 +874,6 @@ mod tests {
         let outcome = fixture.execute(&registry, false).expect("preview");
         assert_eq!(outcome.entries.ipv4, [cidr("203.0.113.7")]);
         assert_eq!(fixture.clock.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(fixture.temporary.state, saved);
     }
 
     #[test]

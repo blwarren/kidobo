@@ -239,32 +239,31 @@ fn write_remote_generation(fixture: &Fixture, url: &str, entries: &str) -> PathB
     store
 }
 
-fn write_offline_caches(fixture: &Fixture, include_github: bool) {
+fn write_offline_caches(fixture: &Fixture) {
     write_remote_generation(fixture, FEED_URL, "198.51.100.0/24\n");
     fs::write(
         fixture.root.join("cache/blocklist-normalize.fast-state"),
         "fast-state sentinel\n",
     )
     .expect("write fast-state sentinel");
+    write_asn_cache(
+        fixture,
+        64512,
+        "203.0.113.128/25\n2001:db8::/64\n",
+        Duration::ZERO,
+    );
     fs::write(
-        fixture.root.join("cache/asn/as64512.iplist"),
-        "# kidobo-asn-cache-v1\n203.0.113.0/24\n",
+        fixture.root.join("cache/remote/github-meta.raw.json"),
+        r#"{"api":["192.0.2.0/26"]}"#,
     )
-    .expect("write ASN cache");
-    if include_github {
-        fs::write(
-            fixture.root.join("cache/remote/github-meta.raw.json"),
-            r#"{"api":["192.0.2.0/25"]}"#,
-        )
-        .expect("write GitHub cache");
-        fs::write(
-            fixture
-                .root
-                .join("cache/remote/github-meta.categories.json"),
-            r#"{"mode":"selected","categories":["api"]}"#,
-        )
-        .expect("write GitHub category cache");
-    }
+    .expect("write GitHub cache");
+    fs::write(
+        fixture
+            .root
+            .join("cache/remote/github-meta.categories.json"),
+        r#"{"mode":"selected","categories":["api"]}"#,
+    )
+    .expect("write GitHub category cache");
     let expiry = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock after epoch")
@@ -272,9 +271,12 @@ fn write_offline_caches(fixture: &Fixture, include_github: bool) {
         .saturating_add(3_600);
     fs::write(
         fixture.root.join("data/temporary-bans.toml"),
-        format!("version = 1\n[[ips]]\ncidr = '192.0.2.9'\nexpires_at = {expiry}\n"),
+        format!(
+            "version = 1\n[[ips]]\ncidr = '203.0.113.65'\nexpires_at = {expiry}\n\
+                 [[ips]]\ncidr = '203.0.113.7'\nexpires_at = 1\n"
+        ),
     )
-    .expect("write active temporary ban");
+    .expect("write active and expired temporary bans");
 }
 
 fn write_asn_cache(fixture: &Fixture, asn: u32, prefixes: &str, age: Duration) {
@@ -291,27 +293,6 @@ fn write_asn_cache(fixture: &Fixture, asn: u32, prefixes: &str, age: Duration) {
             .set_modified(modified)
             .expect("age ASN cache");
     }
-}
-
-fn hold_http_once(
-    listener: TcpListener,
-    release: mpsc::Receiver<()>,
-) -> (thread::JoinHandle<()>, mpsc::Receiver<()>) {
-    let (accepted_tx, accepted_rx) = mpsc::channel();
-    let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept loopback request");
-        read_http_headers(&mut stream);
-        accepted_tx.send(()).expect("report accepted request");
-        if release.recv_timeout(Duration::from_secs(5)).is_ok() {
-            let body = "198.51.100.0/24\n";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
-        }
-    });
-    (handle, accepted_rx)
 }
 
 fn serve_http_once(listener: TcpListener, status: &str, body: &str) -> thread::JoinHandle<()> {
@@ -650,11 +631,10 @@ fn allow_network_requires_a_dry_run_and_usage_errors_do_not_call_tools() {
 
 #[test]
 fn offline_preview_uses_validated_local_remote_asn_github_and_temporary_inputs_read_only() {
-    let fixture = Fixture::new(
-        &fixture_config(Some(FEED_URL), &[64512], true),
-        "203.0.113.0/25\n",
-    );
-    write_offline_caches(&fixture, true);
+    let config = fixture_config(Some(FEED_URL), &[64512], true)
+        .replace("[safe]", "[safe]\nips = ['198.51.100.0/27']");
+    let fixture = Fixture::new(&config, "192.0.2.0/24\n");
+    write_offline_caches(&fixture);
     let before = inventory(&fixture.root);
 
     let output = fixture.run(&["sync", "--dry-run"]);
@@ -667,18 +647,28 @@ fn offline_preview_uses_validated_local_remote_asn_github_and_temporary_inputs_r
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        stdout.contains("IPv4"),
-        "missing IPv4 preview totals: {stdout}"
-    );
-    assert!(
-        stdout.contains("IPv6"),
-        "missing IPv6 preview totals: {stdout}"
-    );
+    // Two local and three remote ranges survive the exemptions. The ASN and active
+    // host add one each, with seven 6to4 mappings plus the ASN's native IPv6 range.
+    for expected in [
+        ["IPv4", "7", "7"],
+        ["IPv6", "8", "8"],
+        ["local-blocklist", "Saved", "source"],
+        ["temporary-blocklist", "Saved", "source"],
+        ["config-safelist", "Saved", "source"],
+        [FEED_URL, "Validated", "cache"],
+        ["AS64512", "Validated", "cache"],
+        ["github-metadata", "Validated", "cache"],
+    ] {
+        assert_eq!(
+            stdout
+                .lines()
+                .filter(|line| line.split_whitespace().eq(expected))
+                .count(),
+            1,
+            "expected one preview row {expected:?} in:\n{stdout}"
+        );
+    }
     assert!(stdout.contains("Source evidence"));
-    assert!(stdout.contains("Validated cache"));
-    assert!(stdout.contains("AS64512"));
-    assert!(stdout.contains("github-metadata"));
     assert_eq!(stdout.matches("Preview completed in").count(), 1);
     assert_eq!(stdout.matches("Next:").count(), 1);
     assert!(stdout.ends_with("Next: sudo kidobo sync\n"));
@@ -869,8 +859,13 @@ fn sigint_during_loopback_preview_leaves_all_files_and_metadata_unchanged() {
     )
     .expect("write fast-state sentinel");
     let before = inventory(&fixture.root);
-    let (release_tx, release_rx) = mpsc::channel();
-    let (server, accepted_rx) = hold_http_once(listener, release_rx);
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept loopback request");
+        read_http_headers(&mut stream);
+        accepted_tx.send(()).expect("report accepted request");
+        stream
+    });
     let mut child = fixture
         .command(&["sync", "--dry-run", "--allow-network"])
         .stdout(std::process::Stdio::piped())
@@ -882,6 +877,9 @@ fn sigint_during_loopback_preview_leaves_all_files_and_metadata_unchanged() {
         let _wait_result = child.wait();
         panic!("preview did not issue its local feed request: {error}");
     }
+    // Keep the request in flight until the configured HTTP timeout. An immediate
+    // response can race the CLI's asynchronous SIGINT handler.
+    let pending_request = server.join().expect("join loopback server");
     if let Err(error) = nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("child pid fits i32")),
         nix::sys::signal::Signal::SIGINT,
@@ -890,10 +888,6 @@ fn sigint_during_loopback_preview_leaves_all_files_and_metadata_unchanged() {
         let _wait_result = child.wait();
         panic!("send SIGINT to child preview process: {error}");
     }
-    release_tx
-        .send(())
-        .expect("release local response after SIGINT");
-
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
         if let Some(status) = child.try_wait().expect("inspect preview process") {
@@ -906,13 +900,14 @@ fn sigint_during_loopback_preview_leaves_all_files_and_metadata_unchanged() {
         }
         thread::sleep(Duration::from_millis(10));
     };
-    let _output = child
+    drop(pending_request);
+    let output = child
         .wait_with_output()
         .expect("collect interrupted preview output");
-    server.join().expect("join loopback server");
     let after = inventory(&fixture.root);
 
-    assert_eq!(status.code(), Some(130));
+    assert_eq!(status.code(), Some(130), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
     assert_eq!(
         before, after,
         "interrupted preview changed files or filesystem metadata"

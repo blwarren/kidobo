@@ -239,11 +239,13 @@ mod tests {
 
     struct EmptyTemporary;
 
-    impl crate::temporary_bans::TemporaryBanRepository for EmptyTemporary {
+    impl crate::temporary_bans::TemporaryBanReader for EmptyTemporary {
         fn load(&self, _: &Path) -> Result<kidobo_core::temporary_bans::TemporaryBans, AppError> {
             Ok(kidobo_core::temporary_bans::TemporaryBans::default())
         }
+    }
 
+    impl crate::temporary_bans::TemporaryBanRepository for EmptyTemporary {
         fn save(
             &self,
             _: &Path,
@@ -376,11 +378,13 @@ mod tests {
         fail_save: std::sync::atomic::AtomicBool,
     }
 
-    impl crate::temporary_bans::TemporaryBanRepository for TemporaryRepository {
+    impl crate::temporary_bans::TemporaryBanReader for TemporaryRepository {
         fn load(&self, _: &Path) -> Result<kidobo_core::temporary_bans::TemporaryBans, AppError> {
             Ok(self.state.lock().expect("state").clone())
         }
+    }
 
+    impl crate::temporary_bans::TemporaryBanRepository for TemporaryRepository {
         fn save(
             &self,
             path: &Path,

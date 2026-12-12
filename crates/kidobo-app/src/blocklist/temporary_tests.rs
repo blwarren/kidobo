@@ -19,7 +19,7 @@ use crate::blocklist::{
 };
 use crate::paths::{ConfigRequirement, PathResolutionInput, ResolvedPaths};
 use crate::ports::{ConfigRepository, LockGuard, LockManager, NoCancellation, PathResolver};
-use crate::temporary_bans::{Clock, TemporaryBanRepository};
+use crate::temporary_bans::{Clock, TemporaryBanReader, TemporaryBanRepository};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
@@ -151,12 +151,14 @@ impl Clock for Harness {
     }
 }
 
-impl TemporaryBanRepository for Harness {
+impl TemporaryBanReader for Harness {
     fn load(&self, _: &Path) -> Result<TemporaryBans, AppError> {
         assert!(self.locked.get());
         Ok(self.state.borrow().clone())
     }
+}
 
+impl TemporaryBanRepository for Harness {
     fn save(&self, path: &Path, state: &TemporaryBans) -> Result<(), AppError> {
         self.record(Event::TemporarySave);
         if self.fail_temporary_save.get() {

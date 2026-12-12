@@ -372,10 +372,7 @@ pub fn execute(
     dependencies.cancellation.check()?;
     let temporary_path = paths.temporary_bans_file();
     let mut temporary_bans = dependencies.temporary_bans.load(&temporary_path)?;
-    if config.ipset.timeout != 0
-        && (!temporary_bans.active_ips(cutoff).is_empty()
-            || !temporary_bans.active_asns(cutoff).is_empty())
-    {
+    if config.ipset.timeout != 0 && temporary_bans.has_active(cutoff) {
         dependencies.observer.notice(&kernel_timeout_notice());
     }
 
@@ -848,7 +845,7 @@ mod tests {
         SyncSourceContext, SyncSourceDescriptor, SyncSourceLoad, SyncSourceProvider,
         SyncSourceRegistry,
     };
-    use crate::temporary_bans::{Clock, TemporaryBanRepository};
+    use crate::temporary_bans::{Clock, TemporaryBanReader, TemporaryBanRepository};
 
     type Ledger = Arc<Mutex<Vec<String>>>;
 
@@ -1388,7 +1385,7 @@ mod tests {
         }
     }
 
-    impl TemporaryBanRepository for TemporaryState {
+    impl TemporaryBanReader for TemporaryState {
         fn load(&self, path: &Path) -> Result<TemporaryBans, AppError> {
             assert_eq!(path, test_paths().temporary_bans_file());
             if let Some(ledger) = &self.ledger {
@@ -1402,7 +1399,9 @@ mod tests {
             }
             Ok(self.state.lock().expect("temporary state").clone())
         }
+    }
 
+    impl TemporaryBanRepository for TemporaryState {
         fn save(&self, path: &Path, state: &TemporaryBans) -> Result<(), AppError> {
             assert_eq!(path, test_paths().temporary_bans_file());
             if let Some(ledger) = &self.ledger {
@@ -2847,12 +2846,6 @@ mod tests {
                 self.0.acquire(path)
             }
         }
-        struct ReadTemporary(TemporaryState);
-        impl crate::preview::TemporaryBanReader for ReadTemporary {
-            fn load(&self, path: &Path) -> Result<TemporaryBans, AppError> {
-                self.0.load(path)
-            }
-        }
 
         for enable_ipv6 in [false, true] {
             for (primary, fallback) in [
@@ -2918,7 +2911,7 @@ mod tests {
                 )
                 .expect("normal sync");
                 ledger.lock().expect("ledger").clear();
-                let temporary = ReadTemporary(TemporaryState::default());
+                let temporary = TemporaryState::default();
                 let preview = crate::preview::execute(
                     &crate::preview::PreviewRequest {
                         paths: request(),
@@ -2935,7 +2928,7 @@ mod tests {
                             config,
                         },
                         locks: &ReadLock(FakeLocks(Arc::clone(&ledger))),
-                        clock: &temporary.0,
+                        clock: &temporary,
                         temporary_bans: &temporary,
                         sources: &preview_sources,
                     },

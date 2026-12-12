@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::AppError;
 use crate::paths::{ConfigRequirement, PathResolutionInput, ResolvedPaths};
 use crate::ports::{ConfigRepository, PathResolver};
-use crate::temporary_bans::TemporaryBanRepository;
+use crate::temporary_bans::TemporaryBanReader;
 
 /// Aggregate doctor result used by human and JSON renderers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -131,7 +131,7 @@ pub struct DoctorDependencies<'a> {
     /// Validated configuration repository.
     pub configs: &'a dyn ConfigRepository,
     /// Optional temporary-ban file repository.
-    pub temporary_bans: &'a dyn TemporaryBanRepository,
+    pub temporary_bans: &'a dyn TemporaryBanReader,
     /// Read-only host probe adapter.
     pub probes: &'a dyn DoctorProbe,
 }
@@ -283,7 +283,7 @@ fn push_path_checks(
     checks: &mut Vec<DoctorCheck>,
     paths: &Result<ResolvedPaths, AppError>,
     probe: &dyn DoctorProbe,
-    temporary_bans: &dyn TemporaryBanRepository,
+    temporary_bans: &dyn TemporaryBanReader,
 ) {
     let Ok(paths) = paths else {
         let reason = match paths {
@@ -479,7 +479,7 @@ mod tests {
     use crate::AppError;
     use crate::paths::{ConfigRequirement, PathResolutionInput, ResolvedPaths};
     use crate::ports::{ConfigRepository, PathResolver};
-    use crate::temporary_bans::TemporaryBanRepository;
+    use crate::temporary_bans::TemporaryBanReader;
     use kidobo_core::temporary_bans::TemporaryBans;
 
     struct Paths;
@@ -513,13 +513,9 @@ mod tests {
     }
 
     struct TemporaryBansRepository;
-    impl TemporaryBanRepository for TemporaryBansRepository {
+    impl TemporaryBanReader for TemporaryBansRepository {
         fn load(&self, _path: &Path) -> Result<TemporaryBans, AppError> {
             Ok(TemporaryBans::default())
-        }
-
-        fn save(&self, _path: &Path, _state: &TemporaryBans) -> Result<(), AppError> {
-            panic!("doctor must not write temporary state")
         }
     }
 

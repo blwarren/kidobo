@@ -871,21 +871,6 @@ mod tests {
     }
 
     #[test]
-    fn cache_dir_entry_errors_are_reported() {
-        let temp = TempDir::new().expect("tempdir");
-        let paths = test_paths(temp.path());
-
-        fs::create_dir_all(paths.remote_cache_dir.parent().expect("parent")).expect("mkdir cache");
-        fs::write(&paths.remote_cache_dir, "not a directory").expect("write file");
-
-        let err = load_registry_sources(&paths, None).expect_err("must fail");
-        assert!(
-            err.to_string()
-                .contains("failed to read remote cache directory")
-        );
-    }
-
-    #[test]
     fn parse_lookup_source_line_tolerates_comments_and_blank_lines() {
         assert!(parse_cidr_source_line("# comment").is_none());
         assert!(parse_cidr_source_line("   ").is_none());

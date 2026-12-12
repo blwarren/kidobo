@@ -278,8 +278,23 @@ if [[ "${KIDOBO_TEST_PUSH_REPLY:-}" && "$*" == *" push --atomic "* ]]; then
   "${KIDOBO_TEST_REAL_GIT}" "$@"
   exit 74
 fi
-if [[ "${KIDOBO_TEST_PUSH_REPLY:-}" == unreadable && "$1" == ls-remote && "$2" == -- ]]; then
-  exit 75
+if [[ "$1" == ls-remote && "${2-}" == -- ]]; then
+  case "${KIDOBO_TEST_PUSH_REPLY:-}" in
+    unreadable) exit 75 ;;
+    wrong-main|wrong-tag|missing-peeled-tag)
+      refs="$("${KIDOBO_TEST_REAL_GIT}" "$@")"
+      original_head="$("${KIDOBO_TEST_REAL_GIT}" -C "${KIDOBO_TEST_REPO_ROOT}" rev-parse HEAD)"
+      tag_ref="refs/tags/v${KIDOBO_TEST_BINARY_VERSION}"
+      while IFS=$'\t' read -r object ref; do
+        case "${KIDOBO_TEST_PUSH_REPLY}:${ref}" in
+          wrong-main:refs/heads/main|"wrong-tag:${tag_ref}") object="${original_head}" ;;
+          "missing-peeled-tag:${tag_ref}^{}") continue ;;
+        esac
+        printf '%s\t%s\n' "$object" "$ref"
+      done <<< "$refs"
+      exit 0
+      ;;
+  esac
 fi
 exec "${KIDOBO_TEST_REAL_GIT}" "$@"
 "#,

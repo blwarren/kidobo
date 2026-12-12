@@ -732,10 +732,7 @@ mod tests {
         invocations: Vec<(String, Vec<String>)>,
         unrelated_injection: UnrelatedInjection,
         fail_stage_activation: bool,
-        fail_post_stage_command: Option<usize>,
         fail_command: Option<usize>,
-        stage_active: bool,
-        post_stage_commands: usize,
     }
 
     #[derive(Default)]
@@ -779,7 +776,7 @@ mod tests {
                 .get(binary)
                 .and_then(|table| table.chains.get(chain_name))
                 .cloned()
-                .unwrap_or_default()
+                .expect("expected chain to exist")
         }
 
         fn set_inject_unrelated_on_stable_delete(&self) {
@@ -789,11 +786,6 @@ mod tests {
         fn set_fail_stage_activation(&self) {
             self.with_residual_staging_chain();
             self.control.borrow_mut().fail_stage_activation = true;
-        }
-
-        fn set_fail_post_stage_command(&self, command_number: usize) {
-            self.with_residual_staging_chain();
-            self.control.borrow_mut().fail_post_stage_command = Some(command_number);
         }
 
         fn with_residual_staging_chain(&self) {
@@ -853,12 +845,6 @@ mod tests {
             if activates_stage && control.fail_stage_activation {
                 return Ok(command_failure("injected stage activation failure"));
             }
-            if control.stage_active {
-                control.post_stage_commands += 1;
-                if control.fail_post_stage_command == Some(control.post_stage_commands) {
-                    return Ok(command_failure("injected post-stage failure"));
-                }
-            }
 
             let should_inject = matches!(control.unrelated_injection, UnrelatedInjection::Armed)
                 && operation == ["-D", "INPUT", "-j", KIDOBO_CHAIN_NAME];
@@ -872,11 +858,7 @@ mod tests {
                 control.unrelated_injection = UnrelatedInjection::Done;
             }
 
-            let result = apply_stateful_operation(&mut control, command, operation);
-            if activates_stage && result.status.success() {
-                control.stage_active = true;
-            }
-            Ok(result)
+            Ok(apply_stateful_operation(&mut control, command, operation))
         }
     }
 
@@ -1387,7 +1369,26 @@ mod tests {
 
     #[test]
     fn incomplete_first_install_never_activates_a_jump() {
-        for command in 1..=5 {
+        let successful = StatefulRunner::default();
+        ensure_firewall_wiring(
+            &successful,
+            FirewallFamily::Ipv4,
+            "kidobo-set",
+            ChainAction::Drop,
+        )
+        .expect("initial installation");
+        assert!(successful.enforcement_active("iptables"));
+        let commands = successful.invocations();
+        let first_jump = commands
+            .iter()
+            .position(|(_, args)| args.get(2..4).is_some_and(|args| args == ["-I", "INPUT"]))
+            .expect("INPUT activation");
+        assert!(
+            commands[..first_jump]
+                .iter()
+                .any(|(_, args)| args.last().is_some_and(|arg| arg == "DROP"))
+        );
+        for command in 1..=first_jump {
             let runner = StatefulRunner::default();
             runner.set_fail_command(command);
             ensure_firewall_wiring(
@@ -1397,7 +1398,11 @@ mod tests {
                 ChainAction::Drop,
             )
             .expect_err("initial preparation failure");
-            assert_eq!(runner.input_rules("iptables").len(), 0);
+            assert_eq!(runner.invocations(), commands[..command]);
+            assert!(
+                runner.input_rules("iptables").is_empty(),
+                "failed command {command}"
+            );
         }
     }
 
@@ -1488,12 +1493,9 @@ mod tests {
                 "-m set --match-set kidobo-set src -j DROP"
             ]
         );
-        assert_eq!(
-            runner
-                .chain_rules("iptables", KIDOBO_STAGING_CHAIN_NAME)
-                .len(),
-            0
-        );
+        let control = runner.control.borrow();
+        let table = control.tables.get("iptables").expect("IPv4 table");
+        assert!(!table.chains.contains_key(KIDOBO_STAGING_CHAIN_NAME));
         assert!(
             invocations
                 .iter()
@@ -1804,11 +1806,34 @@ mod tests {
 
     #[test]
     fn every_post_activation_failure_keeps_an_enforcement_path() {
-        // Exercise every command after the staging jump becomes active, including the probes that
-        // confirm deletion and the final state inspection.
-        for command_number in 1..=8 {
+        let prepare = || {
             let runner = StatefulRunner::with_existing_wiring(1);
-            runner.set_fail_post_stage_command(command_number);
+            runner.with_residual_staging_chain();
+            runner
+        };
+        let successful = prepare();
+        ensure_firewall_wiring(
+            &successful,
+            FirewallFamily::Ipv4,
+            "kidobo-set",
+            ChainAction::Drop,
+        )
+        .expect("replacement with residual staging chain");
+        assert!(successful.enforcement_active("iptables"));
+        let commands = successful.invocations();
+        let activation = commands
+            .iter()
+            .position(|(_, args)| {
+                args.get(2..).is_some_and(|args| {
+                    args == ["-I", "INPUT", "1", "-j", KIDOBO_STAGING_CHAIN_NAME]
+                })
+            })
+            .expect("staging jump activation");
+        let first_after_activation = activation + 2;
+        assert!(first_after_activation <= commands.len());
+        for command_number in first_after_activation..=commands.len() {
+            let runner = prepare();
+            runner.set_fail_command(command_number);
 
             let error = ensure_firewall_wiring(
                 &runner,
@@ -1819,9 +1844,10 @@ mod tests {
             .expect_err("injected failure must be reported");
 
             assert!(matches!(error, FirewallError::CommandFailed { .. }));
+            assert_eq!(runner.invocations(), commands[..command_number]);
             assert!(
                 runner.enforcement_active("iptables"),
-                "lost enforcement after post-stage command {command_number}: {:?}",
+                "lost enforcement after command {command_number}: {:?}",
                 runner.input_rules("iptables")
             );
         }
@@ -1840,19 +1866,24 @@ mod tests {
             table
                 .input_rules
                 .insert(0, format!("-j {KIDOBO_STAGING_CHAIN_NAME}"));
+            table
+                .chains
+                .insert("other".into(), vec!["-j ACCEPT".into()]);
+            table.input_rules.push("-j other".into());
             control.tables.insert("ip6tables".to_string(), table);
         }
 
         cleanup_firewall_wiring(&runner, FirewallFamily::Ipv6).expect("cleanup");
 
-        assert_eq!(runner.input_rules("ip6tables").len(), 0);
+        let control = runner.control.borrow();
+        let table = control.tables.get("ip6tables").expect("IPv6 table");
+        assert_eq!(table.input_rules, ["-j other"]);
+        assert!(!table.chains.contains_key(KIDOBO_STAGING_CHAIN_NAME));
+        assert!(!table.chains.contains_key(KIDOBO_CHAIN_NAME));
         assert_eq!(
-            runner
-                .chain_rules("ip6tables", KIDOBO_STAGING_CHAIN_NAME)
-                .len(),
-            0
+            table.chains.get("other").expect("unrelated chain"),
+            &["-j ACCEPT"]
         );
-        assert_eq!(runner.chain_rules("ip6tables", KIDOBO_CHAIN_NAME).len(), 0);
     }
 
     #[test]

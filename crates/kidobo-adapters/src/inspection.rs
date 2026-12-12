@@ -13,7 +13,7 @@ use kidobo_app::inspection::{
 use kidobo_app::paths::{PathResolutionInput, ResolvedPaths};
 use kidobo_app::ports::Cancellation;
 use kidobo_app::sync::{AddressFamily, ManagedSetSpec};
-use kidobo_app::temporary_bans::TemporaryBanRepository;
+use kidobo_app::temporary_bans::TemporaryBanReader;
 use kidobo_core::config::{FirewallAction, FirewallBackend};
 
 use crate::blocklist_file::load_blocklist_networks;
@@ -21,7 +21,7 @@ use crate::command_runner::{
     CommandExecutor, CommandRequest, CommandResult, CommandRunnerError, DEFAULT_COMMAND_TIMEOUT,
     SystemCommandExecutor,
 };
-use crate::ipset::is_unsupported_terse_option_result;
+use crate::ipset::{IpsetFamily, is_unsupported_terse_option_result, parse_ipset_header_family};
 use crate::iptables::{
     ChainAction, FirewallFamily, KIDOBO_CHAIN_NAME, KIDOBO_STAGING_CHAIN_NAME,
     is_supported_managed_reference, managed_block_rule, matches_reply_exemption,
@@ -527,21 +527,11 @@ fn parse_set_header(spec: &ManagedSetSpec, contents: &str) -> SetSnapshot {
     else {
         return SetSnapshot::unknown("Managed set header is malformed or lacks an entry count");
     };
-    let tokens = header.split_whitespace().collect::<Vec<_>>();
-    let mut families = tokens.windows(2).filter_map(|pair| match pair {
-        ["family", family] => Some(*family),
-        _ => None,
-    });
-    let family = families.next();
-    let expected_family = match spec.family {
-        AddressFamily::Ipv4 => "inet",
-        AddressFamily::Ipv6 => "inet6",
-    };
+    let expected_family = IpsetFamily::from(spec.family);
     if name != spec.set_name
         || kind != "hash:net"
         || kind != spec.set_type
-        || family != Some(expected_family)
-        || families.next().is_some()
+        || parse_ipset_header_family(header) != Ok(expected_family)
     {
         return SetSnapshot::unknown(
             "Managed set name, type, or address family differs from the supported configuration",
@@ -557,8 +547,9 @@ fn parse_set_header(spec: &ManagedSetSpec, contents: &str) -> SetSnapshot {
             entries,
         )),
         detail: format!(
-            "Verified {} {expected_family} set {name}: {entries} kernel entries",
-            spec.set_type
+            "Verified {} {} set {name}: {entries} kernel entries",
+            spec.set_type,
+            expected_family.as_str()
         ),
     }
 }
@@ -928,21 +919,30 @@ mod tests {
     #[test]
     fn malformed_headers_or_permission_failures_preserve_unknown_state() {
         let spec = spec(false);
-        for malformed in [false, true] {
+        for fields in [
+            None,
+            Some("Header: family inet"),
+            Some("Header: hashsize 64\nNumber of entries: 7"),
+            Some("Header: family\nNumber of entries: 7"),
+            Some("Header: family inet family\nNumber of entries: 7"),
+            Some("Header: family inet family inet\nNumber of entries: 7"),
+            Some("Header: family inet family inet6\nNumber of entries: 7"),
+            Some("Header: family inet6\nNumber of entries: 7"),
+        ] {
             let mut steps = vec![step(
                 "ipset",
                 &["list", "-name"],
-                if malformed {
+                if fields.is_some() {
                     response(0, "kidobo\n", "")
                 } else {
                     response(1, "", "Operation not permitted")
                 },
             )];
-            if malformed {
+            if let Some(fields) = fields {
                 steps.push(step(
                     "ipset",
                     &["list", "kidobo", "-terse"],
-                    response(0, "Name: kidobo\nType: hash:net\nHeader: family inet\n", ""),
+                    response(0, &format!("Name: kidobo\nType: hash:net\n{fields}\n"), ""),
                 ));
             }
             steps.push(step("iptables", &["-S"], response(0, &wiring(&spec), "")));
@@ -952,12 +952,13 @@ mod tests {
                     FirewallBackend::Iptables,
                     &spec,
                     FirewallAction::Drop,
-                    None,
+                    Some("203.0.113.7".parse().expect("target")),
                     &NoCancellation,
                 )
                 .expect("partial inspection");
             assert_eq!(result.set_state, Verification::Unknown);
             assert_eq!(result.enforcement, Verification::Unknown);
+            assert_eq!(result.membership, Some(Membership::Unknown));
             assert_eq!(result.entries, None);
             probe.executor.finished();
         }

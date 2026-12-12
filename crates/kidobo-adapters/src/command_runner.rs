@@ -19,9 +19,8 @@ use std::os::fd::AsFd;
 
 /// Default upper bound for one external command.
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
-const PRODUCTION_COMMAND_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 #[cfg(not(test))]
-const DEFAULT_COMMAND_OUTPUT_LIMIT: usize = PRODUCTION_COMMAND_OUTPUT_LIMIT;
+const DEFAULT_COMMAND_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 #[cfg(test)]
 const DEFAULT_COMMAND_OUTPUT_LIMIT: usize = 1024 * 1024;
 
@@ -506,11 +505,6 @@ mod tests {
             }
             other => panic!("expected timeout, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn production_command_output_limit_is_16_mib() {
-        assert_eq!(super::PRODUCTION_COMMAND_OUTPUT_LIMIT, 16 * 1024 * 1024);
     }
 
     #[cfg(unix)]

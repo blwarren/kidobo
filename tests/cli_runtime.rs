@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kidobo_adapters::limited_io::read_to_string_with_limit;
 use kidobo_adapters::temporary_bans::{FileTemporaryBanRepository, TEMPORARY_BANS_READ_LIMIT};
-use kidobo_app::temporary_bans::TemporaryBanRepository;
+use kidobo_app::temporary_bans::TemporaryBanReader;
 use tempfile::TempDir;
 
 const BLOCKLIST_READ_LIMIT: usize = 16 * 1024 * 1024;
@@ -2365,9 +2365,23 @@ fn optional_config_inspection_failure_keeps_lookup_and_cache_only_flush_usable()
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("MATCH"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "Status: MATCH",
+        "Source: internal:blocklist",
+        "Matched Entry: 203.0.113.7",
+    ] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.split_whitespace().eq(expected.split_whitespace())),
+            "{stdout}"
+        );
+    }
     assert!(String::from_utf8_lossy(&output.stderr).contains("failed to read config file"));
 
+    let cached = root.path().join("cache/remote/cached.iplist");
+    fs::write(&cached, "198.51.100.0/24\n").expect("seed remote cache");
     let mut command = kidobo_with_root_command(root.path(), &["flush", "--cache-only"]);
     command.env(
         "PATH",
@@ -2381,6 +2395,7 @@ fn optional_config_inspection_failure_keeps_lookup_and_cache_only_flush_usable()
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(!cached.try_exists().expect("inspect cleared cache"));
     assert!(
         !touched.exists(),
         "offline operations must not execute sudo"

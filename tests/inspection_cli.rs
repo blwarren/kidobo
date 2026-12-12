@@ -97,7 +97,7 @@ impl Fixture {
             fi
         else
             case "${KIDOBO_TEST_IPSET_HEADER:-modern}:$#:${3:-}" in
-                modern:3:-terse) ;;
+                modern:3:-terse|dangling:3:-terse) ;;
                 legacy:3:-terse|malformed:3:-terse|oversized:3:-terse) echo "Unknown option: -terse" >&2; exit 2 ;;
                 denied:3:-terse) echo 'Operation not permitted' >&2; exit 1 ;;
                 legacy:2:|malformed:2:|oversized:2:) ;;
@@ -108,7 +108,11 @@ impl Fixture {
                 kidobo-v6) family=inet6; count=9 ;;
                 *) exit 91 ;;
             esac
-            printf 'Name: %s\nType: hash:net\nRevision: 7\nHeader: family %s hashsize 64 maxelem 500000 timeout 0\n' "$2" "$family"
+            header="family $family hashsize 64 maxelem 500000 timeout 0"
+            if [ "${KIDOBO_TEST_IPSET_HEADER:-}" = dangling ]; then
+                header="family $family family"
+            fi
+            printf 'Name: %s\nType: hash:net\nRevision: 7\nHeader: %s\n' "$2" "$header"
             if [ "${KIDOBO_TEST_IPSET_HEADER:-}" = malformed ]; then
                 printf 'Members:\nNumber of entries: %s\n' "$count"
                 exit 0
@@ -381,8 +385,8 @@ fn native_check_reports_the_membership_failure_in_both_formats() {
             assert!(detail.contains("membership"), "{detail}");
             assert!(detail.contains("Operation not permitted"), "{detail}");
         } else {
+            assert_eq!(stdout.lines().next(), Some("[UNKNOWN] UNKNOWN"), "{stdout}");
             let stdout = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(stdout.contains("UNKNOWN"), "{stdout}");
             assert!(stdout.contains("membership"), "{stdout}");
             assert!(stdout.contains("Operation not permitted"), "{stdout}");
         }
@@ -691,8 +695,8 @@ fn human_check_reports_one_verdict_one_live_summary_and_source_matches() {
         ("2001:db8::7", "IPv6: kidobo-v6; 9 entries."),
     ] {
         for (membership, verdict) in [
-            ("present", "BLOCKED BY KIDOBO"),
-            ("absent", "NOT BLOCKED BY KIDOBO"),
+            ("present", "[PASS] BLOCKED BY KIDOBO"),
+            ("absent", "[PASS] NOT BLOCKED BY KIDOBO"),
         ] {
             let output = fixture.run(
                 &["check", address],
@@ -700,7 +704,14 @@ fn human_check_reports_one_verdict_one_live_summary_and_source_matches() {
             );
             assert_eq!(output.status.code(), Some(0), "{output:?}");
             let stdout = String::from_utf8_lossy(&output.stdout);
-            assert_eq!(stdout.matches(verdict).count(), 1, "{stdout}");
+            assert_eq!(
+                stdout
+                    .lines()
+                    .filter(|line| line.starts_with("[PASS]"))
+                    .collect::<Vec<_>>(),
+                [verdict],
+                "{stdout}"
+            );
             assert_eq!(stdout.matches(summary).count(), 1, "{stdout}");
             assert_eq!(stdout.matches("Source matches").count(), 1, "{stdout}");
             assert!(stdout.contains(address), "{stdout}");
@@ -738,7 +749,7 @@ fn legacy_firewall_wiring_is_unknown_with_sync_guidance() {
         let human = fixture.run(&["check", address], &[]);
         assert_eq!(human.status.code(), Some(1));
         let stdout = String::from_utf8_lossy(&human.stdout);
-        assert!(stdout.contains("UNKNOWN"), "{stdout}");
+        assert_eq!(stdout.lines().next(), Some("[UNKNOWN] UNKNOWN"), "{stdout}");
         assert!(stdout.contains("Legacy strict"), "{stdout}");
         let normalized = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(normalized.contains("sudo kidobo sync"), "{stdout}");
@@ -761,7 +772,14 @@ fn human_unknown_check_keeps_the_probe_failure_and_one_recovery_hint() {
     );
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.matches("[UNKNOWN] UNKNOWN").count(), 1, "{stdout}");
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| *line == "[UNKNOWN] UNKNOWN")
+            .count(),
+        1,
+        "{stdout}"
+    );
     assert_eq!(
         stdout.matches("Operation not permitted").count(),
         1,
@@ -825,6 +843,7 @@ fn legacy_ipset_reports_family_counts_and_uses_direct_membership_tests() {
 fn ipset_probe_failures_leave_membership_unknown() {
     for (mode, expect_retry, diagnostic) in [
         ("denied", false, "Operation not permitted"),
+        ("dangling", false, "address family differs"),
         ("malformed", true, "lacks an entry count"),
         ("oversized", true, "byte limit"),
     ] {

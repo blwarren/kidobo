@@ -892,15 +892,26 @@ fn publisher_marks_suffixed_versions_as_prereleases_without_changing_latest() {
 
 #[test]
 fn publisher_reconciles_lost_atomic_push_reply() {
-    for (reply, confirmed) in [("lost", true), ("unreadable", false)] {
+    for (reply, expected_status) in [
+        ("lost", 0),
+        ("unreadable", 1),
+        ("wrong-main", 1),
+        ("wrong-tag", 1),
+        ("missing-peeled-tag", 1),
+    ] {
         let fixture = ReleaseFixture::new();
+        let original_head = fixture.head();
         let output = run_with_confirmation(
             fixture
                 .publisher_command()
                 .env("KIDOBO_TEST_PUSH_REPLY", reply),
             "y\n",
         );
-        assert_eq!(output.status.success(), confirmed, "{output:?}");
+        assert_eq!(
+            output.status.code(),
+            Some(expected_status),
+            "{reply}: {output:?}"
+        );
         assert!(fixture.tag_exists() && fixture.remote_tag_exists(RELEASE_TAG));
         let artifacts = fixture.artifact_root(RELEASE_TAG);
         for name in [
@@ -910,10 +921,28 @@ fn publisher_reconciles_lost_atomic_push_reply() {
         ] {
             assert!(artifacts.join(name).is_file());
         }
+        let checksum = Command::new("sha256sum")
+            .args(["--check", "SHA256SUMS"])
+            .current_dir(&artifacts)
+            .output()
+            .expect("verify retained release checksum");
+        assert_success(&checksum, "verify retained release checksum");
+        assert!(
+            read_to_string_with_limit(&artifacts.join("release-notes.md"), FIXTURE_LOG_READ_LIMIT)
+                .contains("- Test release behavior.")
+        );
+        let confirmed = expected_status == 0;
         assert_eq!(fixture.gh_release_dir.join("published").exists(), confirmed);
         if !confirmed {
+            assert_eq!(fixture.head(), original_head, "{reply}: local main changed");
+            assert!(!fixture.gh_release_dir.join("draft").exists(), "{reply}");
+            let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
+            assert!(!events.contains(" merge --ff-only "), "{reply}");
+            assert!(!events.contains("gh release create "), "{reply}");
+            assert!(!events.contains("gh release edit "), "{reply}");
             assert!(
-                String::from_utf8_lossy(&output.stderr).contains("Atomic push outcome uncertain")
+                String::from_utf8_lossy(&output.stderr).contains("Atomic push outcome uncertain"),
+                "{reply}: {output:?}"
             );
         }
     }

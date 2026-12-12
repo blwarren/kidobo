@@ -21,26 +21,7 @@ use crate::builtin_sources::BuiltinSource;
 use crate::cache_generation::StagedGeneration;
 use crate::github_meta::{GithubMetaSource, prepare_github_meta_safelist};
 use crate::http_cache::{CacheSource, prepare_iplist_with_cache};
-use crate::http_client::{HttpClient, ReqwestHttpClient};
-
-struct CancellableHttpClient<'a, C: ?Sized> {
-    inner: &'a C,
-    cancellation: &'a dyn kidobo_app::ports::Cancellation,
-}
-
-impl<C: HttpClient + ?Sized> HttpClient for CancellableHttpClient<'_, C> {
-    fn fetch(
-        &self,
-        request: crate::http_client::HttpRequest,
-    ) -> Result<crate::http_client::HttpResponse, crate::http_client::HttpClientError> {
-        self.cancellation.check().map_err(|error| {
-            crate::http_client::HttpClientError::Request {
-                reason: error.to_string(),
-            }
-        })?;
-        self.inner.fetch(request)
-    }
-}
+use crate::http_client::{CancellableHttpClient, HttpClient, ReqwestHttpClient};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{url}: {source}")]

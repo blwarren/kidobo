@@ -6,7 +6,7 @@ use super::{
 use crate::AppError;
 use crate::paths::{ConfigRequirement, PathResolutionInput};
 use crate::ports::{ConfigRepository, LockManager, PathResolver};
-use crate::temporary_bans::TemporaryBanRepository;
+use crate::temporary_bans::{TemporaryBanReader, TemporaryBanRepository};
 use kidobo_core::blocklist::{BlocklistDocument, UnbanIndexPlan, UnbanTargetIndex};
 use kidobo_core::network::CanonicalCidr;
 use kidobo_core::temporary_bans::TemporaryBans;
@@ -88,7 +88,7 @@ pub struct UnbanPreparationDependencies<'a> {
     /// Local blocklist persistence adapter.
     pub repository: &'a dyn BlocklistRepository,
     /// Persistent temporary IP and ASN bans.
-    pub temporary_bans: &'a dyn TemporaryBanRepository,
+    pub temporary_bans: &'a dyn TemporaryBanReader,
 }
 
 /// Ports required to apply an IP and CIDR unban decision.

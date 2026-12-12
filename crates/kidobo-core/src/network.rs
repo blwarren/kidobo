@@ -206,18 +206,6 @@ pub fn subtract_safelist_ipv6(candidates: &[Ipv6Cidr], safelist: &[Ipv6Cidr]) ->
     intervals_to_ipv6_cidrs_from_merged(&carved)
 }
 
-#[cfg(test)]
-pub(crate) fn intervals_to_ipv4_cidrs(intervals: &[IntervalU32]) -> Vec<Ipv4Cidr> {
-    let merged = merge_intervals_u32_owned(intervals.to_vec());
-    intervals_to_ipv4_cidrs_from_merged(&merged)
-}
-
-#[cfg(test)]
-pub(crate) fn intervals_to_ipv6_cidrs(intervals: &[IntervalU128]) -> Vec<Ipv6Cidr> {
-    let merged = merge_intervals_u128_owned(intervals.to_vec());
-    intervals_to_ipv6_cidrs_from_merged(&merged)
-}
-
 #[must_use]
 /// Returns whether two same-family CIDRs share at least one address.
 ///
@@ -600,12 +588,12 @@ mod tests {
 
     use super::{
         CanonicalCidr, IntervalU32, IntervalU128, Ipv4Cidr, Ipv6Cidr, block_end_u32,
-        block_end_u128, cidr_overlaps, collapse_ipv4, collapse_ipv6, intervals_to_ipv4_cidrs,
-        intervals_to_ipv6_cidrs, ipv4_mask, ipv4_to_interval, ipv6_mask, ipv6_to_interval,
-        is_aligned_u32, is_aligned_u128, largest_prefix_u32, largest_prefix_u128,
-        merge_intervals_u32, merge_intervals_u128, parse_ip_cidr_non_strict, parse_ip_cidr_strict,
-        radix_sort_intervals_u32_by_start, split_by_family, subtract_safelist_ipv4,
-        subtract_safelist_ipv6,
+        block_end_u128, cidr_overlaps, collapse_ipv4, collapse_ipv6,
+        intervals_to_ipv4_cidrs_from_merged, intervals_to_ipv6_cidrs_from_merged, ipv4_mask,
+        ipv4_to_interval, ipv6_mask, ipv6_to_interval, is_aligned_u32, is_aligned_u128,
+        largest_prefix_u32, largest_prefix_u128, merge_intervals_u32, merge_intervals_u128,
+        parse_ip_cidr_non_strict, parse_ip_cidr_strict, radix_sort_intervals_u32_by_start,
+        split_by_family, subtract_safelist_ipv4, subtract_safelist_ipv6,
     };
 
     #[test]
@@ -794,22 +782,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["10.0.0.0/22", "10.0.5.0/24"]
         );
+
+        let hosts = [
+            Ipv4Cidr::from_parts(0x0a00_0000, 32),
+            Ipv4Cidr::from_parts(0x0a00_0001, 32),
+        ];
+        assert_eq!(
+            collapse_ipv4(&hosts),
+            [Ipv4Cidr::from_parts(0x0a00_0000, 31)]
+        );
     }
 
     #[test]
-    fn collapse_ipv6_merges_adjacent_networks() {
+    fn collapse_ipv6_sorts_disjoint_and_merges_adjacent_networks() {
+        let base = 0x2001_0db8_0000_0000_0000_0000_0000_0000;
+        let low = Ipv6Cidr::from_parts(base, 127);
+        let high = Ipv6Cidr::from_parts(base + 4, 127);
+        assert_eq!(collapse_ipv6(&[high, low]), [low, high]);
+
         let collapsed = collapse_ipv6(&[
-            Ipv6Cidr::from_parts(0x2001_0db8_0000_0000_0000_0000_0000_0000, 65),
+            Ipv6Cidr::from_parts(base, 65),
             Ipv6Cidr::from_parts(0x2001_0db8_0000_0000_8000_0000_0000_0000, 65),
         ]);
 
-        assert_eq!(
-            collapsed,
-            vec![Ipv6Cidr::from_parts(
-                0x2001_0db8_0000_0000_0000_0000_0000_0000,
-                64
-            )]
-        );
+        assert_eq!(collapsed, [Ipv6Cidr::from_parts(base, 64)]);
     }
 
     #[test]
@@ -1496,7 +1492,7 @@ mod tests {
 
     #[test]
     fn minimal_cidr_regeneration_from_intervals() {
-        let cidrs = intervals_to_ipv4_cidrs(&[IntervalU32 {
+        let cidrs = intervals_to_ipv4_cidrs_from_merged(&[IntervalU32 {
             start: 0x0a00_0002,
             end: 0x0a00_0005,
         }]);
@@ -1509,7 +1505,7 @@ mod tests {
             ]
         );
 
-        let cidrs_v6 = intervals_to_ipv6_cidrs(&[IntervalU128 {
+        let cidrs_v6 = intervals_to_ipv6_cidrs_from_merged(&[IntervalU128 {
             start: 0x2001_0db8_0000_0000_0000_0000_0000_0002,
             end: 0x2001_0db8_0000_0000_0000_0000_0000_0003,
         }]);
@@ -1525,7 +1521,7 @@ mod tests {
     #[test]
     fn interval_regeneration_covers_ipv4_boundary_shapes() {
         assert_eq!(
-            intervals_to_ipv4_cidrs(&[IntervalU32 {
+            intervals_to_ipv4_cidrs_from_merged(&[IntervalU32 {
                 start: 0x0a00_0001,
                 end: 0x0a00_0001,
             }]),
@@ -1533,7 +1529,7 @@ mod tests {
         );
 
         assert_eq!(
-            intervals_to_ipv4_cidrs(&[IntervalU32 {
+            intervals_to_ipv4_cidrs_from_merged(&[IntervalU32 {
                 start: 0x0a00_0002,
                 end: 0x0a00_0003,
             }]),
@@ -1541,7 +1537,7 @@ mod tests {
         );
 
         assert_eq!(
-            intervals_to_ipv4_cidrs(&[IntervalU32 {
+            intervals_to_ipv4_cidrs_from_merged(&[IntervalU32 {
                 start: 0x0a00_0003,
                 end: 0x0a00_0006,
             }]),
@@ -1553,7 +1549,7 @@ mod tests {
         );
 
         assert_eq!(
-            intervals_to_ipv4_cidrs(&[IntervalU32 {
+            intervals_to_ipv4_cidrs_from_merged(&[IntervalU32 {
                 start: u32::MAX - 2,
                 end: u32::MAX,
             }]),
@@ -1569,7 +1565,7 @@ mod tests {
         let base = 0x2001_0db8_0000_0000_0000_0000_0000_0000_u128;
 
         assert_eq!(
-            intervals_to_ipv6_cidrs(&[IntervalU128 {
+            intervals_to_ipv6_cidrs_from_merged(&[IntervalU128 {
                 start: base + 1,
                 end: base + 1,
             }]),
@@ -1577,7 +1573,7 @@ mod tests {
         );
 
         assert_eq!(
-            intervals_to_ipv6_cidrs(&[IntervalU128 {
+            intervals_to_ipv6_cidrs_from_merged(&[IntervalU128 {
                 start: base + 2,
                 end: base + 3,
             }]),
@@ -1585,7 +1581,7 @@ mod tests {
         );
 
         assert_eq!(
-            intervals_to_ipv6_cidrs(&[IntervalU128 {
+            intervals_to_ipv6_cidrs_from_merged(&[IntervalU128 {
                 start: base + 3,
                 end: base + 6,
             }]),
@@ -1597,7 +1593,7 @@ mod tests {
         );
 
         assert_eq!(
-            intervals_to_ipv6_cidrs(&[IntervalU128 {
+            intervals_to_ipv6_cidrs_from_merged(&[IntervalU128 {
                 start: u128::MAX - 2,
                 end: u128::MAX,
             }]),
@@ -1611,7 +1607,7 @@ mod tests {
     #[test]
     fn interval_regeneration_covers_full_address_spaces() {
         assert_eq!(
-            intervals_to_ipv4_cidrs(&[IntervalU32 {
+            intervals_to_ipv4_cidrs_from_merged(&[IntervalU32 {
                 start: 0,
                 end: u32::MAX,
             }]),
@@ -1619,50 +1615,11 @@ mod tests {
         );
 
         assert_eq!(
-            intervals_to_ipv6_cidrs(&[IntervalU128 {
+            intervals_to_ipv6_cidrs_from_merged(&[IntervalU128 {
                 start: 0,
                 end: u128::MAX,
             }]),
             vec![Ipv6Cidr::from_parts(0, 0)]
-        );
-    }
-
-    #[test]
-    fn interval_regeneration_merges_adjacent_input_intervals() {
-        let cidrs = intervals_to_ipv4_cidrs(&[
-            IntervalU32 {
-                start: 0x0a00_0000,
-                end: 0x0a00_0000,
-            },
-            IntervalU32 {
-                start: 0x0a00_0001,
-                end: 0x0a00_0001,
-            },
-        ]);
-
-        assert_eq!(cidrs, vec![Ipv4Cidr::from_parts(0x0a00_0000, 31)]);
-    }
-
-    #[test]
-    fn interval_regeneration_sorts_unsorted_ipv6_input_intervals() {
-        let base = 0x2001_0db8_0000_0000_0000_0000_0000_0000_u128;
-        let cidrs = intervals_to_ipv6_cidrs(&[
-            IntervalU128 {
-                start: base + 4,
-                end: base + 5,
-            },
-            IntervalU128 {
-                start: base,
-                end: base + 1,
-            },
-        ]);
-
-        assert_eq!(
-            cidrs,
-            vec![
-                Ipv6Cidr::from_parts(base, 127),
-                Ipv6Cidr::from_parts(base + 4, 127),
-            ]
         );
     }
 }

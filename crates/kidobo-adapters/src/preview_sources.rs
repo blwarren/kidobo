@@ -18,9 +18,7 @@ use crate::blocklist_file::load_blocklist_networks;
 use crate::builtin_sources::BuiltinSource;
 use crate::github_meta::read_github_meta_for_preview;
 use crate::http_cache::{ReadOnlyIplist, ReadOnlyIplistError, read_iplist_for_preview};
-use crate::http_client::{
-    HttpClient, HttpClientError, HttpRequest, HttpResponse, ReqwestHttpClient,
-};
+use crate::http_client::{CancellableHttpClient, HttpClient, ReqwestHttpClient};
 use crate::sync_sources::{MAX_REMOTE_FETCH_WORKERS, remote_aggregate_limit};
 
 struct Provider {
@@ -85,22 +83,6 @@ fn local(context: &PreviewSourceContext<'_>) -> Result<PreviewSourceLoad, AppErr
         networks: load_blocklist_networks(&context.sync.paths.blocklist_file)?,
         notices: Vec::new(),
     }))
-}
-
-struct CancellableClient<'a> {
-    inner: &'a ReqwestHttpClient,
-    cancellation: &'a dyn kidobo_app::ports::Cancellation,
-}
-
-impl HttpClient for CancellableClient<'_> {
-    fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
-        self.cancellation
-            .check()
-            .map_err(|error| HttpClientError::Request {
-                reason: error.to_string(),
-            })?;
-        self.inner.fetch(request)
-    }
 }
 
 fn client(context: &PreviewSourceContext<'_>, user_agent: &str) -> Option<ReqwestHttpClient> {
@@ -200,7 +182,7 @@ fn read_chunk<'a>(
     client: Option<&ReqwestHttpClient>,
 ) -> Vec<RemoteRead<'a>> {
     read_chunk_with(context.sync.cancellation, urls, |url| {
-        let client = client.map(|inner| CancellableClient {
+        let client = client.map(|inner| CancellableHttpClient {
             inner,
             cancellation: context.sync.cancellation,
         });
@@ -253,7 +235,7 @@ fn github(
         return Ok(disabled(source_id));
     }
     let client = client(context, user_agent);
-    let cancellable = client.as_ref().map(|inner| CancellableClient {
+    let cancellable = client.as_ref().map(|inner| CancellableHttpClient {
         inner,
         cancellation: context.sync.cancellation,
     });
@@ -350,6 +332,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::http_client::{HttpClientError, HttpRequest, HttpResponse};
     use kidobo_app::paths::ResolvedPaths;
     use kidobo_app::source::SyncSourceContext;
     use kidobo_core::config::Config;

@@ -757,6 +757,7 @@ fn cache_inspection_failures_are_not_missing_sources() {
 #[test]
 fn selected_cache_entry_inspection_failures_are_reported() {
     use kidobo_adapters::cached_sources::load_remote_sources;
+    use kidobo_adapters::source_load::SourceLoadError;
 
     let temp = TempDir::new().expect("tempdir");
     let path = temp.path().join("source.iplist");
@@ -765,6 +766,7 @@ fn selected_cache_entry_inspection_failures_are_reported() {
         .expect_err("metadata loop")
         .raw_os_error();
     let error = load_remote_sources(temp.path()).expect_err("selected entry cannot be inspected");
+    assert!(matches!(&error, SourceLoadError::CacheDirEntry { path, .. } if path == temp.path()));
     assert_eq!(io_cause(&error).raw_os_error(), expected);
     fs::remove_file(&path).expect("remove loop");
 
@@ -912,6 +914,42 @@ fn asn_cache_deletion_handles_symlinks_and_reports_parent_errors() {
     let error = delete_asn_cache_file(64512, &path.join("nested"))
         .expect_err("failed removal is not missing cache");
     assert_eq!(io_cause(&error).kind(), io::ErrorKind::NotADirectory);
+}
+
+#[cfg(unix)]
+#[test]
+fn system_executor_bounds_each_output_stream_at_16_mib() {
+    use kidobo_adapters::command_runner::{
+        CommandExecutor, CommandRequest, CommandRunnerError, SystemCommandExecutor,
+    };
+    const LIMIT: usize = 16 * 1024 * 1024;
+    for stderr in [false, true] {
+        let run = |bytes: usize| {
+            let redirect = if stderr { " >&2" } else { "" };
+            SystemCommandExecutor.execute(&CommandRequest {
+                program: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    format!("exec head -c {bytes} /dev/zero{redirect}").into(),
+                ],
+                timeout: std::time::Duration::from_secs(10),
+            })
+        };
+        let result = run(LIMIT).expect("output at the limit");
+        assert!(result.status.success());
+        assert_eq!(
+            (result.stdout.len(), result.stderr.len()),
+            if stderr { (0, LIMIT) } else { (LIMIT, 0) }
+        );
+        let Err(CommandRunnerError::Output { source, .. }) = run(LIMIT + 1) else {
+            panic!("expected an output error one byte over the limit, stderr={stderr}");
+        };
+        assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            source.to_string(),
+            format!("command output exceeds {LIMIT} byte limit")
+        );
+    }
 }
 
 #[test]

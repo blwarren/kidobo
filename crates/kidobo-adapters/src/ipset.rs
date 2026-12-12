@@ -43,7 +43,7 @@ impl From<AddressFamily> for IpsetFamily {
 }
 
 impl IpsetFamily {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Inet => "inet",
             Self::Inet6 => "inet6",
@@ -284,7 +284,15 @@ fn parse_ipset_info(stdout: &str, expected_name: &str) -> Result<IpsetSetInfo, S
         return Err(format!("unexpected set name `{name}`"));
     }
     let set_type = field("Type:")?;
-    let mut tokens = field("Header:")?.split_whitespace();
+    let family = parse_ipset_header_family(field("Header:")?)?;
+    Ok(IpsetSetInfo {
+        set_type: set_type.to_string(),
+        family,
+    })
+}
+
+pub(crate) fn parse_ipset_header_family(header: &str) -> Result<IpsetFamily, String> {
+    let mut tokens = header.split_whitespace();
     let family = tokens
         .find(|&token| token == "family")
         .and_then(|_| tokens.next())
@@ -292,16 +300,11 @@ fn parse_ipset_info(stdout: &str, expected_name: &str) -> Result<IpsetSetInfo, S
     if tokens.any(|token| token == "family") {
         return Err("ambiguous family in `Header:` field".to_string());
     }
-    let family = match family {
-        "inet" => IpsetFamily::Inet,
-        "inet6" => IpsetFamily::Inet6,
-        other => return Err(format!("unsupported family `{other}`")),
-    };
-
-    Ok(IpsetSetInfo {
-        set_type: set_type.to_string(),
-        family,
-    })
+    match family {
+        "inet" => Ok(IpsetFamily::Inet),
+        "inet6" => Ok(IpsetFamily::Inet6),
+        other => Err(format!("unsupported family `{other}`")),
+    }
 }
 
 /// Creates a managed set idempotently from its full specification.
@@ -343,10 +346,8 @@ pub fn create_ipset(
 fn generate_temp_set_name(base_set_name: &str) -> String {
     let suffix = random_hex_suffix(8);
     let max_base_len = IPSET_NAME_MAX_LEN.saturating_sub(suffix.len() + 1);
-    let mut base = truncate_to_max_bytes(base_set_name, max_base_len).to_string();
-    if base.is_empty() {
-        base = "kidobo".to_string();
-    }
+    let (base, _) = base_set_name.split_at(base_set_name.floor_char_boundary(max_base_len));
+    let base = if base.is_empty() { "kidobo" } else { base };
 
     format!("{base}-{suffix}")
 }
@@ -560,18 +561,6 @@ fn create_restore_script_file() -> Result<(std::fs::File, PathBuf), IpsetError> 
     })
 }
 
-fn truncate_to_max_bytes(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-
-    let mut idx = max_bytes;
-    while idx > 0 && !input.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    &input[..idx]
-}
-
 fn random_hex_suffix(length: usize) -> String {
     let now_nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -594,7 +583,7 @@ mod tests {
     use super::{
         IpsetCommandRunner, IpsetError, IpsetFamily, IpsetSetSpec, RESTORE_SCRIPT_READ_LIMIT,
         atomic_replace_ipset_values, ensure_ipset_exists, generate_temp_set_name,
-        is_unsupported_terse_option_result, truncate_to_max_bytes, write_restore_script,
+        is_unsupported_terse_option_result, write_restore_script,
     };
     use crate::command_runner::{CommandResult, CommandRunnerError, ProcessStatus};
     use crate::limited_io::read_to_string_with_limit;
@@ -705,10 +694,16 @@ mod tests {
 
     #[test]
     fn temp_set_name_truncates_on_utf8_boundaries() {
-        let name = generate_temp_set_name("kidobo-ääääääääääääääää");
-
-        assert!(name.starts_with("kidobo-"));
-        assert!(name.len() <= 31);
+        for (base, expected) in [
+            ("kidobo-ääääääää", "kidobo-äääääää"),
+            ("kidobo6-ääääääää", "kidobo6-äääääää"),
+        ] {
+            let name = generate_temp_set_name(base);
+            let (prefix, suffix) = name.rsplit_once('-').expect("suffix delimiter");
+            assert_eq!(prefix, expected);
+            assert_eq!(suffix.len(), 8);
+            assert!(name.len() <= 31);
+        }
     }
 
     #[test]
@@ -860,15 +855,27 @@ mod tests {
 
     #[test]
     fn ensure_existing_ipset_rejects_malformed_inspection_output() {
-        let runner = MockRunner::new(vec![Ok(CommandResult {
-            status: ProcessStatus::Exited(0),
-            stdout: "Name: kidobo\nHeader: hashsize 1024\n".to_string(),
-            stderr: String::new(),
-        })]);
-
-        let err = ensure_ipset_exists(&runner, &test_spec(IpsetFamily::Inet))
-            .expect_err("malformed inspection");
-        assert!(matches!(err, IpsetError::MalformedInspection { .. }));
+        for fields in [
+            "Header: hashsize 1024",
+            "Type: hash:net\nHeader: hashsize 1024",
+            "Type: hash:net\nHeader: family",
+            "Type: hash:net\nHeader: family inet family",
+            "Type: hash:net\nHeader: family inet family inet",
+            "Type: hash:net\nHeader: family inet family inet6",
+        ] {
+            let runner = MockRunner::new(vec![Ok(CommandResult {
+                status: ProcessStatus::Exited(0),
+                stdout: format!("Name: kidobo\n{fields}\n"),
+                stderr: String::new(),
+            })]);
+            let err = ensure_ipset_exists(&runner, &test_spec(IpsetFamily::Inet))
+                .expect_err("malformed inspection");
+            assert!(
+                matches!(err, IpsetError::MalformedInspection { .. }),
+                "{fields}"
+            );
+            assert_eq!(runner.invocations().len(), 1);
+        }
     }
 
     #[test]
@@ -1022,13 +1029,6 @@ mod tests {
                 .iter()
                 .all(|path| !path.exists())
         );
-    }
-
-    #[test]
-    fn byte_truncation_preserves_prefix_and_utf8_boundaries() {
-        assert_eq!(truncate_to_max_bytes("abcdefgh", 4), "abcd");
-        assert_eq!(truncate_to_max_bytes("aéb", 2), "a");
-        assert_eq!(truncate_to_max_bytes("aéb", 3), "aé");
     }
 
     #[test]

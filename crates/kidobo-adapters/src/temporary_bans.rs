@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kidobo_app::AppError;
-use kidobo_app::temporary_bans::{Clock, TemporaryBanRepository};
+use kidobo_app::temporary_bans::{Clock, TemporaryBanReader, TemporaryBanRepository};
 use kidobo_core::temporary_bans::{TemporaryBans, parse_temporary_bans, serialize_temporary_bans};
 
 use crate::limited_io::{read_optional_string_with_limit, write_string_atomic_with_limit};
@@ -17,13 +17,7 @@ pub const TEMPORARY_BANS_READ_LIMIT: usize = 16 * 1024 * 1024;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FileTemporaryBanRepository;
 
-impl kidobo_app::preview::TemporaryBanReader for FileTemporaryBanRepository {
-    fn load(&self, path: &Path) -> Result<TemporaryBans, AppError> {
-        TemporaryBanRepository::load(self, path)
-    }
-}
-
-impl TemporaryBanRepository for FileTemporaryBanRepository {
+impl TemporaryBanReader for FileTemporaryBanRepository {
     fn load(&self, path: &Path) -> Result<TemporaryBans, AppError> {
         let Some(contents) = read_optional_string_with_limit(path, TEMPORARY_BANS_READ_LIMIT)
             .map_err(|error| state_error(path, error))?
@@ -32,7 +26,9 @@ impl TemporaryBanRepository for FileTemporaryBanRepository {
         };
         parse_temporary_bans(&contents).map_err(|error| state_error(path, error))
     }
+}
 
+impl TemporaryBanRepository for FileTemporaryBanRepository {
     fn save(&self, path: &Path, state: &TemporaryBans) -> Result<(), AppError> {
         save_with_limit(path, state, TEMPORARY_BANS_READ_LIMIT)
     }

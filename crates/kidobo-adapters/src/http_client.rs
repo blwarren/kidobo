@@ -85,6 +85,20 @@ pub trait HttpClient {
     fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, HttpClientError>;
 }
 
+pub(crate) struct CancellableHttpClient<'a, C: ?Sized> {
+    pub(crate) inner: &'a C,
+    pub(crate) cancellation: &'a dyn kidobo_app::ports::Cancellation,
+}
+
+impl<C: HttpClient + ?Sized> HttpClient for CancellableHttpClient<'_, C> {
+    fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
+        self.cancellation
+            .check()
+            .map_err(|error| request_error(error.to_string()))?;
+        self.inner.fetch(request)
+    }
+}
+
 /// Reqwest-backed client enforcing same-origin redirects and bounded bodies.
 #[derive(Debug, Clone)]
 pub struct ReqwestHttpClient {
@@ -103,7 +117,7 @@ impl ReqwestHttpClient {
     #[must_use]
     /// Creates a client with the default user agent and an explicit request timeout.
     pub fn with_timeout(request_timeout: Duration) -> Self {
-        Self::new_with_timeout(default_user_agent(), request_timeout)
+        Self::with_user_agent_and_timeout(default_user_agent(), request_timeout)
     }
 
     /// Creates a client with explicit user agent and request timeout.
@@ -111,10 +125,6 @@ impl ReqwestHttpClient {
         user_agent: impl Into<String>,
         request_timeout: Duration,
     ) -> Self {
-        Self::new_with_timeout(user_agent, request_timeout)
-    }
-
-    fn new_with_timeout(user_agent: impl Into<String>, request_timeout: Duration) -> Self {
         let client = reqwest::blocking::Client::builder()
             .redirect(redirect::Policy::none())
             .build()
@@ -197,7 +207,6 @@ impl HttpClient for ReqwestHttpClient {
             }
 
             let status = response.status();
-            let headers = response.headers().clone();
             let body = if status == StatusCode::OK {
                 if response.content_length().is_some_and(|length| {
                     length > u64::try_from(request.max_body_bytes).unwrap_or(u64::MAX)
@@ -215,8 +224,8 @@ impl HttpClient for ReqwestHttpClient {
                 status,
                 body,
                 validator_scope: Some(scope),
-                etag: header_to_string(&headers, ETAG),
-                last_modified: header_to_string(&headers, LAST_MODIFIED),
+                etag: header_to_string(response.headers(), ETAG),
+                last_modified: header_to_string(response.headers(), LAST_MODIFIED),
             });
         }
         Err(request_error("too many redirects"))
@@ -553,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn reqwest_http_client_enforces_max_body_bytes_while_reading() {
+    fn reqwest_http_client_rejects_an_oversized_content_length_before_reading() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let addr = listener.local_addr().expect("listener addr");
 
@@ -562,14 +571,9 @@ mod tests {
             let mut request_buf = [0_u8; 1024];
             let _ = socket.read(&mut request_buf).expect("read request");
 
-            let body = b"0123456789";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
+            // A client that waits for the body would see a truncated response.
             socket
-                .write_all(response.as_bytes())
-                .and_then(|()| socket.write_all(body))
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n")
                 .expect("write response");
         });
 
@@ -585,9 +589,9 @@ mod tests {
             .expect_err("oversized body should fail");
 
         let HttpClientError::Request { reason } = err else {
-            panic!("body read should fail during the request");
+            panic!("oversized content length should fail during the request");
         };
-        assert!(reason.contains("exceeds max"));
+        assert_eq!(reason, "response body exceeds max 4 bytes");
 
         server.join().expect("server thread");
     }

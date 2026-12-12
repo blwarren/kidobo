@@ -50,10 +50,17 @@ pub(super) fn executable(path: &Path, body: &str) {
     fs::set_permissions(path, permissions).expect("make test executable");
 }
 
-fn command_metadata_text(dir: &Path, id: usize) -> Result<String> {
-    let document: serde_json::Value = serde_json::from_str(&read_text(&dir.join("results.json"))?)?;
-    Ok(serde_json::to_string(&document["commands"][id - 1])?)
+fn command_metadata(dir: &Path, id: usize) -> Result<serde_json::Value> {
+    let mut document: serde_json::Value =
+        serde_json::from_str(&read_text(&dir.join("results.json"))?)?;
+    document
+        .get_mut("commands")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|records| records.iter_mut().find(|record| record["id"] == id))
+        .map(serde_json::Value::take)
+        .ok_or_else(|| format!("missing command {id}").into())
 }
+
 fn command_output(dir: &Path, id: usize, stream: &str) -> Result<String> {
     let transcript = read_text(&dir.join("transcript.log"))?;
     let marker = format!(" | command {id} | {stream}] ");
@@ -1300,10 +1307,7 @@ fn runner_records_nonzero_exit_and_keeps_both_output_streams() {
         command_output(temp.path(), 1, "stderr").expect("read stderr log"),
         "stderr evidence\n"
     );
-    let metadata: serde_json::Value = serde_json::from_str(
-        &command_metadata_text(temp.path(), 1).expect("read command metadata"),
-    )
-    .expect("parse command metadata");
+    let metadata = command_metadata(temp.path(), 1).expect("read command metadata");
     assert_eq!(metadata["code"], 17);
     assert_eq!(
         metadata["program"],
@@ -1322,9 +1326,7 @@ fn runner_records_spawn_failure_metadata() {
         .expect_err("missing program must fail");
 
     assert!(error.to_string().contains("failed to start"));
-    let metadata: serde_json::Value =
-        serde_json::from_str(&command_metadata_text(temp.path(), 1).expect("read spawn metadata"))
-            .expect("parse spawn metadata");
+    let metadata = command_metadata(temp.path(), 1).expect("read spawn metadata");
     assert_eq!(metadata["code"], serde_json::Value::Null);
     assert!(
         metadata["error"]
@@ -1355,10 +1357,7 @@ fn runner_timeout_kills_descendants_in_its_process_group() {
         .expect_err("command must time out");
 
     assert!(error.to_string().contains("timed out"));
-    let metadata: serde_json::Value = serde_json::from_str(
-        &command_metadata_text(temp.path(), 1).expect("read timeout metadata"),
-    )
-    .expect("parse timeout metadata");
+    let metadata = command_metadata(temp.path(), 1).expect("read timeout metadata");
     assert_eq!(metadata["args"], json!(["--probe"]));
     assert_eq!(metadata["code"], serde_json::Value::Null);
     assert_eq!(metadata["error"], "timed out");
@@ -1416,10 +1415,7 @@ fn runner_records_interruption_metadata() {
         !program.with_extension("started").exists(),
         "cancelled command must never spawn"
     );
-    let metadata: serde_json::Value = serde_json::from_str(
-        &command_metadata_text(temp.path(), 1).expect("read interruption metadata"),
-    )
-    .expect("parse interruption metadata");
+    let metadata = command_metadata(temp.path(), 1).expect("read interruption metadata");
     assert_eq!(metadata["code"], serde_json::Value::Null);
     assert_eq!(metadata["error"], "interrupted");
     assert!(metadata["seconds"].as_f64().is_some());
@@ -1748,7 +1744,7 @@ fn command_remains_running_on_disk_until_guest_checks_are_validated() -> Result<
             Err(error) => return Err(error.into()),
         }
     };
-    let pending = command_metadata_text(temp.path(), 1);
+    let pending = command_metadata(temp.path(), 1);
     writer.write_all(br#"{"version":1,"profiles":{"test":{"run":{"missing":1}}}}"#)?;
     drop(writer);
     let error = command
@@ -1756,11 +1752,10 @@ fn command_remains_running_on_disk_until_guest_checks_are_validated() -> Result<
         .expect("join command")
         .expect_err("missing required guest check");
 
-    let pending: serde_json::Value = serde_json::from_str(&pending?)?;
+    let pending = pending?;
     assert_eq!(pending["status"], "running");
     assert!(pending["code"].is_null());
-    let recorded: serde_json::Value =
-        serde_json::from_str(&command_metadata_text(temp.path(), 1)?)?;
+    let recorded = command_metadata(temp.path(), 1)?;
     assert_eq!(recorded["code"], 0);
     assert_eq!(recorded["status"], "error");
     assert_eq!(
