@@ -87,7 +87,7 @@ pub fn execute<E: From<AppError>>(
     let paths = dependencies
         .paths
         .resolve(&request.paths, ConfigRequirement::Optional)?;
-    let (config, notices) = match dependencies.configs.load(&paths.config_file) {
+    let (config, mut notices) = match dependencies.configs.load(&paths.config_file) {
         Ok(config) => (Some(config), Vec::new()),
         Err(error) => (
             None,
@@ -113,7 +113,7 @@ pub fn execute<E: From<AppError>>(
         temporary_bans: &temporary_bans,
         cutoff,
     };
-    let source_entries = dependencies.sources.load(&context)?;
+    let source_entries = dependencies.sources.load(&context, &mut notices)?;
     dependencies.cancellation.check()?;
 
     let mut total_count = 0;
@@ -224,6 +224,7 @@ mod tests {
             &self,
             _context: &OfflineLookupContext<'_>,
             entries: &mut Vec<LookupSourceEntry>,
+            _notices: &mut Vec<crate::source::Notice>,
         ) -> Result<(), AppError> {
             entries.push(LookupSourceEntry {
                 source_label: Arc::from("cache:test"),
@@ -331,6 +332,7 @@ mod tests {
                 &self,
                 context: &OfflineLookupContext<'_>,
                 entries: &mut Vec<LookupSourceEntry>,
+                _notices: &mut Vec<crate::source::Notice>,
             ) -> Result<(), AppError> {
                 assert!(context.config.is_none());
                 assert_eq!(context.cutoff, 100);

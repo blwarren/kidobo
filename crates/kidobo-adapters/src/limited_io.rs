@@ -19,6 +19,35 @@ pub fn read_to_string_with_limit(path: &Path, max_bytes: usize) -> io::Result<St
     String::from_utf8(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
+/// Only an absent directory entry represents an empty optional source.
+pub(crate) fn read_optional_string_with_limit(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    match read_to_string_with_limit(path, max_bytes) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A broken link to the data directory hides both sources at once.
+            for entry in path.ancestors() {
+                match fs::symlink_metadata(entry) {
+                    Err(missing) if missing.kind() == io::ErrorKind::NotFound => {}
+                    Err(other) => return Err(other),
+                    Ok(metadata) if metadata.is_symlink() && !entry.try_exists()? => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("dangling symlink at {}", entry.display()),
+                        ));
+                    }
+                    Ok(_) if entry == path => return Err(error),
+                    Ok(_) => break,
+                }
+            }
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Reads the entire file while enforcing a byte limit.
 ///
 /// # Errors

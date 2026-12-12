@@ -5,11 +5,12 @@ use std::path::Path;
 
 use kidobo_app::flush::{FirewallFamily as AppFirewallFamily, FlushBackend};
 use kidobo_app::paths::PathResolutionInput;
+use kidobo_app::sync::ManagedSetSpec;
 use kidobo_core::AddressFamily;
 use kidobo_core::config::FirewallBackend;
 
 use crate::command_runner::{SudoCommandRunner, SystemCommandExecutor};
-use crate::ipset::{IpsetCommandRunner, is_missing_set_result};
+use crate::ipset::{IpsetCommandRunner, destroy_managed_ipset};
 use crate::iptables::{FirewallCommandRunner, FirewallFamily, cleanup_firewall_wiring};
 
 /// Flush backend using injected firewall and ipset command runners.
@@ -114,17 +115,8 @@ where
         Ok(())
     }
 
-    fn destroy_ipset(&self, set_name: &str) -> Result<(), String> {
-        let args = ["destroy", set_name];
-        let rendered = crate::command_common::display_command("ipset", &args);
-        match IpsetCommandRunner::run(&self.runner, "ipset", &args) {
-            Ok(result) if result.status.success() || is_missing_set_result(&result) => Ok(()),
-            Ok(result) => Err(format!(
-                "{rendered} failed (status={:?} stderr={})",
-                result.status, result.stderr
-            )),
-            Err(error) => Err(format!("{rendered} execution failed ({error})")),
-        }
+    fn destroy_ipset(&self, spec: &ManagedSetSpec) -> Result<(), String> {
+        destroy_managed_ipset(&self.runner, &spec.set_name, &spec.set_type, spec.family)
     }
 
     fn clear_remote_cache(&self, path: &Path) -> std::io::Result<()> {
@@ -207,6 +199,13 @@ mod tests {
                     .map(|arg| arg.to_string_lossy().into_owned())
                     .collect(),
             ));
+            if args.first() == Some(&std::ffi::OsStr::new("list")) {
+                return Ok(CommandResult {
+                    status: ProcessStatus::Exited(0),
+                    stdout: "Name: kidobo\nType: hash:net\nHeader: family inet\n".into(),
+                    stderr: String::new(),
+                });
+            }
             self.outcome.borrow_mut().take().expect("outcome")
         }
     }
@@ -226,13 +225,29 @@ mod tests {
         })
     }
 
+    fn spec() -> super::ManagedSetSpec {
+        let config = kidobo_core::config::Config::from_toml_str("[ipset]\nset_name = 'kidobo'")
+            .expect("config");
+        kidobo_app::sync::EnforcementPlan::from_config(&config).ipv4
+    }
+
     fn assert_destroy_call(backend: &CommandFlushBackend<Runner>, set_name: &str) {
         assert_eq!(
             backend.runner.calls.borrow().as_slice(),
-            [(
-                "ipset".to_string(),
-                vec!["destroy".to_string(), set_name.to_string()]
-            )]
+            [
+                (
+                    "ipset".to_string(),
+                    vec![
+                        "list".to_string(),
+                        set_name.to_string(),
+                        "-terse".to_string()
+                    ]
+                ),
+                (
+                    "ipset".to_string(),
+                    vec!["destroy".to_string(), set_name.to_string()]
+                )
+            ]
         );
     }
 
@@ -327,7 +342,7 @@ mod tests {
             stderr: String::new(),
         }));
 
-        backend.destroy_ipset("kidobo").expect("success");
+        backend.destroy_ipset(&spec()).expect("success");
 
         assert_destroy_call(&backend, "kidobo");
     }
@@ -340,7 +355,7 @@ mod tests {
             stderr: "The set with the given name does not exist".to_string(),
         }));
 
-        backend.destroy_ipset("kidobo").expect("missing is success");
+        backend.destroy_ipset(&spec()).expect("missing is success");
 
         assert_destroy_call(&backend, "kidobo");
     }
@@ -353,7 +368,7 @@ mod tests {
             stderr: "busy".to_string(),
         }));
 
-        let error = backend.destroy_ipset("kidobo").expect_err("must fail");
+        let error = backend.destroy_ipset(&spec()).expect_err("must fail");
         assert_eq!(
             error,
             "ipset destroy kidobo failed (status=Exited(1) stderr=busy)"
@@ -371,7 +386,7 @@ mod tests {
         }));
 
         let error = backend
-            .destroy_ipset("kidobo")
+            .destroy_ipset(&spec())
             .expect_err("signal must fail");
         assert_eq!(
             error,
@@ -389,7 +404,7 @@ mod tests {
         let backend = backend_with_outcome(Err(error));
 
         let error = backend
-            .destroy_ipset("kidobo")
+            .destroy_ipset(&spec())
             .expect_err("runner error must fail");
         assert_eq!(
             error,

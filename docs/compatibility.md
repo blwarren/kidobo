@@ -55,6 +55,8 @@ a configuration path containing invalid UTF-8 uses a display string in
 `configuration_path` and includes the exact native bytes in `configuration_path_bytes`.
 Paths representable as UTF-8 omit the byte array. `last_successful_sync` is
 currently always `null`. Unavailable observations appear as `null` or `unknown`.
+Both backends report enforcement as `unknown` when a migration receipt cannot
+be validated or a native receipt awaits the [upgrade check](operations.md#switch-firewall-backends).
 
 `check IP` accepts one IPv4 or IPv6 address, not a CIDR. Its verdict is
 `blocked`, `not_blocked`, or `unknown` for Kidobo's managed rules on the incoming
@@ -62,8 +64,8 @@ packet path. Verified blocked and not-blocked results exit `0`, unknown exits
 `1`, and invalid syntax exits `2`. The `offline_matches` array contains
 saved or cached overlaps independent of the live verdict. For a 6to4 target,
 an IPv4 match retains its original source label and IPv4 entry. An empty array can
-also mean that the lookup could not run. Check `offline_notices` for
-diagnostics.
+also mean that the lookup could not run. `offline_notices` includes lookup
+errors and warnings for unevaluated ASN and GitHub safelist caches.
 `blocked` means incoming traffic is blocked except tracked `ESTABLISHED,RELATED`
 packets in the reply direction. This preserves replies to server-initiated
 requests, subject to the host's other firewall rules. Incoming traffic on

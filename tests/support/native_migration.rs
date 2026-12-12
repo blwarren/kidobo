@@ -58,8 +58,88 @@ fn assert_native_receipt(fixture: &Fixture, pending: bool) {
     let path = fixture.root.path().join("kidobo-firewall-backend.json");
     let contents = read_to_string_with_limit(&path, 64 * 1024).expect("read receipt");
     let receipt: serde_json::Value = serde_json::from_str(&contents).expect("parse receipt");
+    assert_eq!(receipt["version"], 2);
     assert_eq!(receipt["native"], true);
     assert_eq!(receipt["pending"], pending);
+}
+
+#[test]
+fn native_reconciliation_cleans_reversed_switches_and_old_completed_receipts() {
+    for old_receipt in [false, true] {
+        for flush in [false, true] {
+            let fixture = Fixture::new("nftables", true);
+            assert!(fixture.sync(None).status.success());
+            for family in ["iptables", "ip6tables"] {
+                seed_unrelated_legacy_chain(&fixture, family);
+            }
+            fixture.configure("iptables", true);
+            let interrupted = fixture.sync(Some("verify-legacy-ip6"));
+            assert_eq!(interrupted.status.code(), Some(1), "{interrupted:?}");
+            assert_iptables_sets(&fixture, true);
+            fixture.configure("nftables", true);
+            let path = fixture.root.path().join("kidobo-firewall-backend.json");
+            if old_receipt {
+                // A previous release could mark the reversal complete while both paths remained.
+                fs::write(
+                    &path,
+                    r#"{"version":1,"native":true,"pending":false,"legacy":[]}"#,
+                )
+                .expect("old receipt");
+            }
+            if flush {
+                let output = fixture.run(&["flush", "--yes"], None);
+                assert!(output.status.success(), "{output:?}");
+                assert_native_state(&fixture, None, None);
+                assert!(!path.try_exists().expect("removed receipt"));
+            } else {
+                let output = fixture.sync(None);
+                assert!(output.status.success(), "{output:?}");
+                assert_native_receipt(&fixture, false);
+                let repeat = fixture.sync(Some("discover-ip"));
+                assert!(repeat.status.success(), "{repeat:?}");
+            }
+            for family in ["iptables", "ip6tables"] {
+                assert_legacy_wiring(&fixture, family, false);
+            }
+            assert_iptables_sets(&fixture, false);
+            fixture.assert_saved_bans();
+        }
+    }
+}
+
+#[test]
+fn native_upgrade_requires_discovery_and_verification_even_without_legacy_rules() {
+    let fixture = Fixture::new("nftables", true);
+    assert!(fixture.sync(None).status.success());
+    let path = fixture.root.path().join("kidobo-firewall-backend.json");
+    let old = r#"{"version":1,"native":true,"pending":false,"legacy":[]}"#;
+    fs::write(&path, old).expect("previous version");
+    fixture.clear_events();
+    let failed = fixture.sync(Some("discover-ip"));
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert_eq!(
+        read_to_string_with_limit(&path, 1024).expect("old receipt"),
+        old
+    );
+    assert!(fixture.batch_events().is_empty(), "{:?}", fixture.events());
+    let failed = fixture.sync(Some("verify-native-ip6"));
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert_eq!(fixture.batch_events(), ["apply ip6", "apply ip"]);
+    assert_native_receipt(&fixture, true);
+    assert!(fixture.sync(None).status.success());
+    assert_native_receipt(&fixture, false);
+    assert!(fixture.sync(Some("discover-ip")).status.success());
+}
+
+#[test]
+fn native_switch_is_pending_before_iptables_artifacts_can_be_left_behind() {
+    let fixture = Fixture::new("nftables", true);
+    assert!(fixture.sync(None).status.success());
+    fixture.configure("iptables", true);
+    fs::write(fixture.root.path().join("data/blocklist.txt"), "invalid\n").expect("bad source");
+    let failed = fixture.sync(None);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert_native_receipt(&fixture, true);
 }
 
 fn assert_native_state(fixture: &Fixture, ipv4: Option<&str>, ipv6: Option<&str>) {

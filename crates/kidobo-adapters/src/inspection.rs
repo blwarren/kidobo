@@ -367,12 +367,12 @@ impl<E: CommandExecutor> SystemLiveProbe<E> {
                     "A firewall backend switch needs a successful kidobo sync".to_string(),
                 );
             }
-            Err(error) if backend == FirewallBackend::Nftables => {
+            Err(error) => {
                 return Some(format!(
                     "Unable to verify firewall migration state: {error}"
                 ));
             }
-            Ok(false) | Err(_) => {}
+            Ok(false) => {}
         }
         if backend != FirewallBackend::Nftables {
             return None;

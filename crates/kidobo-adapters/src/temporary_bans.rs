@@ -8,7 +8,7 @@ use kidobo_app::AppError;
 use kidobo_app::temporary_bans::{Clock, TemporaryBanRepository};
 use kidobo_core::temporary_bans::{TemporaryBans, parse_temporary_bans, serialize_temporary_bans};
 
-use crate::limited_io::{read_to_string_with_limit, write_string_atomic_with_limit};
+use crate::limited_io::{read_optional_string_with_limit, write_string_atomic_with_limit};
 
 /// Maximum accepted temporary-ban state size, matching the local blocklist bound.
 pub const TEMPORARY_BANS_READ_LIMIT: usize = 16 * 1024 * 1024;
@@ -25,12 +25,10 @@ impl kidobo_app::preview::TemporaryBanReader for FileTemporaryBanRepository {
 
 impl TemporaryBanRepository for FileTemporaryBanRepository {
     fn load(&self, path: &Path) -> Result<TemporaryBans, AppError> {
-        let contents = match read_to_string_with_limit(path, TEMPORARY_BANS_READ_LIMIT) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(TemporaryBans::default());
-            }
-            Err(error) => return Err(state_error(path, error)),
+        let Some(contents) = read_optional_string_with_limit(path, TEMPORARY_BANS_READ_LIMIT)
+            .map_err(|error| state_error(path, error))?
+        else {
+            return Ok(TemporaryBans::default());
         };
         parse_temporary_bans(&contents).map_err(|error| state_error(path, error))
     }
@@ -88,6 +86,7 @@ mod tests {
     use std::fs::File;
 
     use super::*;
+    use crate::limited_io::read_to_string_with_limit;
     use kidobo_core::network::parse_ip_cidr_strict;
 
     #[test]

@@ -41,7 +41,8 @@ class Package:
 
 def check_policy(root: Path) -> list[str]:
     """Reject exceptions that could silently bypass the repository allowlist."""
-    policy = tomllib.loads((root / "deny.toml").read_text())
+    with (root / "deny.toml").open("rb") as stream:
+        policy = tomllib.load(stream)
     licenses = policy["licenses"]
     if licenses.get("exceptions") or licenses.get("clarify") or licenses.get("private"):
         raise ValueError("license overrides require explicit review")
@@ -188,11 +189,11 @@ def select_license(package: Package, files: dict[str, bytes]) -> str:
 
 def render(packages: list[Package], root: Path) -> str:
     """Group identical texts and retain their package and source file attribution."""
-    approved = tomllib.loads((root / "licenses/aws-lc.toml").read_text())
-    channel = tomllib.loads((root / "rust-toolchain.toml").read_text())["toolchain"][
-        "channel"
-    ]
-    runtime = (root / "licenses/runtime.txt").read_text()
+    with (root / "licenses/aws-lc.toml").open("rb") as stream:
+        approved = tomllib.load(stream)
+    with (root / "rust-toolchain.toml").open("rb") as stream:
+        channel = tomllib.load(stream)["toolchain"]["channel"]
+    runtime = (root / "licenses/runtime.txt").read_text(encoding="utf-8")
     if f"runtime {channel} ({TARGET})" not in runtime:
         raise ValueError("review licenses/runtime.txt for the pinned release toolchain")
 

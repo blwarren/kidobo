@@ -166,7 +166,8 @@ pub struct AsnUnbanDependencies<'a> {
 /// # Errors
 ///
 /// Returns an error when paths, ASN parsing or resolution, locking, configuration loading, or the
-/// required configuration update fails.
+/// required configuration update fails, or when blocklist durability cannot be confirmed after
+/// duplicate cleanup. The ASN configuration may already have been saved.
 pub fn execute_ban_asn(
     request: &AsnBanRequest,
     dependencies: &AsnBanDependencies<'_>,
@@ -244,6 +245,7 @@ pub fn execute_ban_asn(
         dependencies.repository,
     ) {
         Ok(removed) => removed,
+        Err(error @ AppError::BlocklistDurability { .. }) => return Err(error),
         Err(error) => {
             notices.push(Notice::warning(format!(
                 "ASN ban duplicate cleanup failed after config update: {error}"
@@ -348,7 +350,9 @@ fn remove_exact_duplicates(
     let removal_indexes: HashSet<_> = exact_match_indexes(document.networks(), duplicates)
         .into_iter()
         .collect();
-    if !removal_indexes.is_empty() {
+    if removal_indexes.is_empty() {
+        repository.confirm_durable(path)?;
+    } else {
         repository.write(path, &document.without_entries(&removal_indexes))?;
     }
     Ok(removal_indexes.len())

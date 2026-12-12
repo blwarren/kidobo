@@ -12,7 +12,7 @@ use kidobo_core::config::{FirewallBackend, IPSET_NAME_MAX_LEN};
 use serde::{Deserialize, Serialize};
 
 use crate::command_runner::{CommandResult, CommandRunnerError};
-use crate::ipset::{IpsetCommandRunner, is_missing_set_result};
+use crate::ipset::{IpsetCommandRunner, destroy_managed_ipset};
 use crate::iptables::{
     FirewallCommandRunner, FirewallFamily, KIDOBO_CHAIN_NAME, KIDOBO_STAGING_CHAIN_NAME,
     check_managed_references, cleanup_firewall_wiring, managed_block_rule, matches_reply_exemption,
@@ -21,7 +21,7 @@ use crate::iptables::{
 use crate::{limited_io, lock, nftables, path};
 
 const RECEIPT_LIMIT: usize = 64 * 1024;
-const RECEIPT_VERSION: u8 = 1;
+const RECEIPT_VERSION: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 enum LegacyBackend {
@@ -51,6 +51,16 @@ struct LegacyWiring {
 impl LegacyWiring {
     fn family(&self) -> FirewallFamily {
         family(self.ipv6)
+    }
+
+    fn verify_references(&self, current: &BTreeSet<String>) -> Result<(), String> {
+        if !current.is_subset(&self.sets) {
+            let binary = self.backend.program(self.family());
+            return Err(format!(
+                "Kidobo legacy set references changed in {binary}; review the old rules before retrying"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -109,10 +119,23 @@ fn read_receipt(path: &Path) -> Result<Receipt, String> {
         format!("firewall backend state exceeds {limit} bytes")
     })
     .map_err(|err| err.to_string())?;
-    let receipt: Receipt = serde_json::from_slice(&bytes)
+    let mut receipt: Receipt = serde_json::from_slice(&bytes)
         .map_err(|err| format!("invalid firewall backend state: {err}"))?;
+    // Version 1 could mark a reversed handoff complete with legacy rules still active.
+    // Readers report it as pending until a locked operation completes discovery.
+    if receipt.version == 1 {
+        receipt.pending |= receipt.native;
+        receipt.version = RECEIPT_VERSION;
+    }
+    let mut bindings = BTreeSet::new();
     if receipt.version != RECEIPT_VERSION
+        || (receipt.pending && !receipt.native)
+        || (!receipt.pending && !receipt.legacy.is_empty())
         || receipt.legacy.len() > 4
+        || receipt
+            .legacy
+            .iter()
+            .any(|wiring| !bindings.insert((wiring.backend, wiring.ipv6)))
         || receipt
             .legacy
             .iter()
@@ -319,8 +342,19 @@ fn observe<R: FirewallCommandRunner + IpsetCommandRunner>(
     desired: FirewallBackend,
 ) -> Result<Receipt, String> {
     let mut receipt = read_receipt(&receipt_path(input)?)?;
-    if desired == FirewallBackend::Nftables && !receipt.native {
-        receipt.legacy = discover_legacy(runner, input)?;
+    if desired == FirewallBackend::Nftables && (!receipt.native || receipt.pending) {
+        // Preserve the identities of busy sets even after their chains have been removed.
+        for found in discover_legacy(runner, input)? {
+            if let Some(saved) = receipt
+                .legacy
+                .iter()
+                .find(|saved| saved.backend == found.backend && saved.ipv6 == found.ipv6)
+            {
+                saved.verify_references(&found.sets)?;
+            } else {
+                receipt.legacy.push(found);
+            }
+        }
     }
     Ok(receipt)
 }
@@ -374,10 +408,10 @@ pub(crate) fn prepare<R: FirewallCommandRunner + IpsetCommandRunner>(
     verify_cleanup_tools(runner, &receipt, desired)?;
     let switching = match desired {
         FirewallBackend::Iptables => receipt.native,
-        FirewallBackend::Nftables => !receipt.legacy.is_empty(),
+        FirewallBackend::Nftables => receipt.pending || !receipt.legacy.is_empty(),
     };
     let native = receipt.native || desired == FirewallBackend::Nftables;
-    if receipt.native != native || receipt.pending != switching {
+    if receipt.native != native || switching {
         receipt.pending = switching;
         receipt.native = native;
         store_receipt(&receipt_path(input)?, &receipt)?;
@@ -406,7 +440,7 @@ fn cleanup_legacy<R: FirewallCommandRunner + IpsetCommandRunner>(
     }
     for (set, ipv6) in sets {
         if !failed_sets.contains(set)
-            && let Err(err) = remove_legacy_set(runner, set, ipv6)
+            && let Err(err) = destroy_managed_ipset(runner, set, "hash:net", address_family(ipv6))
         {
             failures.push(err);
         }
@@ -426,27 +460,34 @@ fn remove_legacy_wiring<R: FirewallCommandRunner>(
     let binary = runner.binary;
     let listing = checked(runner.run(binary, &["-w", "5", "-S"]), binary)?;
     if let Some(current) = legacy_sets(family, &listing.stdout)? {
-        if !current.is_subset(&wiring.sets) {
-            return Err(format!(
-                "Kidobo legacy set references changed in {binary}; review the old rules before retrying"
-            ));
-        }
+        wiring.verify_references(&current)?;
         cleanup_firewall_wiring(runner, family).map_err(|err| err.to_string())?;
     }
     Ok(())
 }
 
-fn remove_legacy_set(runner: &dyn IpsetCommandRunner, set: &str, ipv6: bool) -> Result<(), String> {
-    if crate::ipset::is_managed_migration_set(runner, set, ipv6)? {
-        let result = IpsetCommandRunner::run(runner, "ipset", &["destroy", set]);
-        if !result.as_ref().is_ok_and(is_missing_set_result) {
-            checked(result, &format!("remove old ipset {set}"))?;
-        }
+/// Completes only the handoff prepared before activation, after both families verify.
+pub(crate) fn finish_switch<R: FirewallCommandRunner + IpsetCommandRunner>(
+    runner: &R,
+    input: &PathResolutionInput,
+    desired: FirewallBackend,
+) -> Result<(), String> {
+    let path = receipt_path(input)?;
+    let receipt = read_receipt(&path)?;
+    if !receipt.pending {
+        return Err("missing pending firewall backend state".to_owned());
     }
-    Ok(())
+    remove_residue(runner, &receipt, desired)?;
+    store_receipt(
+        &path,
+        &Receipt {
+            native: desired == FirewallBackend::Nftables,
+            ..Receipt::default()
+        },
+    )
 }
 
-/// Removes discovered artifacts of the previous backend after successful activation or during flush.
+/// Removes the other backend's artifacts during full flush, preserving retry state.
 ///
 /// # Errors
 ///
@@ -456,16 +497,22 @@ pub fn cleanup_residue<R: FirewallCommandRunner + IpsetCommandRunner>(
     input: &PathResolutionInput,
     desired: FirewallBackend,
 ) -> Result<(), String> {
-    let path = receipt_path(input)?;
     let mut receipt = observe(runner, input, desired)?;
+    if desired == FirewallBackend::Nftables && !receipt.legacy.is_empty() {
+        receipt.pending = true;
+        receipt.native = true;
+        store_receipt(&receipt_path(input)?, &receipt)?;
+    }
+    remove_residue(runner, &receipt, desired)
+}
+
+fn remove_residue<R: FirewallCommandRunner + IpsetCommandRunner>(
+    runner: &R,
+    receipt: &Receipt,
+    desired: FirewallBackend,
+) -> Result<(), String> {
     match desired {
-        FirewallBackend::Nftables if !receipt.legacy.is_empty() => {
-            receipt.pending = true;
-            receipt.native = true;
-            store_receipt(&path, &receipt)?;
-            cleanup_legacy(runner, &receipt)?;
-            receipt.legacy.clear();
-        }
+        FirewallBackend::Nftables => cleanup_legacy(runner, receipt),
         FirewallBackend::Iptables if receipt.native => {
             let failures = [AddressFamily::Ipv4, AddressFamily::Ipv6]
                 .into_iter()
@@ -481,12 +528,10 @@ pub fn cleanup_residue<R: FirewallCommandRunner + IpsetCommandRunner>(
             if !failures.is_empty() {
                 return Err(failures.join("; "));
             }
-            receipt = Receipt::default();
+            Ok(())
         }
-        _ => return Ok(()),
+        FirewallBackend::Iptables => Ok(()),
     }
-    receipt.pending = false;
-    store_receipt(&path, &receipt)
 }
 
 #[cfg(test)]
@@ -630,14 +675,43 @@ mod tests {
         assert!(prepare(&kernel, &input, FirewallBackend::Nftables).expect("prepare"));
         assert!(kernel.legacy_jump.get());
         let failure =
-            cleanup_residue(&kernel, &input, FirewallBackend::Nftables).expect_err("busy old set");
+            finish_switch(&kernel, &input, FirewallBackend::Nftables).expect_err("busy old set");
         assert!(failure.contains("original-name"));
         assert!(!kernel.legacy_chain.get());
         assert!(pending(&input, FirewallBackend::Nftables).expect("pending receipt"));
         assert!(prepare(&kernel, &input, FirewallBackend::Nftables).expect("retry"));
-        cleanup_residue(&kernel, &input, FirewallBackend::Nftables).expect("finish cleanup");
+        finish_switch(&kernel, &input, FirewallBackend::Nftables).expect("finish cleanup");
         assert!(native_active(&input).expect("completed receipt"));
         assert!(!pending(&input, FirewallBackend::Nftables).expect("complete"));
+    }
+
+    #[test]
+    fn retry_rejects_changed_set_references_before_activation_or_flush() {
+        let temp = tempfile::tempdir().expect("state directory");
+        let input = fixture_input(&temp);
+        let kernel = Kernel::default();
+        kernel.legacy_chain.set(true);
+        kernel.legacy_jump.set(true);
+        let path = receipt_path(&input).expect("receipt path");
+        let saved = Receipt {
+            native: true,
+            pending: true,
+            legacy: vec![LegacyWiring {
+                backend: LegacyBackend::Nft,
+                ipv6: false,
+                sets: BTreeSet::from(["previous-name".to_owned()]),
+            }],
+            ..Receipt::default()
+        };
+        store_receipt(&path, &saved).expect("previous switch");
+        for error in [
+            prepare(&kernel, &input, FirewallBackend::Nftables).expect_err("unsafe switch"),
+            check_cleanup(&kernel, &input, FirewallBackend::Nftables).expect_err("unsafe flush"),
+        ] {
+            assert!(error.contains("set references changed"), "{error}");
+            assert_eq!(read_receipt(&path).expect("preserved receipt"), saved);
+            assert!(kernel.legacy_jump.get() && kernel.legacy_chain.get());
+        }
     }
 
     #[test]
@@ -648,12 +722,12 @@ mod tests {
         assert!(!prepare(&kernel, &input, FirewallBackend::Nftables).expect("fresh native"));
         assert!(prepare(&kernel, &input, FirewallBackend::Iptables).expect("rollback"));
         kernel.nft_fail_ipv4.set(true);
-        cleanup_residue(&kernel, &input, FirewallBackend::Iptables)
+        finish_switch(&kernel, &input, FirewallBackend::Iptables)
             .expect_err("IPv4 cleanup failure");
         assert_eq!(*kernel.nft_family_reads.borrow(), ["ip", "ip6"]);
         assert!(pending(&input, FirewallBackend::Iptables).expect("preserved receipt"));
         kernel.nft_fail_ipv4.set(false);
-        cleanup_residue(&kernel, &input, FirewallBackend::Iptables).expect("finish rollback");
+        finish_switch(&kernel, &input, FirewallBackend::Iptables).expect("finish rollback");
         assert!(!pending(&input, FirewallBackend::Iptables).expect("complete"));
     }
 }

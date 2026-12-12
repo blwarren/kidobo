@@ -20,6 +20,74 @@ use tempfile::TempDir;
 const PRERELEASE_VERSION: &str = "0.12.0-rc.1";
 const PRERELEASE_TAG: &str = "v0.12.0-rc.1";
 
+fn release_build_command(fixture: &CommandFixture) -> Command {
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("Justfile"),
+        fixture.repo.join("Justfile"),
+    )
+    .expect("copy release recipe");
+    fs::write(
+        fixture.repo.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"1.98.0\"\n",
+    )
+    .expect("write fixture toolchain");
+    write_executable(
+        &fixture.fake_bin.join("rustup"),
+        r#"#!/bin/bash
+[[ "$*" == 'which --toolchain 1.98.0 rustc' ]] || exit 91
+printf '%s\n' '/fixture toolchain/bin/rustc'
+if [[ "$KIDOBO_TEST_RUSTUP_FAIL" == 1 ]]; then
+    echo 'compiler lookup failed' >&2
+    exit 42
+fi
+"#,
+    );
+    write_executable(
+        &fixture.fake_bin.join("cargo"),
+        r#"#!/bin/bash
+printf '%s\n' "$1" "$RUSTUP_TOOLCHAIN" "$RUSTC" >> "$KIDOBO_TEST_EVENT_LOG"
+"#,
+    );
+    let mut command = Command::new("just");
+    command
+        .current_dir(&fixture.repo)
+        .arg("build-release")
+        .env("PATH", path_with_prefix(&fixture.fake_bin))
+        .env("KIDOBO_TEST_EVENT_LOG", &fixture.event_log)
+        .env("KIDOBO_TEST_RUSTUP_FAIL", "0")
+        .env("RUSTUP_TOOLCHAIN", "nightly")
+        .env("RUSTC", "/other/bin/rustc");
+    command
+}
+
+#[test]
+fn release_build_overrides_inherited_toolchain_and_compiler() {
+    let fixture = CommandFixture::new();
+    let output = release_build_command(&fixture)
+        .output()
+        .expect("run release build with fake tools");
+    assert_success(&output, "build with reviewed compiler");
+    assert_eq!(
+        read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT),
+        "build\n1.98.0\n/fixture toolchain/bin/rustc\n"
+    );
+}
+
+#[test]
+fn release_build_stops_before_cargo_when_compiler_lookup_fails() {
+    let fixture = CommandFixture::new();
+    let output = release_build_command(&fixture)
+        .env("KIDOBO_TEST_RUSTUP_FAIL", "1")
+        .output()
+        .expect("run release build with failed compiler lookup");
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("compiler lookup failed"));
+    assert!(
+        !fixture.event_log.exists(),
+        "Cargo ran despite failed lookup"
+    );
+}
+
 #[test]
 fn failed_release_note_listing_preserves_the_previous_changelog() {
     let temp = TempDir::new().expect("tempdir");

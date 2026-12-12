@@ -1,6 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -166,6 +167,139 @@ fn ipv4_exemption_carves_an_independent_six_to_four_ban_until_removed() {
         let batch = fixture.native_batch("ip6").expect("applied IPv6 batch");
         assert_batch_entries(&batch, &[expected]);
     }
+}
+
+fn assert_dangling_source_preserves_bans(name: &str, remaining: &str) {
+    let fixture = Fixture::new("nftables", true);
+    let data = fixture.root.path().join("data");
+    let source = data.join(name);
+    let target = data.join("linked-source");
+    fs::rename(&source, &target).expect("move saved source");
+    symlink(&target, &source).expect("link saved source");
+
+    let initial = fixture.sync(None);
+    assert!(initial.status.success(), "{initial:?}");
+    let ipv4 = fixture.native_batch("ip").expect("IPv4 batch");
+    let ipv6 = fixture.native_batch("ip6").expect("IPv6 batch");
+    assert_batch_entries(&ipv4, &["203.0.113.0/24", "192.0.2.7"]);
+    fixture.clear_events();
+    fs::remove_file(&target).expect("make source link dangling");
+    for args in [
+        &["sync"][..],
+        &["sync", "--dry-run"],
+        &["lookup", "203.0.113.7"],
+        &["bans"],
+    ] {
+        let output = fixture.run(args, None);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(name)
+                && String::from_utf8_lossy(&output.stderr).contains("dangling symlink"),
+            "{output:?}"
+        );
+    }
+    let doctor = fixture.run(&["doctor", "--format", "json"], None);
+    let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).expect("doctor JSON");
+    assert!(
+        report["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .any(|check| {
+                let detail = check["detail"].as_str().expect("detail");
+                check["status"] == "FAIL"
+                    && detail.contains(name)
+                    && detail.contains("dangling symlink")
+            }),
+        "{report}"
+    );
+    assert!(fixture.batch_events().is_empty(), "{:?}", fixture.events());
+    assert_eq!(fixture.native_batch("ip").as_ref(), Some(&ipv4));
+    assert_eq!(fixture.native_batch("ip6").as_ref(), Some(&ipv6));
+
+    fs::remove_file(&source).expect("remove dangling link");
+    let absent = fixture.sync(None);
+    assert!(absent.status.success(), "{absent:?}");
+    assert_batch_entries(
+        &fixture.native_batch("ip").expect("IPv4 batch"),
+        &[remaining],
+    );
+}
+
+#[test]
+fn dangling_data_directory_link_preserves_bans() {
+    let fixture = Fixture::new("nftables", true);
+    let data = fixture.root.path().join("data");
+    let target = fixture.root.path().join("saved");
+    fs::rename(&data, &target).expect("move data directory");
+    symlink(&target, &data).expect("link data directory");
+    assert!(fixture.sync(None).status.success());
+    fixture.clear_events();
+    fs::rename(&target, fixture.root.path().join("offline")).expect("break directory link");
+    let output = fixture.sync(None);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("dangling symlink"));
+    assert!(fixture.batch_events().is_empty(), "{:?}", fixture.events());
+}
+
+#[test]
+fn dangling_blocklist_link_preserves_bans() {
+    assert_dangling_source_preserves_bans("blocklist.txt", "192.0.2.7");
+}
+
+#[test]
+fn dangling_temporary_state_link_preserves_bans() {
+    assert_dangling_source_preserves_bans("temporary-bans.toml", "203.0.113.0/24");
+}
+
+#[test]
+fn asn_cleanup_requires_durable_blocklist_before_apply_and_on_retry() {
+    let fixture = Fixture::new("nftables", true);
+    let root = fixture.root.path();
+    let cache = root.join("cache/asn");
+    fs::create_dir(&cache).expect("ASN cache directory");
+    fs::write(cache.join("as64512.iplist"), "203.0.113.0/24\n").expect("fresh ASN cache");
+    writeln!(
+        OpenOptions::new()
+            .append(true)
+            .open(root.join("config/config.toml"))
+            .expect("open config"),
+        "[asn]\nbanned = [64512]"
+    )
+    .expect("save permanent ASN");
+    let data = root.join("data");
+    let blocklist = data.join("blocklist.txt");
+    let permissions = fs::metadata(&data).expect("data directory").permissions();
+    let apply = || fixture.run(&["ban", "--asn", "64512", "--apply"], None);
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o300)).expect("write and traverse only");
+    let first = apply();
+    let published = fs::metadata(&blocklist).expect("published blocklist").ino();
+    let retry = apply();
+    fs::set_permissions(&data, permissions).expect("restore directory access");
+    for output in [first, retry] {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("could not confirm durability"),
+            "{output:?}"
+        );
+    }
+    assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+    assert_eq!(
+        read_to_string_with_limit(&blocklist, 1024).expect("visible cleanup"),
+        "2001:db8::/64\n"
+    );
+
+    let recovered = apply();
+    assert!(recovered.status.success(), "{recovered:?}");
+    assert_eq!(fixture.batch_events(), ["apply ip6", "apply ip"]);
+    assert_eq!(
+        fs::metadata(&blocklist).expect("durable blocklist").ino(),
+        published
+    );
+    assert_batch_entries(
+        &fixture.native_batch("ip").expect("IPv4 batch"),
+        &["203.0.113.0/24", "192.0.2.7"],
+    );
 }
 
 fn assert_attempted_refills(fixture: &Fixture, old_batches: [Option<&str>; 2]) {

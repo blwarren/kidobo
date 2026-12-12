@@ -13,9 +13,12 @@ and paths, see [Configuration](configuration.md).
 - [Remove managed enforcement](#remove-managed-enforcement) or [uninstall Kidobo](#uninstall-safely).
 
 File inputs, including `--file` target lists, configuration, local sources, and
-caches, must resolve to regular files. Symlinks to regular files are supported;
-named pipes, sockets, directories, and devices are rejected. Save streamed
-input to a regular file before passing its path to Kidobo.
+caches, must resolve to regular files. Kidobo supports symlinks to regular
+files and rejects named pipes, sockets, directories, and devices. Save streamed
+input to a regular file before passing its path to Kidobo. An absent local
+blocklist or temporary-ban file contributes no bans. A dangling symlink to
+either file or its directory stops sync before set replacement. Restore the
+target or correct the link.
 
 ## First setup
 
@@ -124,6 +127,12 @@ enabled family before removing the previous rules. An interrupted switch
 or incomplete cleanup can leave both backends enforcing. Correct the reported
 failure and rerun sync to finish the switch.
 
+After upgrading, the first native sync or full flush checks for leftover
+iptables rules if the runtime receipt is missing or uses version 1. Keep
+the old firewall tools available for that check. A successful native sync
+writes a version 2 receipt. Later native syncs skip discovery unless a switch
+is interrupted or the receipt is lost, for example after a reboot.
+
 To switch back, set `backend = "iptables"`, restore its tools, and run sync
 with `nft` still available for cleanup. Keep Kidobo's native tables out of
 external firewall persistence scripts. The Kidobo timer rebuilds them after
@@ -135,11 +144,11 @@ counters when the action and set timeout match. Leave the empty
 `kidobo_refresh_…` chain under Kidobo's control. It protects updates against
 stale transactions.
 
-Before downgrading a native installation to v0.16.0–v0.16.2, use the newer
-binary to switch to iptables. Complete the sync and confirm that
+Before downgrading a native installation to v0.17.0 or earlier, use the
+current binary to switch to iptables. Complete the sync and confirm that
 `sudo kidobo status` verifies the iptables wiring for every enabled family
-before installing the older binary. Those versions cannot recognize tables
-with a refresh marker.
+before installing the older binary. This clears the version 2 receipt that
+older versions cannot read and removes native tables with refresh markers.
 
 ## Preview a sync
 
@@ -267,7 +276,8 @@ the incoming packet path. Other host rules can also block traffic.
 - `UNKNOWN` means the evidence is incomplete or inconsistent. For example, if
   IPv6 is disabled but its managed blocking rule is still active, inspect the
   reported wiring and run `sudo kidobo sync` to reconcile it. An incomplete
-  backend switch can also leave the live state unknown.
+  backend switch, a pending upgrade check, or an unreadable backend receipt
+  also leaves enforcement unknown. Check the reported error before retrying sync.
 
 With the native nftables backend, `check` allows up to 30 seconds for the
 address lookup. If the lookup times out or fails, the verdict is `UNKNOWN`
@@ -276,7 +286,9 @@ the reason in its output and in the JSON field `family.detail`.
 
 Use `sudo kidobo check IP --format json` for the full probe evidence. The
 `offline_matches` field lists saved or cached overlaps, which can be stale or
-pending sync. See the [compatibility contract](compatibility.md#read-only-inspection-commands)
+pending sync. Check `offline_notices` for skipped ASN or GitHub safelist
+caches. These notices leave the live verdict unchanged.
+See the [compatibility contract](compatibility.md#read-only-inspection-commands)
 for exit codes and JSON fields.
 
 `sudo kidobo bans` lists only operator-managed local IP/CIDR and ASN entries. It
@@ -346,7 +358,9 @@ Inspect the failure and run
 because IPv4 and IPv6 set replacements are separate. If a permanent source
 edit reports a directory-sync failure, retry the same ban or unban command.
 The changed file can already be visible. The retry confirms durability before
-starting a requested sync.
+starting a requested sync. This also applies when `ban --asn` saves the ASN
+and removes exact duplicates from the local blocklist. The ASN can already
+be saved even if confirming the blocklist change fails.
 
 ### Temporary bans
 
@@ -470,6 +484,11 @@ Full cleanup checks the configured backend's tools before removing rules or clea
 cache. The iptables backend requires `ipset`, `iptables`, and `ip6tables`
 even when IPv6 is disabled. The native nftables backend requires `nft`.
 Remaining rules from an interrupted backend switch can require both tool sets.
+Kidobo leaves an ipset in place if it cannot verify its name, type, and address
+family. Full flush reports incomplete cleanup. A sync with IPv6 disabled warns
+if it cannot safely remove the old IPv6 set. Check the configured set names
+and the reported mismatch before retrying.
+
 Both forms of flush clear the remote-feed and GitHub metadata caches. ASN
 prefix caches are stored separately and survive a flush. Cache-only flush
 has no firewall-tool prerequisite.

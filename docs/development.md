@@ -12,6 +12,9 @@ Development uses Rust 1.99.1, pinned in [rust-toolchain.toml](../rust-toolchain.
 Clippy, rustfmt, rust-analyzer, and the `x86_64-unknown-linux-musl` target. The minimum supported
 Rust version is 1.97.1 in the Cargo manifests. Keep code compatible with that minimum and verify
 it with `RUSTUP_TOOLCHAIN=1.97.1 just test` when changing toolchain compatibility.
+`just build-release` uses Python 3.11+ to read the pin and rustup to resolve
+its compiler. It overrides inherited `RUSTUP_TOOLCHAIN` and `RUSTC` for that build
+so the runtime matches the reviewed notices.
 
 [Justfile](../Justfile) is the canonical command interface. Do not duplicate its Cargo commands in
 new scripts or documentation. See the [command reference](../scripts/README.md) for prerequisites,
@@ -150,6 +153,7 @@ Review the actual crate contents because SPDX metadata can omit bundled terms.
 The release inventory follows the binary's normal Cargo dependencies for
 `x86_64-unknown-linux-musl`, excluding build tools, proc macros and dev dependencies.
 It preserves additional attributions such as the Unicode data in `regex-syntax`.
+The notice generator reads TOML and runtime text as UTF-8 in every locale.
 Review [runtime notices](../licenses/runtime.txt) when changing the pinned toolchain,
 target or linker. These cover the Rust sysroot, musl, LLVM libunwind and
 [compiler-rt startup objects](https://github.com/llvm/llvm-project/blob/main/compiler-rt/lib/builtins/crtbegin.c).

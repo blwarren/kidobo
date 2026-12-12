@@ -15,8 +15,8 @@ use crate::command_runner::{
     CommandResult, CommandRunnerError, SudoCommandRunner, SystemCommandExecutor,
 };
 use crate::ipset::{
-    IpsetCommandRunner, IpsetFamily, IpsetSetSpec, atomic_replace_ipset_values,
-    ensure_ipset_exists, is_missing_set_result,
+    IpsetCommandRunner, IpsetSetSpec, atomic_replace_ipset_values, destroy_managed_ipset,
+    ensure_ipset_exists,
 };
 use crate::iptables::{
     ChainAction, FirewallFamily, cleanup_firewall_wiring, ensure_firewall_artifacts_for_families,
@@ -78,6 +78,11 @@ where
         if plan.backend == FirewallBackend::Nftables {
             return Ok(());
         }
+        if let Some(input) = &self.input {
+            let switching = firewall_migration::prepare(&self.runner, input, plan.backend)
+                .map_err(map_migration_error)?;
+            self.switching.set(switching);
+        }
         ensure_ipset_exists(&self.runner, &to_ipset_spec(&plan.ipv4)).map_err(map_ipset_error)?;
         if plan.enable_ipv6 {
             ensure_ipset_exists(&self.runner, &to_ipset_spec(&plan.ipv6))
@@ -93,30 +98,28 @@ where
         ipv4: &[CanonicalCidr],
         ipv6: &[CanonicalCidr],
     ) -> Result<(), AppError> {
-        if plan.backend == FirewallBackend::Nftables {
-            let first = if plan.enable_ipv6 {
-                Some(
-                    nftables::prepare(|args| self.nft(args), &plan.ipv6, plan.chain_action, ipv6)
-                        .map_err(map_native_error)?,
-                )
-            } else {
-                None
-            };
-            let second =
-                nftables::prepare(|args| self.nft(args), &plan.ipv4, plan.chain_action, ipv4)
-                    .map_err(map_native_error)?;
-            *self.ipv6.borrow_mut() = first;
-            *self.ipv4.borrow_mut() = Some(second);
+        if plan.backend != FirewallBackend::Nftables {
+            return Ok(());
         }
-        if let Some(input) = &self.input {
-            let switching = firewall_migration::prepare(&self.runner, input, plan.backend)
-                .map_err(map_migration_error)?;
-            self.switching.set(switching);
-        } else if plan.backend == FirewallBackend::Nftables {
-            return Err(map_migration_error(
-                "missing nftables runtime context".to_owned(),
-            ));
-        }
+        let input = self
+            .input
+            .as_ref()
+            .ok_or_else(|| map_migration_error("missing nftables runtime context".to_owned()))?;
+        let first = if plan.enable_ipv6 {
+            Some(
+                nftables::prepare(|args| self.nft(args), &plan.ipv6, plan.chain_action, ipv6)
+                    .map_err(map_native_error)?,
+            )
+        } else {
+            None
+        };
+        let second = nftables::prepare(|args| self.nft(args), &plan.ipv4, plan.chain_action, ipv4)
+            .map_err(map_native_error)?;
+        *self.ipv6.borrow_mut() = first;
+        *self.ipv4.borrow_mut() = Some(second);
+        let switching = firewall_migration::prepare(&self.runner, input, plan.backend)
+            .map_err(map_migration_error)?;
+        self.switching.set(switching);
         Ok(())
     }
 
@@ -175,7 +178,7 @@ where
                     }
                 }
             }
-            firewall_migration::cleanup_residue(&self.runner, input, plan.backend).map_err(
+            firewall_migration::finish_switch(&self.runner, input, plan.backend).map_err(
                 |err| map_migration_error(format!("backend switch cleanup incomplete: {err}")),
             )?;
         }
@@ -214,25 +217,14 @@ where
             return notices;
         }
 
-        match IpsetCommandRunner::run(&self.runner, "ipset", &["destroy", &plan.ipv6.set_name]) {
-            Ok(result) if result.status.success() || is_missing_set_result(&result) => {}
-            Ok(result) => {
-                let diagnostic = result.stderr.trim();
-                notices.push(Notice::warning(format!(
-                    "disabled IPv6 ipset cleanup failed softly for {}: status {:?}: {}",
-                    plan.ipv6.set_name,
-                    result.status,
-                    if diagnostic.is_empty() {
-                        "no stderr"
-                    } else {
-                        diagnostic
-                    },
-                )));
-            }
-            Err(error) => notices.push(Notice::warning(format!(
+        let spec = &plan.ipv6;
+        if let Err(error) =
+            destroy_managed_ipset(&self.runner, &spec.set_name, &spec.set_type, spec.family)
+        {
+            notices.push(Notice::warning(format!(
                 "disabled IPv6 ipset cleanup failed softly for {}: {error}",
-                plan.ipv6.set_name
-            ))),
+                spec.set_name
+            )));
         }
         notices
     }
@@ -242,10 +234,7 @@ fn to_ipset_spec(spec: &ManagedSetSpec) -> IpsetSetSpec {
     IpsetSetSpec {
         set_name: spec.set_name.clone(),
         set_type: spec.set_type.clone(),
-        family: match spec.family {
-            AddressFamily::Ipv4 => IpsetFamily::Inet,
-            AddressFamily::Ipv6 => IpsetFamily::Inet6,
-        },
+        family: spec.family.into(),
         hashsize: spec.hashsize,
         maxelem: spec.maxelem,
         timeout: spec.timeout,
@@ -309,7 +298,13 @@ mod tests {
             } else {
                 args
             };
-            if effective.starts_with(&["-D", "INPUT"]) {
+            if let ["list", name, "-terse"] = effective {
+                CommandResult {
+                    status: ProcessStatus::Exited(0),
+                    stdout: format!("Name: {name}\nType: hash:net\nHeader: family inet6\n"),
+                    stderr: String::new(),
+                }
+            } else if effective.starts_with(&["-D", "INPUT"]) {
                 CommandResult {
                     status: ProcessStatus::Exited(1),
                     stdout: String::new(),
@@ -374,7 +369,10 @@ mod tests {
                 .map(|arg| arg.to_str().expect("text fixture argument"))
                 .collect::<Vec<_>>();
             let args = args.as_slice();
-            self.recording.run(command, args);
+            let recorded = self.recording.run(command, args);
+            if args.starts_with(&["list"]) {
+                return Ok(recorded);
+            }
             self.result
                 .borrow_mut()
                 .take()
@@ -543,7 +541,12 @@ mod tests {
                 .map(|(_, args)| args.clone())
                 .collect::<Vec<_>>();
             let expected = expected_v6
-                .map(|name| vec![vec!["destroy".to_string(), name]])
+                .map(|name| {
+                    vec![
+                        vec!["list".to_string(), name.clone(), "-terse".to_string()],
+                        vec!["destroy".to_string(), name],
+                    ]
+                })
                 .unwrap_or_default();
             assert_eq!(ipset_calls, expected);
         }

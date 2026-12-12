@@ -81,7 +81,9 @@ cancellation boundaries; they do not introduce a shared transaction or global ru
 Sync and offline lookup use separate registries so lookup cannot acquire an HTTP client or command runner.
 Registration order is provider evaluation order, IDs must be unique, and application code applies required
 versus best-effort policy. Offline entries are sorted by source label and source line before lookup so output
-remains deterministic regardless of filesystem iteration order.
+remains deterministic regardless of filesystem iteration order. Providers return
+notices for unavailable ASN and GitHub safelist caches through the lookup summary.
+The CLI sends them to lookup diagnostics or the offline section of `check`.
 
 Lookup emits borrowed matches one target at a time through a fallible callback.
 The application returns counts and diagnostics; the CLI writes rows incrementally
@@ -128,7 +130,9 @@ The application sync use case explicitly preserves this order:
    A failed config reload aborts without source, cache, or firewall work; a storage
    permission failure aborts before source loading or firewall preparation.
 3. Acquire the firewall lock shared across storage roots in the same network namespace.
-   For iptables, ensure sets and chains exist without activating new wiring.
+   When switching to iptables, check native cleanup prerequisites and record
+   the pending switch. Then ensure iptables sets and chains exist without
+   activating new wiring.
 4. Load every registered source and apply provider failure policy. Temporary
    IP and ASN entries are active only when `expires_at` is later than the
    captured cutoff; their source edits become eligible at this sync boundary.
@@ -137,8 +141,8 @@ The application sync use case explicitly preserves this order:
    exemptions out of the combined IPv6 candidates. Admit external safelists
    against the same policy and use the final CIDRs for capacity checks and enforcement.
 6. Validate each enabled family's capacity before replacing either set. On nftables,
-   inspect table ownership and prepare each family's sealed batch. Inspect the previous
-   backend and verify any tools needed for migration cleanup.
+   inspect table ownership, prepare each family's sealed batch and verify the tools
+   needed to clean up discovered iptables wiring.
 7. Promote every accepted staged cache manifest; any promotion failure aborts.
 8. Replace IPv6 (when enabled), then IPv4. The iptables backend swaps each
    ipset. Native nftables submits one atomic batch per family with `nft --file`.
@@ -192,9 +196,17 @@ A routine transaction deletes the observed marker, creates a fresh marker, and f
 and refills the existing set. The rules and their counters survive the refresh. Replaying
 the batch fails at the consumed marker. Initial adoption of an unmarked table or a change
 of action or set timeout requires rebuilding the family table using its verified handle.
-The namespace lock serializes backend switches. The runtime receipt records
-properties needed for cleanup after an interrupted handoff. Kidobo verifies
-destination enforcement in all enabled families before removing the old wiring.
+
+The namespace lock serializes backend switches. Native sync and full flush
+discover legacy wiring when the receipt is absent, pending or still at version 1.
+A pending receipt retains set names even after chain removal. Discovery adds
+new backend and family pairs and rejects changed set references for saved pairs.
+Sync verifies destination enforcement in every enabled family before removing
+old wiring and marking the version 2 receipt complete. A successful switch to
+iptables or full flush clears the receipt. Read-only inspection never upgrades it.
+
+Before destroying a managed ipset, cleanup verifies the reported name, set
+type and address family. A missing set needs no further cleanup.
 
 The CLI signal handler supplies the application cancellation port. Workflows check it between operations,
 source workers stop taking new work and join active requests, and prompt input polls for cancellation.

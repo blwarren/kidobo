@@ -159,7 +159,14 @@ fn write_cleanup_fakes(temp: &TempDir) -> PathBuf {
 set -euo pipefail
 name="${0##*/}"
 printf '%s %s\n' "${name}" "$*" >> "${KIDOBO_TEST_CLEANUP_LOG}"
-if [[ "${name}" == "iptables" || "${name}" == "ip6tables" ]]; then
+if [[ "$name" == ipset && "$1" == list ]]; then
+  family=inet
+  if [[ "$2" == kidobo-v6 ]]; then family=inet6; fi
+  printf 'Name: %s\nType: hash:net\nHeader: family %s\n' "$2" "$family"
+elif [[ "$name" == ipset && "$1" == destroy && ${#2} -gt 31 ]]; then
+  echo "Syntax error: invalid setname '${2}'" >&2
+  exit 2
+elif [[ "${name}" == "iptables" || "${name}" == "ip6tables" ]]; then
   args=" $* "
   if [[ "${args}" == *" -D INPUT "* ]]; then
     echo "Bad rule (does a matching rule exist in that chain?)." >&2
@@ -401,6 +408,10 @@ fn terminal_uninstall_completes_real_flush_before_removing_artifacts() {
     assert!(!output.stdout.contains("[y/N]"), "{output:?}");
     assert!(output.stderr.contains("Warning: full flush"), "{output:?}");
     let events = fixture.events();
+    let inspected = events
+        .iter()
+        .position(|event| event == "ipset list kidobo -terse")
+        .expect("inspect set identity before cleanup");
     let destroyed = events
         .iter()
         .position(|event| event == "ipset destroy kidobo")
@@ -418,7 +429,7 @@ fn terminal_uninstall_completes_real_flush_before_removing_artifacts() {
         .position(|event| event == "remove")
         .expect("artifact removal");
     assert!(
-        destroyed < flushed && flushed < disabled && disabled < removed,
+        inspected < destroyed && destroyed < flushed && flushed < disabled && disabled < removed,
         "{events:?}"
     );
     for path in ["config", "data", "cache"] {
@@ -1550,17 +1561,6 @@ fn uninstall_succeeds_with_disabled_ipv6_and_overlong_derived_set_name() {
 
     let cleanup_log = temp.path().join("cleanup.log");
     let fake_bin = write_cleanup_fakes(&temp);
-    write_executable(
-        &fake_bin.join("ipset"),
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-printf 'ipset %s\n' "$*" >> "${KIDOBO_TEST_CLEANUP_LOG}"
-if [[ "${1:-}" == destroy && ${#2} -gt 31 ]]; then
-  echo "Syntax error: invalid setname '${2}'" >&2
-  exit 2
-fi
-"#,
-    );
 
     let output = Command::new("bash")
         .arg("-c")
@@ -1592,10 +1592,7 @@ fi
             .any(|line| line == "ip6tables -w 5 -F kidobo-input"),
         "IPv6 firewall cleanup missing: {log}"
     );
-    assert!(
-        !log.lines()
-            .any(|line| line == format!("ipset destroy {derived_ipv6_set}"))
-    );
+    assert!(!log.lines().any(|line| line.contains(&derived_ipv6_set)));
     assert!(!install_dir.join("kidobo").exists());
     for artifact in [
         "config",

@@ -89,12 +89,15 @@ nft() {
             [[ -f "$state/native-$family" ]] || fail 'missing native table'
             event verify "$family"
             printf 'table %s kidobo { # handle %s\n' "$family" "$handle"
-            if [[ "$fault" == "verify-native-$family" ]]; then printf '\tflags dormant;\n'; fi
+            if [[ "$fault" == "verify-native-$family" ]] && grep -Fxq "apply $family" "$state/events"; then
+                printf '\tflags dormant;\n'
+            fi
             printf '\tchain INPUT {\n\t}\n}\n' ;;
         "-j list tables $family")
             [[ -f "$state/host-$family" ]] || fail 'unrelated table missing'
             printf '{"nftables":[{"table":{"family":"%s","name":"host_filter"}}]}\n' "$family" ;;
         "-j list chains $family")
+            [[ "$fault" != "discover-$family" ]] || fail 'injected legacy discovery failure'
             if [[ -f "$KIDOBO_ROOT/cache/test-$legacy/kidobo-input" ]]; then
                 printf '{"nftables":[{"chain":{"family":"%s","table":"filter","name":"kidobo-input"}}]}\n' "$family"
             else

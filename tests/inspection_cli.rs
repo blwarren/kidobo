@@ -57,6 +57,7 @@ impl Fixture {
             // Keep instrumentation output outside the state whose immutability is tested.
             .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|value| ("LLVM_PROFILE_FILE", value)))
             .env("KIDOBO_ROOT", &self.root)
+            .env("KIDOBO_TEST_SANDBOX", "1")
             .env("TMPDIR", self.temp.path())
             .env("PATH", &self.bin)
             .env("KIDOBO_TEST_TOOL_LOG", self.temp.path().join("tool.log"))
@@ -237,15 +238,100 @@ fn native_check_fixture() -> Fixture {
 }
 
 #[test]
+fn inspection_requires_verifiable_migration_state_on_both_backends() {
+    for fixture in [
+        Fixture::new(Some(&config(false)), None, None),
+        native_check_fixture(),
+    ] {
+        let path = fixture.temp.path().join("kidobo-firewall-backend.json");
+        let check = || {
+            fixture.run(
+                &["check", "192.0.2.8", "--format", "json"],
+                &[("KIDOBO_TEST_MEMBERSHIP", "absent")],
+            )
+        };
+        let clean = check();
+        assert_eq!(clean.status.code(), Some(0), "{clean:?}");
+        assert_eq!(json_output(&clean)["verdict"], "not_blocked");
+        for (contents, mode) in [
+            ("{", 0o600),
+            (
+                r#"{"version":99,"native":true,"pending":false,"legacy":[]}"#,
+                0o600,
+            ),
+            (
+                r#"{"version":2,"native":true,"pending":false,"legacy":[]}"#,
+                0o644,
+            ),
+            (
+                r#"{"version":2,"native":true,"pending":true,"legacy":[]}"#,
+                0o600,
+            ),
+            (
+                r#"{"version":1,"native":true,"pending":false,"legacy":[]}"#,
+                0o600,
+            ),
+        ] {
+            fs::write(&path, contents).expect("write receipt");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("set mode");
+            let output = check();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let report = json_output(&output);
+            assert_eq!(report["verdict"], "unknown");
+            assert_eq!(report["family"]["enforcement"], "unknown");
+            let status = fixture.run(&["status", "--format", "json"], &[]);
+            assert_eq!(json_output(&status)["ipv4"]["enforcement"], "unknown");
+            assert_eq!(
+                read_to_string_with_limit(&path, 1024).expect("receipt"),
+                contents
+            );
+        }
+    }
+}
+
+#[test]
+fn skipped_offline_caches_are_reported_once_without_changing_verdict_or_tsv() {
+    let fixture = Fixture::new(
+        Some("[ipset]\nset_name='kidobo'\n[asn]\nbanned=[64512]\n"),
+        Some("203.0.113.7\n"),
+        Some("version=1\n[[asns]]\nasn=64513\nexpires_at=4102444800\n"),
+    );
+    let json = fixture.run(&["check", IPSET_MEMBERSHIP, "--format", "json"], &[]);
+    assert!(json.status.success(), "{json:?}");
+    let report = json_output(&json);
+    assert_eq!(report["verdict"], "blocked");
+    assert_eq!(report["offline_matches"][0]["entry"], IPSET_MEMBERSHIP);
+    let notices = report["offline_notices"].as_array().expect("notices");
+    assert_eq!(notices.len(), 3, "{report}");
+    let human = fixture.run(&["check", IPSET_MEMBERSHIP], &[]);
+    let tsv = fixture.run(&["lookup", IPSET_MEMBERSHIP, "--format", "tsv"], &[]);
+    assert!(human.status.success() && tsv.status.success());
+    assert_eq!(
+        tsv.stdout,
+        b"203.0.113.7\tinternal:blocklist\t203.0.113.7\n"
+    );
+    for source in ["AS64512", "AS64513", "GitHub meta"] {
+        assert!(
+            notices
+                .iter()
+                .any(|notice| notice.as_str().unwrap().contains(source))
+        );
+        for output in [&human.stdout, &tsv.stderr] {
+            assert_eq!(String::from_utf8_lossy(output).matches(source).count(), 1);
+        }
+        for stderr in [&human.stderr, &json.stderr] {
+            assert!(!String::from_utf8_lossy(stderr).contains(source));
+        }
+    }
+}
+
+#[test]
 fn native_check_uses_nft_and_reports_an_overlap_as_unknown() {
     let fixture = native_check_fixture();
     for (overlap, code, verdict) in [("0", 0, "blocked"), ("1", 1, "unknown")] {
         let output = fixture.run(
             &["check", IPSET_MEMBERSHIP, "--format", "json"],
-            &[
-                ("KIDOBO_TEST_SANDBOX", "1"),
-                ("KIDOBO_TEST_NATIVE_OVERLAP", overlap),
-            ],
+            &[("KIDOBO_TEST_NATIVE_OVERLAP", overlap)],
         );
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         let report = json_output(&output);
@@ -265,10 +351,7 @@ fn native_check_waits_for_slow_membership_verdicts() {
     for (address, verdict) in [(IPSET_MEMBERSHIP, "blocked"), ("192.0.2.8", "not_blocked")] {
         let output = fixture.run(
             &["check", address, "--format", "json"],
-            &[
-                ("KIDOBO_TEST_SANDBOX", "1"),
-                ("KIDOBO_TEST_NATIVE_LOOKUP", "slow"),
-            ],
+            &[("KIDOBO_TEST_NATIVE_LOOKUP", "slow")],
         );
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert_eq!(json_output(&output)["verdict"], verdict, "{output:?}");
@@ -282,10 +365,7 @@ fn native_check_reports_the_membership_failure_in_both_formats() {
     for format in ["json", "human"] {
         let output = fixture.run(
             &["check", IPSET_MEMBERSHIP, "--format", format],
-            &[
-                ("KIDOBO_TEST_SANDBOX", "1"),
-                ("KIDOBO_TEST_NATIVE_LOOKUP", "denied"),
-            ],
+            &[("KIDOBO_TEST_NATIVE_LOOKUP", "denied")],
         );
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let stdout = String::from_utf8(output.stdout).expect("check output");
@@ -320,10 +400,7 @@ fn native_status_counts_only_the_verified_set_in_each_family() {
     for (count_handle, entries) in [("2", serde_json::json!(2)), ("99", serde_json::Value::Null)] {
         let output = fixture.run(
             &["status", "--format", "json"],
-            &[
-                ("KIDOBO_TEST_SANDBOX", "1"),
-                ("KIDOBO_TEST_NATIVE_COUNT_HANDLE", count_handle),
-            ],
+            &[("KIDOBO_TEST_NATIVE_COUNT_HANDLE", count_handle)],
         );
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let report = json_output(&output);

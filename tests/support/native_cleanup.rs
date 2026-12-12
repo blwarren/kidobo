@@ -60,6 +60,27 @@ fn disabling_native_ipv6_warns_on_failed_deletion_and_retries() {
 }
 
 #[test]
+fn wrong_family_ipset_survives_disabled_ipv6_cleanup_and_full_flush() {
+    let fixture = Fixture::new("iptables", false);
+    let unrelated = fixture.root.path().join("firewall/set-kidobo-v6");
+    fs::write(&unrelated, "inet\n").expect("unrelated IPv4 set");
+    let output = fixture.sync(None);
+    assert!(output.status.success(), "{output:?}");
+    assert!(unrelated.is_file());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("kidobo-v6"));
+    let flush = fixture.run(&["flush", "--yes"], None);
+    assert_eq!(flush.status.code(), Some(1), "{flush:?}");
+    assert!(unrelated.is_file());
+    assert!(!fixture.root.path().join("firewall/set-kidobo").exists());
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| event == "destroy-set kidobo-v6")
+    );
+}
+
+#[test]
 fn partial_native_flush_preserves_receipt_and_finishes_on_retry() {
     let fixture = dual_stack_fixture();
     let receipt = fixture.root.path().join("kidobo-firewall-backend.json");

@@ -287,7 +287,7 @@ pub trait OfflineLookupProvider: Send + Sync {
     /// Returns the provider's unique stable identifier.
     fn id(&self) -> &'static str;
 
-    /// Appends this provider's offline lookup entries.
+    /// Appends offline lookup entries and notices about unevaluated sources.
     ///
     /// # Errors
     ///
@@ -296,6 +296,7 @@ pub trait OfflineLookupProvider: Send + Sync {
         &self,
         context: &OfflineLookupContext<'_>,
         entries: &mut Vec<LookupSourceEntry>,
+        notices: &mut Vec<Notice>,
     ) -> Result<(), AppError>;
 }
 
@@ -338,11 +339,12 @@ impl OfflineLookupRegistry {
     pub fn load(
         &self,
         context: &OfflineLookupContext<'_>,
+        notices: &mut Vec<Notice>,
     ) -> Result<Vec<LookupSourceEntry>, AppError> {
         let mut entries = Vec::new();
         for provider in &self.providers {
             context.cancellation.check()?;
-            provider.append_offline(context, &mut entries)?;
+            provider.append_offline(context, &mut entries, notices)?;
         }
         entries.sort_by(|a, b| {
             (&a.source_label, &a.source_line).cmp(&(&b.source_label, &b.source_line))
@@ -396,6 +398,7 @@ mod tests {
             &self,
             _context: &super::OfflineLookupContext<'_>,
             _entries: &mut Vec<kidobo_core::lookup::LookupSourceEntry>,
+            _notices: &mut Vec<super::Notice>,
         ) -> Result<(), AppError> {
             Ok(())
         }

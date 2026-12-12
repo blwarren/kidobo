@@ -7,6 +7,7 @@ use kidobo_core::config::{FirewallBackend, IPSET_NAME_MAX_LEN};
 use crate::AppError;
 use crate::paths::{ConfigRequirement, PathResolutionInput};
 use crate::ports::{ConfigRepository, LockManager, PathResolver};
+use crate::sync::{EnforcementPlan, ManagedSetSpec};
 
 /// Firewall command family selected for cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +82,7 @@ pub trait FlushBackend {
     /// # Errors
     ///
     /// Returns a diagnostic when the set cannot be removed or confirmed absent.
-    fn destroy_ipset(&self, set_name: &str) -> Result<(), String>;
+    fn destroy_ipset(&self, spec: &ManagedSetSpec) -> Result<(), String>;
 
     /// Removes verified artifacts from an incomplete or pending backend switch.
     ///
@@ -181,7 +182,8 @@ pub fn execute(
     dependencies.cancellation.check()?;
     let firewall_lock = dependencies.firewall_lock.acquire_firewall()?;
     let mut outcome = FlushOutcome::default();
-    let backend = config.firewall.backend;
+    let plan = EnforcementPlan::from_config(&config);
+    let backend = plan.backend;
     if let Err(reason) = dependencies.backend.check_cleanup_tools(backend) {
         outcome.failed.push(CleanupFailure {
             operation: "cleanup prerequisites".to_string(),
@@ -208,22 +210,20 @@ pub fn execute(
     if backend == FirewallBackend::Iptables && ipv4_clean {
         attempt(
             &mut outcome,
-            format!("ipset `{}`", config.ipset.set_name),
-            dependencies.backend.destroy_ipset(&config.ipset.set_name),
+            format!("ipset `{}`", plan.ipv4.set_name),
+            dependencies.backend.destroy_ipset(&plan.ipv4),
         );
     }
     // Disabled IPv6 permits an overlong derived name, which cannot exist in ipset.
     if backend == FirewallBackend::Iptables
         && ipv6_clean
-        && config.ipset.set_name_v6 != config.ipset.set_name
-        && (config.ipset.enable_ipv6 || config.ipset.set_name_v6.len() <= IPSET_NAME_MAX_LEN)
+        && plan.ipv6.set_name != plan.ipv4.set_name
+        && (plan.enable_ipv6 || plan.ipv6.set_name.len() <= IPSET_NAME_MAX_LEN)
     {
         attempt(
             &mut outcome,
-            format!("ipset `{}`", config.ipset.set_name_v6),
-            dependencies
-                .backend
-                .destroy_ipset(&config.ipset.set_name_v6),
+            format!("ipset `{}`", plan.ipv6.set_name),
+            dependencies.backend.destroy_ipset(&plan.ipv6),
         );
     }
     if let Err(reason) = dependencies
@@ -386,8 +386,8 @@ mod tests {
             self.run(&event)
         }
 
-        fn destroy_ipset(&self, set_name: &str) -> Result<(), String> {
-            self.run(&format!("ipset:{set_name}"))
+        fn destroy_ipset(&self, spec: &crate::sync::ManagedSetSpec) -> Result<(), String> {
+            self.run(&format!("ipset:{}", spec.set_name))
         }
 
         fn cleanup_backend_residue(

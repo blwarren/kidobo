@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use kidobo_core::AddressFamily;
 use kidobo_core::config::IPSET_NAME_MAX_LEN;
 use log::warn;
 use sha2::{Digest, Sha256};
@@ -30,6 +31,15 @@ pub enum IpsetFamily {
     Inet,
     /// IPv6 `inet6` family.
     Inet6,
+}
+
+impl From<AddressFamily> for IpsetFamily {
+    fn from(family: AddressFamily) -> Self {
+        match family {
+            AddressFamily::Ipv4 => Self::Inet,
+            AddressFamily::Ipv6 => Self::Inet6,
+        }
+    }
 }
 
 impl IpsetFamily {
@@ -168,20 +178,31 @@ pub fn ensure_ipset_exists(
     runner: &dyn IpsetCommandRunner,
     spec: &IpsetSetSpec,
 ) -> Result<(), IpsetError> {
-    if let Some(info) = inspect_ipset(runner, &spec.set_name)? {
-        if info.set_type != spec.set_type || info.family != spec.family {
-            return Err(IpsetError::IncompatibleSet {
-                set_name: spec.set_name.clone(),
-                expected_type: spec.set_type.clone(),
-                expected_family: spec.family.as_str(),
-                actual_type: info.set_type,
-                actual_family: info.family.as_str(),
-            });
-        }
+    if compatible_set_exists(runner, &spec.set_name, &spec.set_type, spec.family)? {
         return Ok(());
     }
-
     create_ipset(runner, spec)
+}
+
+fn compatible_set_exists(
+    runner: &dyn IpsetCommandRunner,
+    name: &str,
+    set_type: &str,
+    family: IpsetFamily,
+) -> Result<bool, IpsetError> {
+    let Some(info) = inspect_ipset(runner, name)? else {
+        return Ok(false);
+    };
+    if info.set_type != set_type || info.family != family {
+        return Err(IpsetError::IncompatibleSet {
+            set_name: name.to_owned(),
+            expected_type: set_type.to_owned(),
+            expected_family: family.as_str(),
+            actual_type: info.set_type,
+            actual_family: info.family.as_str(),
+        });
+    }
+    Ok(true)
 }
 
 fn inspect_ipset(
@@ -215,7 +236,7 @@ fn inspect_ipset(
         });
     };
 
-    parse_ipset_info(&result.stdout)
+    parse_ipset_info(&result.stdout, set_name)
         .map(Some)
         .map_err(|reason| IpsetError::MalformedInspection {
             set_name: set_name.to_string(),
@@ -223,46 +244,54 @@ fn inspect_ipset(
         })
 }
 
-pub(crate) fn is_managed_migration_set(
+pub(crate) fn destroy_managed_ipset(
     runner: &dyn IpsetCommandRunner,
     name: &str,
-    ipv6: bool,
-) -> Result<bool, String> {
-    let Some(info) = inspect_ipset(runner, name).map_err(|err| err.to_string())? else {
-        return Ok(false);
-    };
-    let expected = if ipv6 {
-        IpsetFamily::Inet6
-    } else {
-        IpsetFamily::Inet
-    };
-    if info.set_type != "hash:net" || info.family != expected {
-        return Err(format!(
-            "cannot verify the old Kidobo ipset {name} for cleanup"
-        ));
+    set_type: &str,
+    family: AddressFamily,
+) -> Result<(), String> {
+    if !compatible_set_exists(runner, name, set_type, family.into())
+        .map_err(|err| err.to_string())?
+    {
+        return Ok(());
     }
-    Ok(true)
+    let args = ["destroy", name];
+    let rendered = display_command("ipset", &args);
+    match runner.run("ipset", &args) {
+        Ok(result) if result.status.success() || is_missing_set_result(&result) => Ok(()),
+        Ok(result) => Err(format!(
+            "{rendered} failed (status={:?} stderr={})",
+            result.status,
+            stderr_detail(&result.stderr)
+        )),
+        Err(error) => Err(format!("{rendered} execution failed ({error})")),
+    }
 }
 
-fn parse_ipset_info(stdout: &str) -> Result<IpsetSetInfo, String> {
-    let set_type = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("Type:").map(str::trim))
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "missing `Type:` field".to_string())?;
-    let header = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("Header:").map(str::trim))
-        .ok_or_else(|| "missing `Header:` field".to_string())?;
-    let tokens = header.split_whitespace().collect::<Vec<_>>();
+fn parse_ipset_info(stdout: &str, expected_name: &str) -> Result<IpsetSetInfo, String> {
+    let field = |prefix: &str| {
+        let mut values = stdout
+            .lines()
+            .take_while(|line| !line.starts_with("Members:"))
+            .filter_map(|line| line.strip_prefix(prefix).map(str::trim));
+        match (values.next(), values.next()) {
+            (Some(value), None) if !value.is_empty() => Ok(value),
+            _ => Err(format!("missing or ambiguous `{prefix}` field")),
+        }
+    };
+    let name = field("Name:")?;
+    if name != expected_name {
+        return Err(format!("unexpected set name `{name}`"));
+    }
+    let set_type = field("Type:")?;
+    let mut tokens = field("Header:")?.split_whitespace();
     let family = tokens
-        .windows(2)
-        .find_map(|pair| {
-            pair.first()
-                .zip(pair.get(1))
-                .and_then(|(key, value)| (*key == "family").then_some(*value))
-        })
+        .find(|&token| token == "family")
+        .and_then(|_| tokens.next())
         .ok_or_else(|| "missing family in `Header:` field".to_string())?;
+    if tokens.any(|token| token == "family") {
+        return Err("ambiguous family in `Header:` field".to_string());
+    }
     let family = match family {
         "inet" => IpsetFamily::Inet,
         "inet6" => IpsetFamily::Inet6,
@@ -703,6 +732,38 @@ mod tests {
                 String::from_utf8(script).expect("restore script is utf8"),
                 "create kidobo-temp hash:net family inet hashsize 65536 maxelem 500000 timeout 0\nadd kidobo-temp 10.0.0.0/24\nadd kidobo-temp 203.0.113.0/24\nswap kidobo-temp kidobo\n"
             );
+        }
+    }
+
+    #[test]
+    fn cleanup_preserves_unverified_sets_and_skips_absent_sets() {
+        for stdout in [
+            "Name: other\nType: hash:net\nHeader: family inet\n",
+            "Name: kidobo\nType: hash:ip\nHeader: family inet\n",
+            "Name: kidobo\nType: hash:net\nHeader: family inet6\n",
+            "Name: kidobo\nType: hash:net\nHeader: family inet family inet6\n",
+            "Name: kidobo\nName: other\nType: hash:net\nHeader: family inet\n",
+            "Type: hash:net\nHeader: family inet\n",
+            "",
+        ] {
+            let absent = stdout.is_empty();
+            let runner = MockRunner::new(vec![Ok(CommandResult {
+                status: ProcessStatus::Exited(i32::from(absent)),
+                stdout: stdout.into(),
+                stderr: if absent {
+                    "The set with the given name does not exist".into()
+                } else {
+                    String::new()
+                },
+            })]);
+            let result = super::destroy_managed_ipset(
+                &runner,
+                "kidobo",
+                "hash:net",
+                kidobo_core::AddressFamily::Ipv4,
+            );
+            assert_eq!(result.is_ok(), absent, "{stdout:?} {result:?}");
+            assert_eq!(runner.invocations()[0].1, ["list", "kidobo", "-terse"]);
         }
     }
 

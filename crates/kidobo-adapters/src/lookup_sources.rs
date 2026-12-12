@@ -2,18 +2,19 @@
 
 use std::sync::Arc;
 
-use log::warn;
 use thiserror::Error;
 
 use crate::asn::{AsnError, load_cached_asn_prefixes};
 use crate::blocklist_file::{BLOCKLIST_READ_LIMIT, map_invalid_blocklist_line};
 use crate::cached_sources::visit_remote_sources;
 use crate::github_meta::load_cached_github_meta_safelist;
-use crate::limited_io::read_to_string_with_limit;
+use crate::limited_io::read_optional_string_with_limit;
 use crate::source_files::parse_cidr_source_line;
 use crate::source_load::SourceLoadError;
 use kidobo_app::AppError;
-use kidobo_app::source::{OfflineLookupContext, OfflineLookupProvider, OfflineLookupRegistry};
+use kidobo_app::source::{
+    Notice, OfflineLookupContext, OfflineLookupProvider, OfflineLookupRegistry,
+};
 use kidobo_core::blocklist::parse_blocklist_entry;
 use kidobo_core::lookup::LookupSourceEntry;
 use kidobo_core::network::CanonicalCidr;
@@ -40,20 +41,21 @@ impl OfflineLookupProvider for LocalBlocklistLookupProvider {
         &self,
         context: &OfflineLookupContext<'_>,
         entries: &mut Vec<LookupSourceEntry>,
+        _notices: &mut Vec<Notice>,
     ) -> Result<(), AppError> {
         let path = &context.paths.blocklist_file;
-        let contents = match read_to_string_with_limit(path, BLOCKLIST_READ_LIMIT) {
-            Ok(contents) => contents,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(source) => {
-                return Err(map_lookup_error(
+        let Some(contents) =
+            read_optional_string_with_limit(path, BLOCKLIST_READ_LIMIT).map_err(|source| {
+                map_lookup_error(
                     SourceLoadError::Source {
                         path: path.clone(),
                         source,
                     }
                     .into(),
-                ));
-            }
+                )
+            })?
+        else {
+            return Ok(());
         };
         let source_label: Arc<str> = Arc::from("internal:blocklist");
         let original_len = entries.len();
@@ -88,6 +90,7 @@ impl OfflineLookupProvider for TemporaryBanLookupProvider {
         &self,
         context: &OfflineLookupContext<'_>,
         entries: &mut Vec<LookupSourceEntry>,
+        notices: &mut Vec<Notice>,
     ) -> Result<(), AppError> {
         append_canonical_entries(
             entries,
@@ -102,9 +105,7 @@ impl OfflineLookupProvider for TemporaryBanLookupProvider {
             if let Some(prefixes) = prefixes {
                 append_canonical_entries(entries, &format!("temporary:asn:AS{asn}"), prefixes);
             } else {
-                warn!(
-                    "lookup ASN cache unavailable for temporary AS{asn}; this temporary ASN was not evaluated"
-                );
+                notices.push(Notice::warning(format!("lookup ASN cache unavailable for temporary AS{asn}; this temporary ASN was not evaluated")));
             }
         }
         Ok(())
@@ -124,6 +125,7 @@ impl OfflineLookupProvider for RemoteCacheLookupProvider {
         &self,
         context: &OfflineLookupContext<'_>,
         entries: &mut Vec<LookupSourceEntry>,
+        _notices: &mut Vec<Notice>,
     ) -> Result<(), AppError> {
         let original_len = entries.len();
         let result = visit_remote_sources(&context.paths.remote_cache_dir, |_, label, contents| {
@@ -149,6 +151,7 @@ impl OfflineLookupProvider for ConfigSafelistLookupProvider {
         &self,
         context: &OfflineLookupContext<'_>,
         entries: &mut Vec<LookupSourceEntry>,
+        _notices: &mut Vec<Notice>,
     ) -> Result<(), AppError> {
         if let Some(config) = context.config {
             append_canonical_entries(entries, "safelist:config", config.safe.ips.iter().copied());
@@ -170,6 +173,7 @@ impl OfflineLookupProvider for GithubMetaLookupProvider {
         &self,
         context: &OfflineLookupContext<'_>,
         entries: &mut Vec<LookupSourceEntry>,
+        notices: &mut Vec<Notice>,
     ) -> Result<(), AppError> {
         let Some(config) = context
             .config
@@ -182,9 +186,9 @@ impl OfflineLookupProvider for GithubMetaLookupProvider {
             &config.safe.github_meta_url,
             &config.safe.github_meta_category_mode(),
         ) else {
-            warn!(
-                "lookup GitHub meta safelist cache unavailable; GitHub safelist was not evaluated"
-            );
+            notices.push(Notice::warning(
+                "lookup GitHub meta safelist cache unavailable; GitHub safelist was not evaluated",
+            ));
             return Ok(());
         };
         append_canonical_entries(entries, "safelist:github-meta", networks);
@@ -205,6 +209,7 @@ impl OfflineLookupProvider for AsnCacheLookupProvider {
         &self,
         context: &OfflineLookupContext<'_>,
         entries: &mut Vec<LookupSourceEntry>,
+        notices: &mut Vec<Notice>,
     ) -> Result<(), AppError> {
         let Some(config) = context.config else {
             return Ok(());
@@ -216,9 +221,7 @@ impl OfflineLookupProvider for AsnCacheLookupProvider {
             if let Some(prefixes) = prefixes {
                 append_canonical_entries(entries, &format!("asn:AS{asn}"), prefixes);
             } else {
-                warn!(
-                    "lookup ASN cache unavailable for AS{asn}; this configured ASN was not evaluated"
-                );
+                notices.push(Notice::warning(format!("lookup ASN cache unavailable for AS{asn}; this configured ASN was not evaluated")));
             }
         }
         Ok(())
@@ -307,13 +310,16 @@ mod tests {
         paths: &ResolvedPaths,
         config: Option<&Config>,
     ) -> Result<Vec<kidobo_core::lookup::LookupSourceEntry>, AppError> {
-        build_offline_lookup_registry()?.load(&OfflineLookupContext {
-            temporary_bans: &kidobo_core::temporary_bans::TemporaryBans::default(),
-            cutoff: 100,
-            paths,
-            config,
-            cancellation: &kidobo_app::ports::NoCancellation,
-        })
+        build_offline_lookup_registry()?.load(
+            &OfflineLookupContext {
+                temporary_bans: &kidobo_core::temporary_bans::TemporaryBans::default(),
+                cutoff: 100,
+                paths,
+                config,
+                cancellation: &kidobo_app::ports::NoCancellation,
+            },
+            &mut Vec::new(),
+        )
     }
 
     #[test]
@@ -336,13 +342,16 @@ mod tests {
         };
         let entries = build_offline_lookup_registry()
             .expect("registry")
-            .load(&OfflineLookupContext {
-                paths: &paths,
-                config: None,
-                cancellation: &kidobo_app::ports::NoCancellation,
-                temporary_bans: &temporary,
-                cutoff: 100,
-            })
+            .load(
+                &OfflineLookupContext {
+                    paths: &paths,
+                    config: None,
+                    cancellation: &kidobo_app::ports::NoCancellation,
+                    temporary_bans: &temporary,
+                    cutoff: 100,
+                },
+                &mut Vec::new(),
+            )
             .expect("offline temporary sources");
         assert_eq!(
             entries
@@ -382,13 +391,16 @@ mod tests {
         ] {
             let entries = build_offline_lookup_registry()
                 .expect("registry")
-                .load(&OfflineLookupContext {
-                    paths: &paths,
-                    config: Some(&config),
-                    cancellation: &kidobo_app::ports::NoCancellation,
-                    temporary_bans: &temporary,
-                    cutoff,
-                })
+                .load(
+                    &OfflineLookupContext {
+                        paths: &paths,
+                        config: Some(&config),
+                        cancellation: &kidobo_app::ports::NoCancellation,
+                        temporary_bans: &temporary,
+                        cutoff,
+                    },
+                    &mut Vec::new(),
+                )
                 .expect("lookup");
             assert_eq!(
                 entries
@@ -498,6 +510,7 @@ mod tests {
                     cancellation: &kidobo_app::ports::NoCancellation,
                 },
                 &mut entries,
+                &mut Vec::new(),
             )
             .expect_err("reject trailing junk");
         assert!(

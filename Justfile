@@ -8,7 +8,10 @@ update: _install-cooldown && deny test
 
 # Build the release binary.
 build-release:
-    @env CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc cargo build --release --locked --package kidobo --bin kidobo --target x86_64-unknown-linux-musl
+    @channel="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')" && \
+        compiler="$(rustup which --toolchain "$channel" rustc)" && \
+        env RUSTUP_TOOLCHAIN="$channel" RUSTC="$compiler" \
+        CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc cargo build --release --locked --package kidobo --bin kidobo --target x86_64-unknown-linux-musl
 
 # Lint the Rust workspace and the installer and release scripts.
 lint:

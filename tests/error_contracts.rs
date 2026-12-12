@@ -669,13 +669,16 @@ fn offline_cache_errors_keep_io_causes_through_source_wrappers() {
     };
     let error = build_offline_lookup_registry()
         .expect("registry")
-        .load(&OfflineLookupContext {
-            temporary_bans: &kidobo_core::temporary_bans::TemporaryBans::default(),
-            cutoff: 100,
-            paths: &paths,
-            config: None,
-            cancellation: &NoCancellation,
-        })
+        .load(
+            &OfflineLookupContext {
+                temporary_bans: &kidobo_core::temporary_bans::TemporaryBans::default(),
+                cutoff: 100,
+                paths: &paths,
+                config: None,
+                cancellation: &NoCancellation,
+            },
+            &mut Vec::new(),
+        )
         .expect_err("offline cache directory must fail");
     assert!(matches!(&error, AppError::LookupSourceLoad { .. }));
     assert_eq!(io_cause(&error).kind(), io::ErrorKind::NotADirectory);
@@ -870,13 +873,16 @@ fn local_lookup_and_blocklist_editor_report_unreadable_sources() {
         .expect("optional paths");
     let error = build_offline_lookup_registry()
         .expect("registry")
-        .load(&OfflineLookupContext {
-            temporary_bans: &kidobo_core::temporary_bans::TemporaryBans::default(),
-            cutoff: 100,
-            paths: &paths,
-            config: None,
-            cancellation: &NoCancellation,
-        })
+        .load(
+            &OfflineLookupContext {
+                temporary_bans: &kidobo_core::temporary_bans::TemporaryBans::default(),
+                cutoff: 100,
+                paths: &paths,
+                config: None,
+                cancellation: &NoCancellation,
+            },
+            &mut Vec::new(),
+        )
         .expect_err("offline lookup must report failed blocklist read");
     assert!(matches!(&error, AppError::LookupSourceLoad { .. }));
     assert_eq!(io_cause(&error).raw_os_error(), expected);

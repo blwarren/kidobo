@@ -274,10 +274,18 @@ fn skipping_e2e_still_blocks_publication_on_other_gate_failures() {
 fn candidate_recipe_fixture() -> CommandFixture {
     let fixture = CommandFixture::new();
     let repository = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for path in ["Justfile", "scripts/e2e-candidate.sh"] {
+    for path in [
+        "Justfile",
+        "rust-toolchain.toml",
+        "scripts/e2e-candidate.sh",
+    ] {
         fs::copy(repository.join(path), fixture.repo.join(path))
             .expect("copy candidate recipe into isolated repository");
     }
+    write_executable(
+        &fixture.fake_bin.join("rustup"),
+        "#!/bin/bash\nprintf '%s\\n' /fixture/bin/rustc\n",
+    );
     write_executable(
         &fixture.fake_bin.join("cargo"),
         r#"#!/bin/bash

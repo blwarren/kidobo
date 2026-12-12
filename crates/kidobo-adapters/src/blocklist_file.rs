@@ -5,8 +5,8 @@ use std::io;
 use std::path::Path;
 
 use crate::limited_io::{
-    AtomicWriteError, parent_directory, read_to_string_with_limit, sync_directory,
-    write_bytes_atomic_with_publication,
+    AtomicWriteError, parent_directory, read_optional_string_with_limit, read_to_string_with_limit,
+    sync_directory, write_bytes_atomic_with_publication,
 };
 use kidobo_app::AppError;
 use kidobo_app::blocklist::BlocklistRepository;
@@ -75,14 +75,12 @@ fn write_blocklist_with_limit(path: &Path, contents: &str, limit: usize) -> Resu
 }
 
 fn read_contents(path: &Path) -> Result<String, AppError> {
-    match read_to_string_with_limit(path, BLOCKLIST_READ_LIMIT) {
-        Ok(contents) => Ok(contents),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        Err(source) => Err(AppError::BlocklistRead {
+    read_optional_string_with_limit(path, BLOCKLIST_READ_LIMIT)
+        .map(Option::unwrap_or_default)
+        .map_err(|source| AppError::BlocklistRead {
             path: path.to_path_buf(),
             source,
-        }),
-    }
+        })
 }
 
 /// Loads only the networks used by read-only consumers, without building an edit index.
@@ -98,10 +96,8 @@ pub fn load_blocklist_networks(path: &Path) -> Result<Vec<CanonicalCidr>, AppErr
 }
 
 pub(crate) fn validate_existing_blocklist(path: &Path) -> io::Result<bool> {
-    let contents = match read_to_string_with_limit(path, BLOCKLIST_READ_LIMIT) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
+    let Some(contents) = read_optional_string_with_limit(path, BLOCKLIST_READ_LIMIT)? else {
+        return Ok(false);
     };
     for network in parsed_networks(&contents) {
         network.map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;

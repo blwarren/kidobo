@@ -125,6 +125,14 @@ def test_shipped_packages() -> None:
     )
 
 
+def test_notice_check_in_ascii_locale(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("PYTHONUTF8", "0")
+    subprocess.run(
+        [sys.executable, "scripts/licenses.py"], cwd=licenses.ROOT, check=True
+    )
+
+
 def test_refresh_requires_manual_aws_review(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
