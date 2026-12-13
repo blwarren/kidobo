@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [0.17.1] - 2026-12-13
+
 ### Changed
 
 - Source builds now require Rust 1.100.1 or later.
