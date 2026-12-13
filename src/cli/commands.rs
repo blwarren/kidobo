@@ -132,7 +132,6 @@ fn run_lookup_command(
     let mut renderer = LookupRenderer {
         format,
         view: io.presentation(),
-        header_written: false,
         unmatched_targets: Vec::new(),
         output: io.stdout,
     };
@@ -162,38 +161,23 @@ fn run_lookup_command(
 struct LookupRenderer<'a> {
     format: LookupFormat,
     view: crate::cli::presentation::Presentation,
-    header_written: bool,
     unmatched_targets: Vec<String>,
     output: &'a mut dyn std::io::Write,
 }
 
 impl LookupRenderer<'_> {
-    fn human_header(&mut self) -> Result<(), KidoboError> {
-        if !self.header_written {
-            self.view.heading(self.output, "Offline source overlaps")?;
-            self.header_written = true;
-        }
-        Ok(())
-    }
-
     fn emit(&mut self, target: &str, matches: &[&LookupSourceEntry]) -> Result<(), KidoboError> {
         match self.format {
             LookupFormat::Human => {
-                self.human_header()?;
-                self.view.record(
-                    self.output,
-                    &[
-                        ("Target", target),
-                        (
-                            "Status",
-                            if matches.is_empty() {
-                                "NO MATCH"
-                            } else {
-                                "MATCH"
-                            },
-                        ),
-                    ],
-                )?;
+                let status = if matches.is_empty() {
+                    "NO MATCH"
+                } else {
+                    "MATCH"
+                };
+                self.view
+                    .paragraph(self.output, &format!("Target: {target}"))?;
+                self.view
+                    .paragraph(self.output, &format!("Status: {status}"))?;
                 super::lookup::render_six_to_four_range(self.view, self.output, target)?;
                 for source in matches {
                     self.view.record(
@@ -230,7 +214,6 @@ impl LookupRenderer<'_> {
         let matched_count = summary.matched_count;
         match self.format {
             LookupFormat::Human if summary.file_mode => {
-                self.human_header()?;
                 let unmatched_count = total_count.saturating_sub(matched_count);
                 self.view.paragraph(
                     self.output,
@@ -281,7 +264,6 @@ mod tests {
                 let mut renderer = super::LookupRenderer {
                     format: super::LookupFormat::Human,
                     view: crate::cli::presentation::Presentation::new(80, false),
-                    header_written: true,
                     unmatched_targets: Vec::new(),
                     output: &mut output,
                 };
@@ -352,7 +334,6 @@ mod tests {
             let mut renderer = super::LookupRenderer {
                 format,
                 view: crate::cli::presentation::Presentation::new(120, false),
-                header_written: false,
                 unmatched_targets: Vec::new(),
                 output: &mut output,
             };
@@ -369,7 +350,6 @@ mod tests {
             let mut renderer = super::LookupRenderer {
                 format,
                 view: crate::cli::presentation::Presentation::new(120, false),
-                header_written: false,
                 unmatched_targets: Vec::new(),
                 output: &mut broken,
             };

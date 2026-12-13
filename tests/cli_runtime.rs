@@ -1203,12 +1203,11 @@ fn lookup_human_output_shows_matches_no_matches_and_summary() {
     assert_eq!(
         stdout,
         concat!(
-            "Offline source overlaps\n",
-            "  Target: 198.51.100.9\n",
-            "  Status: NO MATCH\n",
+            "Target: 198.51.100.9\n",
+            "Status: NO MATCH\n",
             "\n",
-            "  Target: 203.0.113.7\n",
-            "  Status: MATCH\n",
+            "Target: 203.0.113.7\n",
+            "Status: MATCH\n",
             "  Source:        internal:blocklist\n",
             "  Matched Entry: 203.0.113.7\n",
             "\n",
@@ -1226,12 +1225,7 @@ fn lookup_human_single_no_match_is_explicit() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
         stdout,
-        concat!(
-            "Offline source overlaps\n",
-            "  Target: 198.51.100.9\n",
-            "  Status: NO MATCH\n",
-            "\n",
-        )
+        concat!("Target: 198.51.100.9\n", "Status: NO MATCH\n", "\n",)
     );
 }
 

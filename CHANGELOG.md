@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Human-readable `lookup` results now start with the target and match status.
 
 ## [0.17.1] - 2026-12-13
 
