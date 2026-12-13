@@ -33,7 +33,7 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just lint` (locked workspace Clippy and ShellCheck for the installer and release scripts)
 - `just check` (rewrite formatting, run non-E2E workspace tests, and lint the full workspace)
 - `just ci` (local formatting, lint, dependency-policy, audit, and application correctness test gate)
-- `just coverage` (release-only 90% minimum for stable region, function, and line metrics)
+- `just coverage` (requires 90% each for regions, functions, and lines when run directly)
 - `just exercise-release` (release-only build and isolated binary exercise)
 - `just release-compat` (release-only static ELF, Debian 11, and Alpine 3.22 gate)
 - `just e2e-setup` (configure suite-owned Incus infrastructure; see [distro testing](../docs/e2e.md))
@@ -138,7 +138,9 @@ must match that version. Request the next patch, minor, or major version. For ex
 `0.15.5` the choices are `0.15.6`,
 `0.16.0`, or `1.0.0`. Each can carry a prerelease suffix such as `-rc.1`. To continue a
 prerelease on the same version, advance its suffix or remove it for the stable release.
-The publisher installs the pinned deny, audit, and coverage tools before validation.
+The publisher requires the pinned deny and audit tools. Code coverage is advisory in both
+release modes. If coverage tool installation fails, the publisher warns and skips measurement.
+If measurement fails or misses a 90% threshold, it warns and continues.
 Publication requires a Linux x86_64 host with ShellCheck and Python 3.11+ on `PATH`.
 Release builds require `musl-gcc` and the pinned
 `x86_64-unknown-linux-musl` Rust target. The compatibility gate additionally
@@ -151,8 +153,8 @@ must pass against the exact packaged archive before refs are pushed or assets up
 [coverage and outcomes](../docs/e2e.md#coverage-and-outcomes) for required versus advisory targets.
 
 With `--skip-e2e`, the publisher runs application CI, shared dependency audits and policy
-checks, strict application rustdoc, and a 90% minimum for region, function, and line coverage
-on non-E2E code. It also validates release notes, builds and exercises the static binary, checks
+checks, strict application rustdoc, and advisory code coverage on non-E2E code.
+It also validates release notes, builds and exercises the static binary, checks
 compatibility, packages the archive, requests confirmation, and verifies the source and release
 assets. It reports `E2E validation skipped` before validation and at final confirmation.
 The [E2E scope contract](../docs/e2e.md#scope-and-non-goals) defines the excluded tools and checks.

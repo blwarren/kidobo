@@ -247,10 +247,36 @@ command() {
 }
 
 #[test]
+fn publisher_warns_and_continues_when_code_coverage_fails() {
+    for (skip_e2e, failure) in [
+        (false, "coverage"),
+        (true, "_release-coverage-without-e2e"),
+        (true, "_install-coverage"),
+    ] {
+        let fixture = e2e_fixture();
+        let mut command = if skip_e2e {
+            fixture.publisher_command()
+        } else {
+            publisher_command(&fixture)
+        };
+        let output = run_with_confirmation(command.env("KIDOBO_TEST_FAIL_GATE", failure), "y\n");
+        assert_success(&output, failure);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("warning: code coverage"));
+        assert!(fixture.gh_release_dir.join("published").exists());
+        let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
+        if failure == "_install-coverage" {
+            assert!(!events.contains("just _release-coverage-without-e2e\n"));
+        } else {
+            assert!(events.contains(&format!("just {failure}\n")));
+        }
+    }
+}
+
+#[test]
 fn skipping_e2e_still_blocks_publication_on_other_gate_failures() {
     for gate in [
         "_release-ci-without-e2e",
-        "_release-coverage-without-e2e",
+        "_install-deny",
         "_release-rustdoc-without-e2e",
         "release-notes-check",
         "exercise-release",

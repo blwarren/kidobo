@@ -70,9 +70,10 @@ tree, so review partial staging before committing. Formatting checks never rewri
 The publisher suppresses Git hooks only for its own final commit and push after explicit candidate
 validation; ordinary pushes still run `just ci`.
 
-Coverage, strict rustdoc, the isolated release-binary exercise, static compatibility checks,
-and required coverage in the [Incus distro lifecycle matrix](e2e.md)
-are publication gates; they are not part of `just ci`. Ordinary formatting, lint, coverage,
+Code coverage is advisory during publication. Strict rustdoc, the isolated release-binary
+exercise, static compatibility checks, and required targets in the
+[Incus distro lifecycle matrix](e2e.md) remain publication gates outside `just ci`.
+Ordinary formatting, lint, coverage,
 and rustdoc include the harness. Recipes that depend on `test`, including `just check` and
 `just update`, use its non-E2E default. The publisher's explicit `--skip-e2e` path has a separate
 validation selection; see [publication commands](../scripts/README.md#publication).

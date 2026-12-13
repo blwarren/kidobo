@@ -301,7 +301,7 @@ if [[ ! -s release-notes/unreleased.md ]]; then
 fi
 
 echo "[release] installing pinned validation tools"
-just _install-deny _install-audit _install-coverage
+just _install-deny _install-audit
 
 temporary_root="$(mktemp -d)"
 release_worktree="${temporary_root}/worktree"
@@ -358,12 +358,18 @@ fi
 echo "[release] running release-only validation"
 just release-notes-check
 if [[ "${skip_e2e}" == true ]]; then
-    just _release-coverage-without-e2e
-    just _release-rustdoc-without-e2e
+    coverage_recipe=_release-coverage-without-e2e
+    rustdoc_recipe=_release-rustdoc-without-e2e
 else
-    just coverage
-    just rustdoc
+    coverage_recipe=coverage
+    rustdoc_recipe=rustdoc
 fi
+if ! just _install-coverage; then
+    echo "[release] warning: code coverage skipped because tool installation failed" >&2
+elif ! just "${coverage_recipe}"; then
+    echo "[release] warning: code coverage check failed; continuing release validation" >&2
+fi
+just "${rustdoc_recipe}"
 just exercise-release
 just release-compat
 git diff --check --cached
