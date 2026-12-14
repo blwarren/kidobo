@@ -1163,6 +1163,28 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_manifest_version_cannot_select_an_existing_generation() {
+        let temp = TempDir::new().expect("tempdir");
+        let store = temp.path();
+        let current = commit(store, b"original", None);
+        let manifest = store.join(super::MANIFEST_FILE_NAME);
+        let original =
+            read_bytes_with_limit(&manifest, super::MANIFEST_READ_LIMIT).expect("manifest");
+        let mut unsupported: super::GenerationManifest =
+            serde_json::from_slice(&original).expect("valid manifest");
+        unsupported.version += 1;
+        std::fs::write(
+            &manifest,
+            serde_json::to_vec_pretty(&unsupported).expect("serialize"),
+        )
+        .expect("unsupported version");
+        assert_eq!(generation_candidates(store), []);
+
+        std::fs::write(&manifest, original).expect("restore supported version");
+        assert_eq!(generation_candidates(store)[0].id, current);
+    }
+
+    #[test]
     fn malformed_previous_id_invalidates_the_manifest() {
         let temp = TempDir::new().expect("tempdir");
         let current = commit(temp.path(), b"original", None);

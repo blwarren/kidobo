@@ -886,6 +886,10 @@ mod tests {
         let rules = wiring(&spec);
         for (diagnostic, expected) in [
             ("203.0.113.7 is NOT in set kidobo.", Membership::Absent),
+            ("203.0.113.7 is NOT in set kidobo", Membership::Absent),
+            ("203.0.113.8 is NOT in set kidobo.", Membership::Unknown),
+            ("203.0.113.7 is NOT in set other", Membership::Unknown),
+            ("203.0.113.8 is NOT in set other.", Membership::Unknown),
             (
                 "ipset v7: Kernel error received: Operation not permitted",
                 Membership::Unknown,
@@ -910,7 +914,7 @@ mod tests {
                     &NoCancellation,
                 )
                 .expect("inspection");
-            assert_eq!(result.membership, Some(expected));
+            assert_eq!(result.membership, Some(expected), "{diagnostic}");
             assert_eq!(result.stable, expected != Membership::Unknown);
             probe.executor.finished();
         }
@@ -1245,17 +1249,32 @@ mod tests {
         std::fs::create_dir(&paths.data_dir).expect("data");
         let blocklist = "203.0.113.7\n203.0.113.7/32\n2001:db8::/64\n";
         std::fs::write(&paths.blocklist_file, blocklist).expect("blocklist");
-        let temporary = "version=1\n[[ips]]\ncidr='198.51.100.1/32'\nexpires_at=101\n[[ips]]\ncidr='198.51.100.2/32'\nexpires_at=100\n[[asns]]\nasn=64512\nexpires_at=101\n[[asns]]\nasn=64513\nexpires_at=99\n";
+        let temporary = r"
+            version = 1
+            ips = [
+                { cidr = '198.51.100.1/32', expires_at = 99 },
+                { cidr = '198.51.100.2/32', expires_at = 100 },
+                { cidr = '198.51.100.3/32', expires_at = 101 },
+                { cidr = '198.51.100.4/32', expires_at = 102 },
+            ]
+            asns = [
+                { asn = 64512, expires_at = 99 },
+                { asn = 64513, expires_at = 100 },
+                { asn = 64514, expires_at = 101 },
+                { asn = 64515, expires_at = 102 },
+                { asn = 64516, expires_at = 103 },
+            ]
+        ";
         std::fs::write(paths.temporary_bans_file(), temporary).expect("temporary");
         let counts = SystemSavedBanCountReader.read_counts(&paths, Some(100));
         assert_eq!(counts.permanent_ip_cidrs, Some(2));
         assert_eq!(
             (counts.temporary_ip_cidrs, counts.active_temporary_ip_cidrs),
-            (Some(2), Some(1))
+            (Some(4), Some(2))
         );
         assert_eq!(
             (counts.temporary_asns, counts.active_temporary_asns),
-            (Some(2), Some(1))
+            (Some(5), Some(3))
         );
         assert_eq!(
             crate::limited_io::read_to_string_with_limit(&paths.blocklist_file, 1024)

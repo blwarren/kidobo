@@ -10,9 +10,15 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 [[ "$1" == -n && $# -ge 3 ]] || exit 95
 tool=$2
 shift 2
+[[ "$fault" != "missing-$tool" ]] || fail "$tool unavailable"
 
 native_table() {
     local family=$1 number=$2 address=$3 marker marker_object=""
+    local verdict=drop settings='"flags":["interval"]'
+    case "$fault" in
+        "wrong-action-$family") verdict=reject ;;
+        "wrong-timeout-$family") settings='"flags":["interval","timeout"],"timeout":60' ;;
+    esac
     marker=$(sed -n "s/^create chain $family kidobo \(kidobo_refresh_[0-9a-f]*\)$/\1/p" "$state/native-$family")
     if [[ -n "$marker" ]]; then
         marker_object="{\"chain\":{\"family\":\"$family\",\"table\":\"kidobo\",\"name\":\"$marker\",\"handle\":38}},"
@@ -21,12 +27,12 @@ native_table() {
 {"nftables":[
   {"table":{"family":"$family","name":"kidobo","handle":$number}},
   $marker_object
-  {"set":{"family":"$family","table":"kidobo","name":"blocked_sources","type":"$address","flags":["interval"],"handle":29}},
+  {"set":{"family":"$family","table":"kidobo","name":"blocked_sources","type":"$address",$settings,"handle":29}},
   {"chain":{"family":"$family","table":"kidobo","name":"INPUT","type":"filter","hook":"input","prio":-1,"policy":"accept"}},
   {"chain":{"family":"$family","table":"kidobo","name":"kidobo_input"}},
   {"rule":{"family":"$family","table":"kidobo","chain":"INPUT","expr":[{"jump":{"target":"kidobo_input"}}],"comment":"kidobo:managed-input:v1"}},
   {"rule":{"family":"$family","table":"kidobo","chain":"kidobo_input","expr":[{"match":{"op":"in","left":{"ct":{"key":"state"}},"right":["related","established"]}},{"match":{"op":"==","left":{"ct":{"key":"direction"}},"right":"reply"}},{"return":null}]}},
-  {"rule":{"family":"$family","table":"kidobo","chain":"kidobo_input","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"$family","field":"saddr"}},"right":"@blocked_sources"}},{"counter":null},{"drop":null}]}}
+  {"rule":{"family":"$family","table":"kidobo","chain":"kidobo_input","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"$family","field":"saddr"}},"right":"@blocked_sources"}},{"counter":null},{"$verdict":null}]}}
 ]}
 JSON
 }

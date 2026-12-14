@@ -1193,9 +1193,8 @@ mod tests {
         let temp = TempDir::new().expect("root");
         fs::write(temp.path().join("v2"), "prevent persistent staging").expect("staging blocker");
         let before = snapshot(temp.path());
-        let client = MockHttpClient::new(vec![Ok(network_response(
-            br#"{"api":["198.51.100.0/24"]}"#,
-        ))]);
+        let body = br#"{"api":["198.51.100.0/24"]}"#;
+        let client = MockHttpClient::new(vec![Ok(network_response(body))]);
         let large_override = BTreeMap::from([(
             crate::http_client::ENV_KIDOBO_MAX_HTTP_BODY_BYTES.into(),
             crate::http_client::MAX_HTTP_BODY_BYTES.to_string().into(),
@@ -1212,22 +1211,25 @@ mod tests {
             client.requests()[0].max_body_bytes,
             super::GITHUB_META_CACHE_READ_LIMIT
         );
-        let client = MockHttpClient::new(vec![Ok(network_response(
-            br#"{"api":["198.51.100.0/24"]}"#,
-        ))]);
-        let small_override = BTreeMap::from([(
-            crate::http_client::ENV_KIDOBO_MAX_HTTP_BODY_BYTES.into(),
-            "5".into(),
-        )]);
-        let oversized = read_github_meta_for_preview(
-            Some(&client),
-            temp.path(),
-            TEST_GITHUB_META_URL,
-            &GithubMetaCategoryMode::All,
-            &small_override,
-        );
-        assert_eq!(oversized.primary.provenance, SourceProvenance::Unavailable);
-        assert_eq!(client.requests()[0].max_body_bytes, 5);
+        for (limit, expected) in [
+            (body.len(), SourceProvenance::Network),
+            (body.len() - 1, SourceProvenance::Unavailable),
+        ] {
+            let client = MockHttpClient::new(vec![Ok(network_response(body))]);
+            let env = BTreeMap::from([(
+                crate::http_client::ENV_KIDOBO_MAX_HTTP_BODY_BYTES.into(),
+                limit.to_string().into(),
+            )]);
+            let result = read_github_meta_for_preview(
+                Some(&client),
+                temp.path(),
+                TEST_GITHUB_META_URL,
+                &GithubMetaCategoryMode::All,
+                &env,
+            );
+            assert_eq!(result.primary.provenance, expected);
+            assert_eq!(client.requests()[0].max_body_bytes, limit);
+        }
         assert_eq!(snapshot(temp.path()), before);
     }
 
@@ -1977,14 +1979,15 @@ mod tests {
 
     #[test]
     fn cache_with_different_url_is_not_reused() {
+        const CACHED_URL: &str = "https://example.com/old-meta";
         let temp = TempDir::new().expect("tempdir");
-        let raw = br#"{"api":["192.30.252.0/22"]}"#;
+        let raw = br#"{"api":["192.30.252.0/22"],"git":[],"hooks":[],"packages":[]}"#;
         fs::write(temp.path().join(GITHUB_META_RAW_CACHE_FILE), raw).expect("write raw cache");
         fs::write(
             temp.path().join(GITHUB_META_META_CACHE_FILE),
             serde_json::to_vec_pretty(&GithubMetaCacheMetadata {
-                validator_scope: None,
-                url: "https://example.com/old-meta".to_string(),
+                validator_scope: Some(sha256_hex(CACHED_URL.as_bytes())),
+                url: CACHED_URL.to_string(),
                 etag: Some("old-etag".to_string()),
                 last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT".to_string()),
                 sha256_raw: sha256_hex(raw),
@@ -2007,26 +2010,37 @@ mod tests {
         )
         .expect("write sidecar");
 
-        let client = MockHttpClient::new(vec![Err(HttpClientError::Request {
-            reason: "offline".to_string(),
-        })]);
-
-        let result = load_github_meta_safelist(
-            &client,
-            temp.path(),
-            TEST_GITHUB_META_URL,
-            &GithubMetaCategoryMode::Default,
-            &BTreeMap::new(),
-        )
-        .expect("load");
-
-        assert_eq!(result.source, GithubMetaSource::Empty);
-        assert_eq!(result.networks.len(), 0);
+        let offline = Err(HttpClientError::Request {
+            reason: "offline".into(),
+        });
+        let client = MockHttpClient::new(vec![offline.clone(), offline]);
+        let load = |url| {
+            load_github_meta_safelist(
+                &client,
+                temp.path(),
+                url,
+                &GithubMetaCategoryMode::Default,
+                &BTreeMap::new(),
+            )
+            .expect("load")
+        };
+        let matching = load(CACHED_URL);
+        assert_eq!(matching.source, GithubMetaSource::FallbackCache);
+        assert_eq!(matching.networks[0].to_string(), "192.30.252.0/22");
+        let different = load(TEST_GITHUB_META_URL);
+        assert_eq!(different.source, GithubMetaSource::Empty);
+        assert_eq!(different.networks, []);
 
         let requests = client.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].if_none_match, None);
-        assert_eq!(requests[0].if_modified_since, None);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].if_none_match.as_deref(), Some("old-etag"));
+        assert_eq!(
+            requests[0].if_modified_since.as_deref(),
+            Some("Mon, 01 Jan 2024 00:00:00 GMT")
+        );
+        assert_eq!(requests[1].validator_scope, None);
+        assert_eq!(requests[1].if_none_match, None);
+        assert_eq!(requests[1].if_modified_since, None);
     }
 
     #[test]

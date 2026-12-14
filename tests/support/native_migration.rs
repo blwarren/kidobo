@@ -151,7 +151,76 @@ fn assert_native_state(fixture: &Fixture, ipv4: Option<&str>, ipv6: Option<&str>
 }
 
 #[test]
+fn flush_preflight_checks_backend_tools_without_removing_any_state() {
+    for (backend, tool) in [("iptables", "ip6tables"), ("nftables", "nft")] {
+        let fixture = Fixture::new(backend, true);
+        for family in ["iptables", "ip6tables"] {
+            seed_unrelated_legacy_chain(&fixture, family);
+        }
+        let initial = fixture.sync(None);
+        assert!(initial.status.success(), "{initial:?}");
+        let ipv4 = fixture.native_batch("ip");
+        let ipv6 = fixture.native_batch("ip6");
+        let config = fixture.root.path().join("config/config.toml");
+        let original = read_to_string_with_limit(&config, 1024).expect("initial config");
+        let cache = fixture.root.path().join("cache/remote/feed.iplist");
+        fs::write(&cache, "192.0.2.0/24\n").expect("seed cache");
+
+        let missing = format!("missing-{tool}");
+        for fault in [Some(missing.as_str()), None] {
+            let output = fixture.run(&["flush", "--preflight"], fault);
+            if fault.is_some() {
+                assert_eq!(output.status.code(), Some(1), "{output:?}");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    stderr.contains(&format!("full flush requires {tool}")),
+                    "{stderr}"
+                );
+            } else {
+                assert!(output.status.success(), "{output:?}");
+            }
+            assert_native_state(&fixture, ipv4.as_deref(), ipv6.as_deref());
+            if backend == "iptables" {
+                assert_legacy_wiring(&fixture, "iptables", true);
+                assert_legacy_wiring(&fixture, "ip6tables", true);
+                assert_iptables_sets(&fixture, true);
+            } else {
+                assert_native_receipt(&fixture, false);
+            }
+            fixture.assert_saved_bans();
+            assert_eq!(
+                read_to_string_with_limit(&config, 1024).expect("retained config"),
+                original
+            );
+            assert_eq!(
+                read_to_string_with_limit(&cache, 1024).expect("retained cache"),
+                "192.0.2.0/24\n"
+            );
+        }
+    }
+}
+
+#[test]
 fn migration_to_native_preserves_legacy_until_both_native_families_verify() {
+    for (fault, reason) in [
+        (
+            "verify-native-ip6",
+            "table activation or identity could not be verified",
+        ),
+        (
+            "wrong-action-ip6",
+            "active rules do not match desired enforcement",
+        ),
+        (
+            "wrong-timeout-ip6",
+            "active rules do not match desired enforcement",
+        ),
+    ] {
+        assert_native_migration_retry(fault, reason);
+    }
+}
+
+fn assert_native_migration_retry(fault: &str, reason: &str) {
     let fixture = Fixture::new("iptables", true);
     for family in ["iptables", "ip6tables"] {
         seed_unrelated_legacy_chain(&fixture, family);
@@ -161,13 +230,10 @@ fn migration_to_native_preserves_legacy_until_both_native_families_verify() {
     fixture.configure("nftables", true);
     fixture.clear_events();
 
-    let failed = fixture.sync(Some("verify-native-ip6"));
-    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let failed = fixture.sync(Some(fault));
+    assert_eq!(failed.status.code(), Some(1), "{fault}: {failed:?}");
     let stderr = String::from_utf8_lossy(&failed.stderr);
-    assert!(
-        stderr.contains("table activation or identity could not be verified"),
-        "{failed:?}"
-    );
+    assert!(stderr.contains(reason), "{fault}: {failed:?}");
     let events = fixture.events();
     assert!(
         events.ends_with(&["verify ip".into(), "verify ip6".into()]),

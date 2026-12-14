@@ -903,6 +903,24 @@ mod tests {
     }
 
     #[test]
+    fn allow_list_returns_unique_canonical_exemptions_in_display_order() {
+        let documents = Documents::new(Some(
+            "[ipset]\nset_name='kidobo'\n[safe]\n\
+             ips=['2001:db8::1', '192.0.2.7/24', '192.0.2.0/24', '10.0.0.1']\n",
+        ));
+        let targets = allow_list(
+            &input(),
+            &ReadDependencies {
+                cancellation: &NoCancellation,
+                paths: &Paths,
+                reader: &documents,
+            },
+        )
+        .expect("list saved exemptions");
+        assert_eq!(targets, ["10.0.0.1/32", "192.0.2.0/24", "2001:db8::1/128"]);
+    }
+
+    #[test]
     fn exemption_expansion_requires_approval_before_any_lock_or_write() {
         let original = "[ipset]\nset_name='kidobo'\n";
         let candidate = "[ipset]\nset_name='kidobo'\n[safe]\nips=['0.0.0.0/0']\n";

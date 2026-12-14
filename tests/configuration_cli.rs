@@ -227,6 +227,28 @@ fn duplicate_source_error_does_not_echo_url_credentials_or_tokens() {
 }
 
 #[test]
+fn allow_list_displays_saved_exemptions_or_an_explicit_empty_result() {
+    for (ips, expected) in [
+        (
+            "['2001:db8::1', '192.0.2.7/24', '192.0.2.0/24']",
+            "Saved exemption\n192.0.2.0/24\n2001:db8::1/128",
+        ),
+        ("[]", "No operator-controlled exemptions are configured."),
+    ] {
+        let config = format!("[ipset]\nset_name='kidobo'\n[safe]\nips={ips}\n");
+        let fixture = Fixture::new(&config, "203.0.113.7\n");
+        let output = fixture
+            .spawn(&["allow", "list"], 80, OutputDestination::Pipe, &[])
+            .wait();
+        assert!(output.status.success(), "{output:?}");
+        let (_, listing) = output.stdout.split_once('\n').expect("safelist heading");
+        assert_eq!(listing.trim_end(), expected);
+        assert_eq!(saved_config(&fixture), config);
+        assert_eq!(fixture.tool_log(), "");
+    }
+}
+
+#[test]
 fn exact_allow_duplicate_is_a_no_op_without_confirmation() {
     let fixture = Fixture::new(INLINE_CONFIG, "");
     let before = saved_config(&fixture);

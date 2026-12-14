@@ -665,6 +665,81 @@ mod tests {
     }
 
     #[test]
+    fn invalid_receipts_stop_switch_and_cleanup_without_changing_state() {
+        let temp = tempfile::tempdir().expect("state directory");
+        let input = fixture_input(&temp);
+        let path = receipt_path(&input).expect("receipt path");
+        let kernel = Kernel::default();
+        kernel.legacy_chain.set(true);
+        kernel.legacy_jump.set(true);
+
+        let binding = |name: &str| LegacyWiring {
+            backend: LegacyBackend::Nft,
+            ipv6: false,
+            sets: BTreeSet::from([name.to_owned()]),
+        };
+        for (native, pending, legacy) in [
+            (false, true, vec![]),
+            (true, false, vec![binding("original-name")]),
+            (true, true, vec![binding("original-name"), binding("other")]),
+            (true, true, vec![binding("")]),
+            (true, true, vec![binding("-invalid")]),
+            (true, true, vec![binding("invalid/name")]),
+            (true, true, vec![binding(&"x".repeat(32))]),
+        ] {
+            let receipt = Receipt {
+                native,
+                pending,
+                legacy,
+                ..Receipt::default()
+            };
+            store_receipt(&path, &receipt).expect("seed private receipt");
+            let bytes = limited_io::read_bytes_with_limit(&path, RECEIPT_LIMIT).expect("receipt");
+            for error in [
+                prepare(&kernel, &input, FirewallBackend::Nftables).expect_err("unsafe switch"),
+                check_cleanup(&kernel, &input, FirewallBackend::Nftables)
+                    .expect_err("unsafe flush"),
+            ] {
+                assert!(
+                    error.contains("invalid firewall backend state"),
+                    "{receipt:?}: {error}"
+                );
+            }
+            assert_eq!(
+                limited_io::read_bytes_with_limit(&path, RECEIPT_LIMIT).expect("preserved receipt"),
+                bytes
+            );
+            assert!(kernel.legacy_jump.get() && kernel.legacy_chain.get());
+        }
+    }
+
+    #[test]
+    fn pending_receipt_can_track_both_families_on_both_legacy_backends() {
+        let temp = tempfile::tempdir().expect("state directory");
+        let input = fixture_input(&temp);
+        let mut receipt = Receipt {
+            native: true,
+            pending: true,
+            ..Receipt::default()
+        };
+        for backend in [LegacyBackend::Xtables, LegacyBackend::Nft] {
+            for ipv6 in [false, true] {
+                receipt.legacy.push(LegacyWiring {
+                    backend,
+                    ipv6,
+                    sets: BTreeSet::from(["x".repeat(31)]),
+                });
+            }
+        }
+        let path = receipt_path(&input).expect("receipt path");
+        store_receipt(&path, &receipt).expect("seed private receipt");
+        assert_eq!(
+            read_receipt(&path).expect("four distinct bindings"),
+            receipt
+        );
+    }
+
+    #[test]
     fn migration_retains_discovered_set_identity_after_its_chain_is_removed() {
         let temp = tempfile::tempdir().expect("state directory");
         let input = fixture_input(&temp);

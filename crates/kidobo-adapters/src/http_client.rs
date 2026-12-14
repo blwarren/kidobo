@@ -561,43 +561,9 @@ mod tests {
         assert_eq!(max_http_body_bytes(&env), DEFAULT_MAX_HTTP_BODY_BYTES);
     }
 
-    #[test]
-    fn reqwest_http_client_rejects_an_oversized_content_length_before_reading() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-        let addr = listener.local_addr().expect("listener addr");
-
-        let server = thread::spawn(move || {
-            let (mut socket, _) = listener.accept().expect("accept");
-            let mut request_buf = [0_u8; 1024];
-            let _ = socket.read(&mut request_buf).expect("read request");
-
-            // A client that waits for the body would see a truncated response.
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n")
-                .expect("write response");
-        });
-
-        let client = ReqwestHttpClient::default();
-        let err = client
-            .fetch(HttpRequest {
-                validator_scope: None,
-                url: format!("http://{addr}/feed"),
-                if_none_match: None,
-                if_modified_since: None,
-                max_body_bytes: 4,
-            })
-            .expect_err("oversized body should fail");
-
-        let HttpClientError::Request { reason } = err else {
-            panic!("oversized content length should fail during the request");
-        };
-        assert_eq!(reason, "response body exceeds max 4 bytes");
-
-        server.join().expect("server thread");
-    }
-
-    #[test]
-    fn reqwest_http_client_bounds_body_without_content_length() {
+    fn fetch_with_four_byte_limit(
+        response: &'static [u8],
+    ) -> Result<super::HttpResponse, HttpClientError> {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let addr = listener.local_addr().expect("listener addr");
         listener
@@ -623,9 +589,7 @@ mod tests {
                 .expect("write timeout");
             let mut request = [0_u8; 1024];
             let _ = socket.read(&mut request).expect("read request");
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789")
-                .expect("write response without content length");
+            socket.write_all(response).expect("write response");
         });
         let result = ReqwestHttpClient::with_timeout(Duration::from_secs(2)).fetch(HttpRequest {
             validator_scope: None,
@@ -635,6 +599,37 @@ mod tests {
             max_body_bytes: 4,
         });
         server.join().expect("server thread");
+        result
+    }
+
+    #[test]
+    fn reqwest_http_client_accepts_exact_limit_with_or_without_content_length() {
+        for response in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n0123".as_slice(),
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123",
+        ] {
+            let result = fetch_with_four_byte_limit(response).expect("body at the limit");
+            assert_eq!(result.body, b"0123");
+        }
+    }
+
+    #[test]
+    fn reqwest_http_client_rejects_an_oversized_content_length_before_reading() {
+        // A client that waits for the body would see a truncated response.
+        let result = fetch_with_four_byte_limit(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+        );
+        let HttpClientError::Request { reason } = result.expect_err("oversized content length")
+        else {
+            panic!("expected request error");
+        };
+        assert_eq!(reason, "response body exceeds max 4 bytes");
+    }
+
+    #[test]
+    fn reqwest_http_client_bounds_body_without_content_length() {
+        let result =
+            fetch_with_four_byte_limit(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n01234");
         let HttpClientError::Request { reason } =
             result.expect_err("streaming limit must reject body")
         else {

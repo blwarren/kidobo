@@ -1043,6 +1043,21 @@ mod tests {
         assert!(error.to_string().contains("interval batch rejected"));
     }
 
+    fn assert_collision_preserved(family: AddressFamily, objects: &[Value]) {
+        let run = |args: &[&OsStr]| {
+            assert_eq!(args.first(), Some(&OsStr::new("-j")), "{objects:?}");
+            Ok(success(objects.to_vec()))
+        };
+        assert!(matches!(
+            remove(run, family),
+            Err(NftError::Inspection { .. })
+        ));
+        assert!(matches!(
+            prepare(run, &spec(family), FirewallAction::Drop, &[]),
+            Err(NftError::Inspection { .. })
+        ));
+    }
+
     #[test]
     fn collision_prevents_cleanup_or_replacement() {
         let family = AddressFamily::Ipv4;
@@ -1055,16 +1070,50 @@ mod tests {
             {
                 assert!(entry.remove(field).is_some());
             }
-            let run = |args: &[&OsStr]| {
-                assert_eq!(args.first(), Some(&OsStr::new("-j")));
-                Ok(success(collision.clone()))
-            };
-            assert!(remove(run, family).is_err());
-            prepare(run, &spec(family), FirewallAction::Drop, &[]).expect_err("reject collision");
+            assert_collision_preserved(family, &collision);
             collision = original;
         }
         collision.push(json!({"chain":{"family":"ip","table":TABLE,"name":"unrelated"}}));
         assert!(parse_owned_table(&collision, family).is_none());
+    }
+
+    #[test]
+    fn only_established_and_related_replies_can_return_from_an_owned_table() {
+        for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+            for states in [
+                json!(["established"]),
+                json!(["related", "new"]),
+                json!(["established", "new"]),
+                json!(["established", "related", "new"]),
+                json!(4),
+            ] {
+                let mut table = snapshot(family);
+                table[6]["rule"]["expr"][0]["match"]["right"] = states;
+                assert_collision_preserved(family, &table);
+            }
+            let mut table = snapshot(family);
+            table[6]["rule"]["expr"][1]["match"]["right"] = json!("original");
+            assert_collision_preserved(family, &table);
+
+            let mut table = snapshot(family);
+            table[6]["rule"]["expr"][2] = json!({"accept":null});
+            assert_collision_preserved(family, &table);
+
+            let mut table = snapshot(family);
+            table[6]["rule"]["expr"][0]["match"]["right"] = json!(6);
+            table[6]["rule"]["expr"][1]["match"]["right"] = json!(1);
+            parse_owned_table(&table, family).expect("numeric state mask and reply direction");
+            table[6]["rule"]["expr"][0]["match"]["op"] = json!("==");
+            assert_collision_preserved(family, &table);
+
+            let mut table = snapshot(family);
+            table[6]["rule"]["expr"][0]["match"] = json!({
+                "op":"!=", "left":{"&":[{"ct":{"key":"state"}},6]}, "right":0
+            });
+            parse_owned_table(&table, family).expect("nonzero established/related mask");
+            table[6]["rule"]["expr"][0]["match"]["right"] = json!(4);
+            assert_collision_preserved(family, &table);
+        }
     }
 
     #[test]
@@ -1082,6 +1131,21 @@ mod tests {
         };
         remove(run, family).expect("scoped removal");
         assert_eq!(deletions.get(), 1);
+    }
+
+    #[test]
+    fn native_verification_requires_both_the_configured_action_and_timeout() {
+        let family = AddressFamily::Ipv6;
+        let run = |args: &[&OsStr]| match args[0].to_str() {
+            Some("-j") => Ok(success(snapshot(family))),
+            Some("-t") => Ok(active_text(family)),
+            _ => panic!("unexpected command {args:?}"),
+        };
+        let mut desired = spec(family);
+        verify(run, &desired, FirewallAction::Drop).expect("matching active policy");
+        verify(run, &desired, FirewallAction::Reject).expect_err("wrong action");
+        desired.timeout = 60;
+        verify(run, &desired, FirewallAction::Drop).expect_err("wrong timeout");
     }
 
     #[test]

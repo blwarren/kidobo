@@ -1276,16 +1276,22 @@ mod tests {
         )
         .expect("legacy cache");
         let before = snapshot(temp.path());
-        let client = MockHttpClient::new(vec![Ok(network_response_for_test(b"198.51.100.0/24"))]);
-        let fresh = read_iplist_for_preview(Some(&client), url, temp.path(), &BTreeMap::new(), 100)
+        let body = b"198.51.100.0/24";
+        let env = BTreeMap::from([(
+            ENV_KIDOBO_MAX_HTTP_BODY_BYTES.into(),
+            body.len().to_string().into(),
+        )]);
+        let client = MockHttpClient::new(vec![Ok(network_response_for_test(body))]);
+        let fresh = read_iplist_for_preview(Some(&client), url, temp.path(), &env, 100)
             .expect("memory refresh");
         assert_eq!(fresh.provenance, SourceProvenance::Network);
-        let env = BTreeMap::from([(ENV_KIDOBO_MAX_HTTP_BODY_BYTES.into(), "5".into())]);
-        let client = MockHttpClient::new(vec![Ok(network_response_for_test(b"198.51.100.0/24"))]);
+        assert_eq!(fresh.networks[0].to_string(), "198.51.100.0/24");
+        let client = MockHttpClient::new(vec![Ok(network_response_for_test(b"198.51.100.0/24\n"))]);
         let bounded = read_iplist_for_preview(Some(&client), url, temp.path(), &env, 100)
             .expect("bounded fallback");
         assert_eq!(bounded.provenance, SourceProvenance::FallbackCache);
-        assert_eq!(client.requests()[0].max_body_bytes, 5);
+        assert_eq!(bounded.networks[0].to_string(), "203.0.113.0/24");
+        assert_eq!(client.requests()[0].max_body_bytes, body.len());
         assert_eq!(snapshot(temp.path()), before);
     }
 

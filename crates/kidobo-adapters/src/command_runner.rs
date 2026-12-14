@@ -209,6 +209,16 @@ fn collect_output(
     };
     set_nonblocking(&stdout).map_err(output_error)?;
     set_nonblocking(&stderr).map_err(output_error)?;
+    // A blocking read can deadlock the large-output tests before the deadline is checked.
+    #[cfg(test)]
+    for (stream, pipe) in [("stdout", stdout.as_fd()), ("stderr", stderr.as_fd())] {
+        let flags = fcntl(pipe, FcntlArg::F_GETFL).map_err(|err| output_error(err.into()))?;
+        if !OFlag::from_bits_retain(flags).contains(OFlag::O_NONBLOCK) {
+            return Err(output_error(std::io::Error::other(format!(
+                "{stream} pipe is still blocking"
+            ))));
+        }
+    }
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
     let mut stdout_eof = false;
