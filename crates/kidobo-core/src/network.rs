@@ -230,9 +230,17 @@ fn intervals_to_ipv4_cidrs_from_merged(intervals: &[IntervalU32]) -> Vec<Ipv4Cid
 
     for interval in intervals {
         let mut start = interval.start;
+        #[cfg(test)]
+        let initial_len = out.len();
 
         while start <= interval.end {
             let prefix = largest_prefix_u32(start, interval.end);
+            // A minimal cover has at most two blocks per prefix length.
+            #[cfg(test)]
+            assert!(
+                out.len() - initial_len < 64,
+                "excessive IPv4 cover for {interval:?} at {start}/{prefix}"
+            );
             out.push(Ipv4Cidr::from_parts(start, prefix));
 
             if prefix == 0 {
@@ -246,7 +254,15 @@ fn intervals_to_ipv4_cidrs_from_merged(intervals: &[IntervalU32]) -> Vec<Ipv4Cid
             if start > u32::MAX - increment {
                 break;
             }
+            #[cfg(test)]
+            let end = block_end_u32(start, prefix);
             start += increment;
+            #[cfg(test)]
+            assert_eq!(
+                Some(start),
+                end.checked_add(1),
+                "incorrect IPv4 successor for {interval:?} after block ending at {end}/{prefix}, got {start}"
+            );
         }
     }
 
@@ -258,9 +274,17 @@ fn intervals_to_ipv6_cidrs_from_merged(intervals: &[IntervalU128]) -> Vec<Ipv6Ci
 
     for interval in intervals {
         let mut start = interval.start;
+        #[cfg(test)]
+        let initial_len = out.len();
 
         while start <= interval.end {
             let prefix = largest_prefix_u128(start, interval.end);
+            // A minimal cover has at most two blocks per prefix length.
+            #[cfg(test)]
+            assert!(
+                out.len() - initial_len < 256,
+                "excessive IPv6 cover for {interval:?} at {start}/{prefix}"
+            );
             out.push(Ipv6Cidr::from_parts(start, prefix));
 
             if prefix == 0 {
@@ -274,7 +298,15 @@ fn intervals_to_ipv6_cidrs_from_merged(intervals: &[IntervalU128]) -> Vec<Ipv6Ci
             if start > u128::MAX - size {
                 break;
             }
+            #[cfg(test)]
+            let end = block_end_u128(start, prefix);
             start += size;
+            #[cfg(test)]
+            assert_eq!(
+                Some(start),
+                end.checked_add(1),
+                "incorrect IPv6 successor for {interval:?} after block ending at {end}/{prefix}, got {start}"
+            );
         }
     }
 
@@ -1621,5 +1653,51 @@ mod tests {
             }]),
             vec![Ipv6Cidr::from_parts(0, 0)]
         );
+    }
+
+    #[test]
+    fn ipv4_regeneration_bounds_each_interval_independently() {
+        let almost_all = intervals_to_ipv4_cidrs_from_merged(&[IntervalU32 {
+            start: 1,
+            end: u32::MAX - 1,
+        }]);
+        assert_eq!(almost_all.len(), 62);
+
+        // Together these disjoint covers exceed the bound for one interval.
+        let half = 1_u32 << 31;
+        let split = intervals_to_ipv4_cidrs_from_merged(&[
+            IntervalU32 {
+                start: 1,
+                end: half - 2,
+            },
+            IntervalU32 {
+                start: half + 1,
+                end: u32::MAX - 1,
+            },
+        ]);
+        assert_eq!(split.len(), 120);
+    }
+
+    #[test]
+    fn ipv6_regeneration_bounds_each_interval_independently() {
+        let almost_all = intervals_to_ipv6_cidrs_from_merged(&[IntervalU128 {
+            start: 1,
+            end: u128::MAX - 1,
+        }]);
+        assert_eq!(almost_all.len(), 254);
+
+        // Together these disjoint covers exceed the bound for one interval.
+        let half = 1_u128 << 127;
+        let split = intervals_to_ipv6_cidrs_from_merged(&[
+            IntervalU128 {
+                start: 1,
+                end: half - 2,
+            },
+            IntervalU128 {
+                start: half + 1,
+                end: u128::MAX - 1,
+            },
+        ]);
+        assert_eq!(split.len(), 504);
     }
 }
