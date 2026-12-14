@@ -94,6 +94,16 @@ fn cached_prefixes(path: &Path) -> Vec<String> {
     prefixes
 }
 
+fn enable_6to4(root: &Path) {
+    let path = root.join("config/config.toml");
+    let config = read_to_string_with_limit(&path, 4096).expect("read fixture config");
+    fs::write(
+        path,
+        config.replace("[firewall]", "[firewall]\nenable_6to4 = true"),
+    )
+    .expect("enable 6to4");
+}
+
 fn configure_feed(root: &Path, url: &str) {
     writeln!(
         OpenOptions::new()
@@ -155,6 +165,7 @@ fn ipv4_exemption_carves_an_independent_six_to_four_ban_until_removed() {
         "178.128.208.77\n2002:b280:d04c::/47\n",
     )
     .expect("independent IPv4 and IPv6 bans");
+    enable_6to4(fixture.root.path());
     let host = "178.128.208.77";
     for (edit, expected) in [
         (&["allow", "add", host, "--yes"][..], "2002:b280:d04c::/48"),
@@ -350,6 +361,7 @@ fn native_ipv4_refill_failure_keeps_ipv6_and_promoted_cache_and_retries() {
     );
     let fixture = Fixture::new("nftables", true);
     let root = fixture.root.path();
+    enable_6to4(root);
     configure_feed(root, &url);
     let cache = root.join("cache/remote");
     let manifest_path = cache

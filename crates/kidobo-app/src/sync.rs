@@ -2,7 +2,7 @@
 
 pub use kidobo_core::AddressFamily;
 pub use kidobo_core::config::FirewallBackend;
-use kidobo_core::config::{Config, FirewallAction};
+use kidobo_core::config::{Config, FirewallAction, Ipv6Policy};
 use kidobo_core::network::{CanonicalCidr, Ipv4Cidr, Ipv6Cidr};
 use kidobo_core::sync::{BlocklistPolicy, EffectiveBlocklists};
 
@@ -404,7 +404,7 @@ pub fn execute(
     dependencies.cancellation.check()?;
 
     start_stage(dependencies.observer, SyncStage::ComputeBlocklists);
-    let baseline = compute_operator_baseline(candidates, safelist, enforcement_plan.enable_ipv6);
+    let baseline = compute_operator_baseline(candidates, safelist, config.ipv6_policy());
     let effective = admit_external_safelists(
         baseline,
         external_safelists,
@@ -780,13 +780,13 @@ impl ExternalSafelistSelection<'_> {
 pub(crate) fn compute_operator_baseline(
     mut candidates: Vec<CanonicalCidr>,
     mut safelist: Vec<CanonicalCidr>,
-    enable_ipv6: bool,
+    policy: Ipv6Policy,
 ) -> BlocklistPolicy {
     candidates.sort_unstable();
     candidates.dedup();
     safelist.sort_unstable();
     safelist.dedup();
-    BlocklistPolicy::new(&candidates, &safelist, enable_ipv6)
+    BlocklistPolicy::new(&candidates, &safelist, policy)
 }
 
 pub(crate) fn select_external_safelist<'a>(
@@ -829,7 +829,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use kidobo_core::AddressFamily;
-    use kidobo_core::config::Config;
+    use kidobo_core::config::{Config, Ipv6Policy};
     use kidobo_core::network::{CanonicalCidr, parse_ip_cidr_token};
     use kidobo_core::temporary_bans::TemporaryBans;
 
@@ -869,7 +869,7 @@ mod tests {
 
     fn config(enable_ipv6: bool, maxelem: u32) -> Config {
         Config::from_toml_str(&format!(
-            "[ipset]\nset_name = 'kidobo'\nenable_ipv6 = {enable_ipv6}\nmaxelem = {maxelem}\n"
+            "[ipset]\nset_name = 'kidobo'\nenable_ipv6 = {enable_ipv6}\nmaxelem = {maxelem}\n[firewall]\nenable_6to4 = true\n"
         ))
         .expect("valid config")
     }
@@ -2567,8 +2567,12 @@ mod tests {
             networks: vec![cidr("2001:db8::/65")],
             notices: Vec::new(),
         }];
-        for enable_ipv6 in [true, false] {
-            let mut effective = super::BlocklistPolicy::new(&candidates, &[operator], enable_ipv6);
+        for policy in [
+            Ipv6Policy::Disabled,
+            Ipv6Policy::Independent,
+            Ipv6Policy::Map6to4,
+        ] {
+            let mut effective = super::BlocklistPolicy::new(&candidates, &[operator], policy);
             assert!(matches!(
                 super::select_external_safelist(&mut effective, &[first], &[]),
                 super::ExternalSafelistSelection::Primary
@@ -2581,23 +2585,20 @@ mod tests {
             let proposed = [cidr("192.0.2.128/26"), cidr("2001:db8:0:0:8000::/65")];
             let selection = super::select_external_safelist(&mut effective, &proposed, &[]);
             let mut admitted = vec![operator, first, fallback[0].networks[0]];
-            if enable_ipv6 {
-                assert!(matches!(
-                    selection,
-                    super::ExternalSafelistSelection::Unavailable
-                ));
-            } else {
+            if policy == Ipv6Policy::Disabled {
                 assert!(matches!(
                     selection,
                     super::ExternalSafelistSelection::Primary
                 ));
                 admitted.extend(proposed);
+            } else {
+                assert!(matches!(
+                    selection,
+                    super::ExternalSafelistSelection::Unavailable
+                ));
             }
-            let expected = kidobo_core::sync::compute_effective_blocklists(
-                &candidates,
-                &admitted,
-                enable_ipv6,
-            );
+            let expected =
+                kidobo_core::sync::compute_effective_blocklists(&candidates, &admitted, policy);
             assert_eq!(effective.into_effective(), expected);
         }
     }
@@ -2608,7 +2609,7 @@ mod tests {
         let mut policy = super::BlocklistPolicy::new(
             &[cidr("192.0.2.0/24"), cidr("2002:b280:d04d::/48")],
             &[],
-            true,
+            Ipv6Policy::Map6to4,
         );
         let fallback = [SyncSourceBatch {
             networks: vec![cidr("178.128.208.76"), cidr("192.0.2.128/25")],
@@ -2629,7 +2630,7 @@ mod tests {
             [cidr("2002:b280:d04d::/48"), cidr("2002:c000:200::/41")]
         );
 
-        let mut policy = super::BlocklistPolicy::new(&[host], &[], true);
+        let mut policy = super::BlocklistPolicy::new(&[host], &[], Ipv6Policy::Map6to4);
         // An IPv6-only exemption would empty the enabled IPv6 family while IPv4 still has a ban.
         assert!(matches!(
             super::select_external_safelist(&mut policy, &[cidr("2002::/16")], &[]),

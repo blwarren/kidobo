@@ -1829,10 +1829,7 @@ fn sync_preserves_non_unicode_restore_paths() {
                 .map(|entry| entry.split_once(' ').expect("set and CIDR").1)
         })
         .collect();
-    assert_eq!(
-        entries,
-        ["2001:db8::/64", "2002:cb00:7100::/40", "203.0.113.0/24"]
-    );
+    assert_eq!(entries, ["2001:db8::/64", "203.0.113.0/24"]);
     assert_eq!(
         scripts
             .lines()
@@ -3815,7 +3812,7 @@ fn temporary_timeout_warns_when_recording_and_syncing_active_bans() {
 fn temporary_ban_is_restored_until_expiry_then_pruned_after_sync() {
     let permanent = "2002:cb00:7107:1::/64";
     let root = create_root(
-        "[ipset]\nset_name='kidobo'\nenable_ipv6=true\nmaxelem=2\n[safe]\ninclude_github_meta=false\n",
+        "[ipset]\nset_name='kidobo'\nenable_ipv6=true\nmaxelem=2\n[firewall]\nenable_6to4=true\n[safe]\ninclude_github_meta=false\n",
         permanent,
     );
     let target = "203.0.113.7/32";

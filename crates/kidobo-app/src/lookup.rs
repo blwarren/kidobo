@@ -1,8 +1,9 @@
 //! Deterministic offline lookup with borrowed match batches and a compact summary.
 
+use kidobo_core::config::Ipv6Policy;
 pub use kidobo_core::lookup::LookupSourceEntry;
-use kidobo_core::lookup::{parse_target_strict, try_run_lookup_by_target};
-use kidobo_core::network::{CanonicalCidr, Ipv4Cidr, six_to_four_ipv4_overlap};
+use kidobo_core::lookup::try_run_lookup_by_target;
+pub use kidobo_core::network::Ipv4Cidr;
 use std::path::PathBuf;
 
 use crate::AppError;
@@ -18,15 +19,6 @@ pub enum LookupInput {
     Single(String),
     /// File containing line-oriented targets.
     File(PathBuf),
-}
-
-/// The IPv4 range searched alongside an IPv6 target that overlaps the 6to4 prefix.
-#[must_use]
-pub fn six_to_four_lookup_range(target: &str) -> Option<Ipv4Cidr> {
-    let CanonicalCidr::V6(cidr) = parse_target_strict(target).ok()? else {
-        return None;
-    };
-    six_to_four_ipv4_overlap(cidr)
 }
 
 /// Request to search local and cached source data without network access.
@@ -81,7 +73,7 @@ pub struct LookupDependencies<'a> {
 pub fn execute<E: From<AppError>>(
     request: &LookupRequest,
     dependencies: &LookupDependencies<'_>,
-    mut emit: impl FnMut(&str, &[&LookupSourceEntry]) -> Result<(), E>,
+    mut emit: impl FnMut(&str, &[&LookupSourceEntry], Option<Ipv4Cidr>) -> Result<(), E>,
 ) -> Result<LookupSummary, E> {
     dependencies.cancellation.check()?;
     let paths = dependencies
@@ -118,15 +110,22 @@ pub fn execute<E: From<AppError>>(
 
     let mut total_count = 0;
     let mut matched_count = 0;
-    let invalid_targets =
-        try_run_lookup_by_target(&targets, &source_entries, |target, matches| {
+    let map_6to4 = config
+        .as_ref()
+        .is_some_and(|cfg| cfg.ipv6_policy() == Ipv6Policy::Map6to4);
+    let invalid_targets = try_run_lookup_by_target(
+        &targets,
+        &source_entries,
+        map_6to4,
+        |target, matches, mapped_range| {
             dependencies.cancellation.check()?;
-            emit(target, matches)?;
+            emit(target, matches, mapped_range)?;
             total_count += 1;
             matched_count += usize::from(!matches.is_empty());
             dependencies.cancellation.check()?;
             Ok::<(), E>(())
-        })?;
+        },
+    )?;
 
     Ok(LookupSummary {
         total_count,
@@ -270,7 +269,7 @@ mod tests {
                     clock: &TemporaryState,
                     temporary_bans: &TemporaryState,
                 },
-                |target, _| {
+                |target, _, _| {
                     emitted.push(target.to_string());
                     if cancel {
                         cancellation.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -364,7 +363,7 @@ mod tests {
                 clock: &snapshot,
                 temporary_bans: &snapshot,
             },
-            |target, matches| {
+            |target, matches, _| {
                 batches.push((
                     target.to_string(),
                     matches
@@ -404,7 +403,7 @@ mod tests {
                 clock: &TemporaryState,
                 temporary_bans: &TemporaryState,
             },
-            |target, matches| {
+            |target, matches, _| {
                 batches.push((
                     target.to_string(),
                     matches

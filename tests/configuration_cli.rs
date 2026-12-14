@@ -251,9 +251,21 @@ fn exact_allow_duplicate_is_a_no_op_without_confirmation() {
 }
 
 #[test]
-fn covered_distinct_allow_can_be_saved_without_a_confirmation_prompt() {
+fn ipv4_coverage_skips_confirmation_for_6to4_only_when_mapping_is_enabled() {
     let fixture = Fixture::new(INLINE_CONFIG, "");
-    for target in ["192.0.2.7", "2002:c000:2ff::/48"] {
+    let target = "2002:c000:2ff::/48";
+    let output = fixture
+        .spawn(&["allow", "add", target], 80, OutputDestination::Pipe, &[])
+        .wait();
+    assert!(!output.status.success());
+    assert!(output.stderr.contains("use --yes"), "{output:?}");
+    assert_eq!(saved_config(&fixture), INLINE_CONFIG);
+
+    let opted_in = Fixture::new(
+        &format!("{INLINE_CONFIG}[firewall]\nenable_6to4 = true\n"),
+        "",
+    );
+    for (fixture, target) in [(&fixture, "192.0.2.7"), (&opted_in, target)] {
         let output = fixture
             .spawn(&["allow", "add", target], 80, OutputDestination::Pipe, &[])
             .wait();
@@ -265,11 +277,12 @@ fn covered_distinct_allow_can_be_saved_without_a_confirmation_prompt() {
                 .stdout
                 .contains("Expand the saved safelist exemption?")
         );
-        let saved = saved_config(&fixture);
+        let saved = saved_config(fixture);
         assert!(saved.contains("192.0.2.0/24"));
         assert!(saved.contains(target));
     }
     assert_eq!(fixture.tool_log(), "");
+    assert_eq!(opted_in.tool_log(), "");
 }
 
 #[test]

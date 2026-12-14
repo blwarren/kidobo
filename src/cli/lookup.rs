@@ -4,7 +4,8 @@ use kidobo_adapters::path::{SystemPathResolver, path_resolution_input_from_proce
 use kidobo_adapters::target_file::LookupTargetFileReader;
 use kidobo_adapters::temporary_bans::{FileTemporaryBanRepository, SystemClock};
 use kidobo_app::lookup::{
-    self, LookupDependencies, LookupInput, LookupRequest, LookupSourceEntry, LookupSummary,
+    self, Ipv4Cidr, LookupDependencies, LookupInput, LookupRequest, LookupSourceEntry,
+    LookupSummary,
 };
 
 use super::presentation::Presentation;
@@ -13,9 +14,9 @@ use crate::error::KidoboError;
 pub(super) fn render_six_to_four_range(
     view: Presentation,
     output: &mut dyn std::io::Write,
-    target: &str,
+    mapped_range: Option<Ipv4Cidr>,
 ) -> std::io::Result<()> {
-    if let Some(ipv4) = lookup::six_to_four_lookup_range(target) {
+    if let Some(ipv4) = mapped_range {
         view.record(output, &[("6to4 IPv4 range", &ipv4.to_string())])?;
     }
     Ok(())
@@ -23,7 +24,7 @@ pub(super) fn render_six_to_four_range(
 
 pub(super) fn execute_offline(
     input: LookupInput,
-    emit: impl FnMut(&str, &[&LookupSourceEntry]) -> Result<(), KidoboError>,
+    emit: impl FnMut(&str, &[&LookupSourceEntry], Option<Ipv4Cidr>) -> Result<(), KidoboError>,
 ) -> Result<LookupSummary, KidoboError> {
     let request = LookupRequest {
         paths: path_resolution_input_from_process(None),

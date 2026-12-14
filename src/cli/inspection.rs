@@ -13,7 +13,7 @@ use kidobo_app::inspection::{
     self, CheckDependencies, CheckRequest, CheckVerdict, FamilyInspection, OfflineMatch,
     StatusDependencies, Verification,
 };
-use kidobo_app::lookup::LookupInput;
+use kidobo_app::lookup::{Ipv4Cidr, LookupInput};
 
 pub fn status(format: ReportFormat, io: &mut CliIo<'_>) -> Result<(), KidoboError> {
     let paths = path_resolution_input_from_process(None);
@@ -168,10 +168,12 @@ pub fn check(ip: IpAddr, format: ReportFormat, io: &mut CliIo<'_>) -> Result<(),
             live_probe: &SystemLiveProbe::default().with_input(&request.paths),
         },
     )?;
+    let mut mapped_range = None;
     match offline_evidence(ip) {
-        Ok((matches, notices)) => {
-            report.offline_matches = matches;
-            report.offline_notices = notices;
+        Ok(evidence) => {
+            report.offline_matches = evidence.matches;
+            report.offline_notices = evidence.notices;
+            mapped_range = evidence.mapped_range;
         }
         Err(error) => {
             if matches!(
@@ -200,7 +202,7 @@ pub fn check(ip: IpAddr, format: ReportFormat, io: &mut CliIo<'_>) -> Result<(),
         serde_json::to_writer_pretty(&mut *io.stdout, &report)?;
         writeln!(io.stdout)?;
     } else {
-        render_check(&report, io)?;
+        render_check(&report, mapped_range, io)?;
     }
     if report.verdict == CheckVerdict::Unknown {
         Err(KidoboError::CheckUnknown)
@@ -209,7 +211,11 @@ pub fn check(ip: IpAddr, format: ReportFormat, io: &mut CliIo<'_>) -> Result<(),
     }
 }
 
-fn render_check(report: &inspection::CheckReport, io: &mut CliIo<'_>) -> Result<(), KidoboError> {
+fn render_check(
+    report: &inspection::CheckReport,
+    mapped_range: Option<Ipv4Cidr>,
+    io: &mut CliIo<'_>,
+) -> Result<(), KidoboError> {
     let view = io.presentation();
     let (label, result) = match report.verdict {
         CheckVerdict::Blocked => ("BLOCKED BY KIDOBO", Status::Pass),
@@ -265,7 +271,7 @@ fn render_check(report: &inspection::CheckReport, io: &mut CliIo<'_>) -> Result<
         }
     }
     view.heading(io.stdout, "Source matches")?;
-    super::lookup::render_six_to_four_range(view, io.stdout, &report.target)?;
+    super::lookup::render_six_to_four_range(view, io.stdout, mapped_range)?;
     let rows = report
         .offline_matches
         .iter()
@@ -290,22 +296,33 @@ fn render_check(report: &inspection::CheckReport, io: &mut CliIo<'_>) -> Result<
     Ok(())
 }
 
-fn offline_evidence(ip: IpAddr) -> Result<(Vec<OfflineMatch>, Vec<String>), KidoboError> {
+struct OfflineEvidence {
+    matches: Vec<OfflineMatch>,
+    notices: Vec<String>,
+    mapped_range: Option<Ipv4Cidr>,
+}
+
+fn offline_evidence(ip: IpAddr) -> Result<OfflineEvidence, KidoboError> {
+    let mut mapped_range = None;
     let mut matches = Vec::new();
-    let outcome =
-        super::lookup::execute_offline(LookupInput::Single(ip.to_string()), |_, entries| {
+    let outcome = super::lookup::execute_offline(
+        LookupInput::Single(ip.to_string()),
+        |_, entries, range| {
+            mapped_range = range;
             matches.extend(entries.iter().map(|entry| OfflineMatch {
                 source: entry.source_label.to_string(),
                 entry: entry.source_line.clone(),
             }));
             Ok(())
-        })?;
-    Ok((
+        },
+    )?;
+    Ok(OfflineEvidence {
         matches,
-        outcome
+        mapped_range,
+        notices: outcome
             .notices
             .into_iter()
             .map(|notice| notice.message)
             .collect(),
-    ))
+    })
 }

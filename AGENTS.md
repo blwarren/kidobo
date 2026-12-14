@@ -6,8 +6,8 @@ deterministic computation, operator compatibility, and reliable installation and
 ## Always apply
 
 - Keep the process one-shot; do not add a daemon, watcher, or internal scheduler.
-- Keep separate IPv4 and IPv6 sets. IPv4 bans and exemptions also cover their corresponding 6to4
-  prefixes when IPv6 is enabled. A mapped IPv4 exemption overrides an independent IPv6 ban.
+- Keep IPv4 and IPv6 independent by default. Map IPv4 bans and exemptions to 6to4 only when
+  both `firewall.enable_6to4` and `ipset.enable_ipv6` are true. Mapped exemptions override IPv6 bans.
   Validate every enabled family's capacity before swapping either set. Atomicity is per set.
   Establish new firewall enforcement before removing old wiring, and never modify unrelated chains.
 - Each managed input chain must return tracked `RELATED,ESTABLISHED` traffic in conntrack's

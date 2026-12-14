@@ -9,6 +9,7 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use kidobo_adapters::limited_io::{read_to_end_with_limit, read_to_string_with_limit};
 use kidobo_core::blocklist::UnbanTargetIndex;
 use kidobo_core::config::Config;
+use kidobo_core::config::Ipv6Policy;
 use kidobo_core::lookup::{LookupSourceEntry, run_lookup};
 use kidobo_core::network::{
     CanonicalCidr, Ipv4Cidr, Ipv6Cidr, collapse_ipv4, parse_ip_cidr_non_strict,
@@ -170,7 +171,7 @@ fn benchmark_effective_blocklists(c: &mut Criterion) {
                 black_box(compute_effective_blocklists(
                     black_box(&candidates),
                     black_box(&safelist),
-                    black_box(true),
+                    black_box(Ipv6Policy::Independent),
                 ));
             });
         });
@@ -560,7 +561,7 @@ fn benchmark_real_world_fixed(c: &mut Criterion, dataset: &RealWorldDataset) {
             black_box(compute_effective_blocklists(
                 black_box(&dataset.candidates),
                 black_box(&dataset.safelist),
-                black_box(true),
+                black_box(Ipv6Policy::Independent),
             ));
         });
     });
@@ -569,7 +570,7 @@ fn benchmark_real_world_fixed(c: &mut Criterion, dataset: &RealWorldDataset) {
             black_box(compute_effective_blocklists(
                 black_box(&dataset.candidates),
                 black_box(&dataset.safelist),
-                black_box(false),
+                black_box(Ipv6Policy::Disabled),
             ));
         });
     });
@@ -623,7 +624,7 @@ fn benchmark_real_world_scaled(c: &mut Criterion, dataset: &RealWorldDataset) {
                     black_box(compute_effective_blocklists(
                         black_box(&input.0),
                         black_box(&input.1),
-                        black_box(false),
+                        black_box(Ipv6Policy::Disabled),
                     ));
                 });
             },

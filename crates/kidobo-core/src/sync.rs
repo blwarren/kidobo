@@ -1,5 +1,6 @@
 //! Pure computation of the family-separated blocklists enforced by sync.
 
+use crate::config::Ipv6Policy;
 use crate::network::{
     CanonicalCidr, Ipv4Cidr, Ipv6Cidr, collapse_ipv6, six_to_four_prefix, split_by_family,
     subtract_safelist_ipv4, subtract_safelist_ipv6,
@@ -17,13 +18,13 @@ pub struct EffectiveBlocklists {
 #[must_use]
 /// Computes the minimal, safelist-carved blocklists for enabled address families.
 ///
-/// IPv4 candidates and exemptions also cover their RFC 3056 prefixes when IPv6 is enabled.
+/// Mapping IPv4 bans and exemptions to RFC 3056 prefixes requires explicit opt-in.
 pub fn compute_effective_blocklists(
     candidates: &[CanonicalCidr],
     safelist: &[CanonicalCidr],
-    enable_ipv6: bool,
+    policy: Ipv6Policy,
 ) -> EffectiveBlocklists {
-    BlocklistPolicy::new(candidates, safelist, enable_ipv6).into_effective()
+    BlocklistPolicy::new(candidates, safelist, policy).into_effective()
 }
 
 /// Tracks independently sourced IPv6 coverage until external safelist admission is complete.
@@ -31,6 +32,7 @@ pub struct BlocklistPolicy {
     ipv4: Vec<Ipv4Cidr>,
     direct_ipv6: Vec<Ipv6Cidr>,
     six_to_four: Vec<Ipv6Cidr>,
+    map_6to4: bool,
 }
 
 impl BlocklistPolicy {
@@ -39,29 +41,33 @@ impl BlocklistPolicy {
     pub fn new(
         candidates: &[CanonicalCidr],
         safelist: &[CanonicalCidr],
-        enable_ipv6: bool,
+        policy: Ipv6Policy,
     ) -> Self {
         let candidates = split_by_family(candidates);
         let mut safe = split_by_family(safelist);
         let ipv4 = subtract_safelist_ipv4(&candidates.ipv4, &safe.ipv4);
         let mut direct_ipv6 = Vec::new();
         let mut six_to_four = Vec::new();
-        if enable_ipv6 {
+        let map_6to4 = policy == Ipv6Policy::Map6to4;
+        if map_6to4 {
             // The projected IPv4 result already incorporates every IPv4 exemption.
             six_to_four.extend(ipv4.iter().copied().map(six_to_four_prefix));
             if !six_to_four.is_empty() && !safe.ipv6.is_empty() {
                 six_to_four = subtract_safelist_ipv6(&six_to_four, &safe.ipv6);
             }
-            if !candidates.ipv6.is_empty() {
+        }
+        if policy != Ipv6Policy::Disabled && !candidates.ipv6.is_empty() {
+            if map_6to4 {
                 safe.ipv6
                     .extend(safe.ipv4.into_iter().map(six_to_four_prefix));
-                direct_ipv6 = subtract_safelist_ipv6(&candidates.ipv6, &safe.ipv6);
             }
+            direct_ipv6 = subtract_safelist_ipv6(&candidates.ipv6, &safe.ipv6);
         }
         Self {
             ipv4,
             direct_ipv6,
             six_to_four,
+            map_6to4,
         }
     }
 
@@ -74,7 +80,7 @@ impl BlocklistPolicy {
         if ipv4.as_ref().is_some_and(Vec::is_empty) {
             return false;
         }
-        if !self.direct_ipv6.is_empty() || !self.six_to_four.is_empty() {
+        if self.map_6to4 && (!self.direct_ipv6.is_empty() || !self.six_to_four.is_empty()) {
             safe.ipv6
                 .extend(safe.ipv4.into_iter().map(six_to_four_prefix));
         }
@@ -132,7 +138,7 @@ mod tests {
         CanonicalCidr, Ipv4Cidr, Ipv6Cidr, cidr_overlaps, ipv4_to_interval, ipv6_to_interval,
     };
 
-    use super::{EffectiveBlocklists, compute_effective_blocklists};
+    use super::{EffectiveBlocklists, Ipv6Policy, compute_effective_blocklists};
 
     #[derive(Clone, Copy)]
     struct XorShift64 {
@@ -335,6 +341,26 @@ mod tests {
     }
 
     #[test]
+    fn independent_families_keep_only_explicit_ipv6_bans_and_exemptions() {
+        let host = CanonicalCidr::V4(Ipv4Cidr::from_parts(0xcb00_7107, 32));
+        let mut baseline = super::BlocklistPolicy::new(
+            &[host, CanonicalCidr::V6(v6("2002::/16"))],
+            &[],
+            Ipv6Policy::Independent,
+        );
+        let external = [
+            CanonicalCidr::V4(Ipv4Cidr::from_parts(0xc000_0207, 32)),
+            CanonicalCidr::V6(v6("2002:8000::/17")),
+        ];
+        assert!(baseline.try_admit_safelist(&external));
+        assert_eq!(baseline.into_effective().ipv6, [v6("2002::/17")]);
+        assert_eq!(
+            compute_effective_blocklists(&[host], &[], Ipv6Policy::Independent).ipv6,
+            Vec::<Ipv6Cidr>::new()
+        );
+    }
+
+    #[test]
     fn every_ipv4_prefix_covers_exactly_its_six_to_four_sites() {
         let host = u32::from_be_bytes([178, 128, 208, 77]);
         for prefix in 0..=32 {
@@ -346,7 +372,8 @@ mod tests {
             last[..2].copy_from_slice(&[0x20, 0x02]);
             first[2..6].copy_from_slice(&interval.start.to_be_bytes());
             last[2..6].copy_from_slice(&interval.end.to_be_bytes());
-            let effective = compute_effective_blocklists(&[CanonicalCidr::V4(ipv4)], &[], true);
+            let effective =
+                compute_effective_blocklists(&[CanonicalCidr::V4(ipv4)], &[], Ipv6Policy::Map6to4);
             assert_eq!(effective.ipv4, [ipv4]);
             assert_eq!(effective.ipv6.len(), 1, "IPv4 /{prefix}");
             assert_ipv6_coverage_exact(
@@ -361,14 +388,17 @@ mod tests {
         let host = Ipv4Cidr::from_parts(u32::from_be_bytes([178, 128, 208, 77]), 32);
         let site = v6("2002:b280:d04d::/48");
         let adjacent_sites = CanonicalCidr::V6(v6("2002:b280:d04c::/47"));
-        let ipv4_safe =
-            compute_effective_blocklists(&[adjacent_sites], &[CanonicalCidr::V4(host)], true);
+        let ipv4_safe = compute_effective_blocklists(
+            &[adjacent_sites],
+            &[CanonicalCidr::V4(host)],
+            Ipv6Policy::Map6to4,
+        );
         assert_eq!(ipv4_safe.ipv6, [v6("2002:b280:d04c::/48")]);
         let half_site_safe = CanonicalCidr::V6(v6("2002:b280:d04d:8000::/49"));
         let effective = compute_effective_blocklists(
             &[CanonicalCidr::V4(host), CanonicalCidr::V6(site)],
             &[half_site_safe],
-            true,
+            Ipv6Policy::Map6to4,
         );
         assert_eq!(effective.ipv4, [host]);
         assert_eq!(effective.ipv6, [v6("2002:b280:d04d::/49")]);
@@ -392,7 +422,7 @@ mod tests {
             )),
         ];
 
-        let effective = compute_effective_blocklists(&candidates, &safelist, true);
+        let effective = compute_effective_blocklists(&candidates, &safelist, Ipv6Policy::Map6to4);
 
         assert_eq!(
             effective.ipv4,
@@ -422,7 +452,7 @@ mod tests {
             64,
         ))];
 
-        let effective = compute_effective_blocklists(&candidates, &[], false);
+        let effective = compute_effective_blocklists(&candidates, &[], Ipv6Policy::Disabled);
         assert_eq!(effective.ipv6.len(), 0);
     }
 
@@ -439,7 +469,7 @@ mod tests {
             CanonicalCidr::V6(Ipv6Cidr::from_parts(u128::MAX, 128)),
         ];
 
-        let effective = compute_effective_blocklists(&candidates, &safelist, true);
+        let effective = compute_effective_blocklists(&candidates, &safelist, Ipv6Policy::Map6to4);
 
         assert_ipv4_coverage_exact(&effective.ipv4, 1, u32::MAX - 1);
         let first = ipv6_to_interval(v6("2002::/48"));
@@ -465,8 +495,10 @@ mod tests {
             CanonicalCidr::V4(Ipv4Cidr::from_parts(u32::MAX, 32)),
             CanonicalCidr::V6(Ipv6Cidr::from_parts(u128::MAX, 128)),
         ];
-        let v4_only = compute_effective_blocklists(&candidates[..1], &safelist[..1], false);
-        let v6_only = compute_effective_blocklists(&candidates[1..], &safelist[1..], true);
+        let v4_only =
+            compute_effective_blocklists(&candidates[..1], &safelist[..1], Ipv6Policy::Disabled);
+        let v6_only =
+            compute_effective_blocklists(&candidates[1..], &safelist[1..], Ipv6Policy::Map6to4);
 
         // Each network starts with (prefix - 1) one bits followed by zero bits.
         let expected_v4 = (1_u8..=32)
@@ -511,7 +543,7 @@ mod tests {
             )),
         ];
 
-        let effective = compute_effective_blocklists(&candidates, &safelist, true);
+        let effective = compute_effective_blocklists(&candidates, &safelist, Ipv6Policy::Map6to4);
         assert_eq!(effective.ipv4.len(), 0);
         assert_eq!(effective.ipv6.len(), 0);
     }
@@ -530,7 +562,7 @@ mod tests {
             CanonicalCidr::V6(Ipv6Cidr::from_parts(v6_base + 0x80, 122)),
         ];
 
-        let effective = compute_effective_blocklists(&candidates, &safelist, true);
+        let effective = compute_effective_blocklists(&candidates, &safelist, Ipv6Policy::Map6to4);
 
         assert_eq!(effective.ipv4, vec![Ipv4Cidr::from_parts(0x0a00_00c0, 26)]);
         assert_eq!(
@@ -556,7 +588,7 @@ mod tests {
             CanonicalCidr::V6(Ipv6Cidr::from_parts(v6_base + 4, 127)),
         ];
 
-        let effective = compute_effective_blocklists(&candidates, &safelist, true);
+        let effective = compute_effective_blocklists(&candidates, &safelist, Ipv6Policy::Map6to4);
 
         assert_eq!(
             effective.ipv4,
@@ -588,7 +620,7 @@ mod tests {
             CanonicalCidr::V6(Ipv6Cidr::from_parts(v6_base, 120)),
         ];
 
-        let effective = compute_effective_blocklists(&candidates, &safelist, true);
+        let effective = compute_effective_blocklists(&candidates, &safelist, Ipv6Policy::Map6to4);
         assert_eq!(effective.ipv4.len(), 0);
         assert_eq!(effective.ipv6.len(), 0);
     }
@@ -605,7 +637,7 @@ mod tests {
             CanonicalCidr::V6(Ipv6Cidr::from_parts(v6_base + 1, 128)),
         ];
 
-        let effective = compute_effective_blocklists(&candidates, &safelist, true);
+        let effective = compute_effective_blocklists(&candidates, &safelist, Ipv6Policy::Map6to4);
 
         assert_eq!(effective.ipv4, vec![Ipv4Cidr::from_parts(0x0a00_0000, 32)]);
         assert_eq!(
@@ -628,7 +660,7 @@ mod tests {
             CanonicalCidr::V6(Ipv6Cidr::from_parts(v6_base, 121)),
         ];
 
-        let effective = compute_effective_blocklists(&candidates, &safelist, true);
+        let effective = compute_effective_blocklists(&candidates, &safelist, Ipv6Policy::Map6to4);
         assert_eq!(effective.ipv4.len(), 0);
         assert_eq!(effective.ipv6.len(), 0);
     }
@@ -643,10 +675,12 @@ mod tests {
             let candidates = random_canonical_cidrs(&mut rng, candidate_count, 0, 0);
             let safelist = random_canonical_cidrs(&mut rng, safelist_count, 0, 0);
 
-            let effective = compute_effective_blocklists(&candidates, &safelist, true);
+            let effective =
+                compute_effective_blocklists(&candidates, &safelist, Ipv6Policy::Map6to4);
             assert_disjoint_from_safelist(&effective, &safelist, true);
 
-            let effective_ipv4_only = compute_effective_blocklists(&candidates, &safelist, false);
+            let effective_ipv4_only =
+                compute_effective_blocklists(&candidates, &safelist, Ipv6Policy::Disabled);
             assert_eq!(effective_ipv4_only.ipv6.len(), 0);
             assert_disjoint_from_safelist(&effective_ipv4_only, &safelist, false);
         }
@@ -695,8 +729,11 @@ mod tests {
                 .map(CanonicalCidr::V4)
                 .collect::<Vec<_>>();
 
-            let effective =
-                compute_effective_blocklists(&candidate_canonical, &safelist_canonical, true);
+            let effective = compute_effective_blocklists(
+                &candidate_canonical,
+                &safelist_canonical,
+                Ipv6Policy::Map6to4,
+            );
             assert_disjoint_from_safelist(&effective, &safelist_canonical, true);
 
             let mut expected = expand_ipv4(&candidates);
@@ -758,8 +795,11 @@ mod tests {
                 .map(CanonicalCidr::V6)
                 .collect::<Vec<_>>();
 
-            let effective =
-                compute_effective_blocklists(&candidate_canonical, &safelist_canonical, true);
+            let effective = compute_effective_blocklists(
+                &candidate_canonical,
+                &safelist_canonical,
+                Ipv6Policy::Map6to4,
+            );
             assert_disjoint_from_safelist(&effective, &safelist_canonical, true);
 
             let mut expected = expand_ipv6(&candidates);

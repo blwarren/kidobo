@@ -30,6 +30,7 @@ when an optional key is omitted. Unknown tables and keys are errors.
 | Key | Default | Accepted value |
 | --- | --- | --- |
 | `firewall.backend` | `iptables` | `iptables` uses the host's iptables commands and ipset. `nftables` uses native nftables tables and sets. |
+| `firewall.enable_6to4` | `false` | Boolean. With IPv6 enabled, extend IPv4 bans and exemptions to [6to4 ranges](operations.md#6to4-bans-and-exemptions) on either backend. |
 | `ipset.set_name` | Required | Nonempty IPv4 set name, at most 31 characters, using only ASCII letters, digits, `_`, `-`, or `.`. The first character cannot be `-`. |
 | `ipset.set_name_v6` | `<set_name>-v6` | Explicit names follow the IPv4 name rules and must differ from the IPv4 name. If the derived name exceeds 31 characters and IPv6 is enabled, supply an explicit name. |
 | `ipset.enable_ipv6` | `true` | Boolean. When false, sync skips IPv6 set updates and attempts to remove existing managed IPv6 enforcement. |
@@ -39,7 +40,7 @@ when an optional key is omitted. Unknown tables and keys are errors.
 | `ipset.maxelem` | `500000` | Integer from `1` through `500000`, per managed set. |
 | `ipset.timeout` | `0` | Integer seconds from `0` through `2147483`; `0` means entries do not expire. |
 
-To opt in to native nftables, add this table to `config.toml`:
+To use native nftables, set `backend` in the existing `[firewall]` table or add it if absent.
 
 ```toml
 [firewall]
@@ -71,7 +72,7 @@ Invalid names and out-of-range timeouts are configuration errors. Correct the
 value before running commands that require valid configuration; Kidobo does
 not rename sets, clamp timeouts, or rewrite these settings automatically.
 
-IPv6 capacity includes [6to4 coverage derived from IPv4 sources](operations.md#6to4-bans-and-exemptions).
+IPv6 capacity includes any 6to4 prefixes generated when mapping is enabled.
 Sync checks each enabled family against `maxelem` before replacing either set.
 Atomic replacement applies per set.
 

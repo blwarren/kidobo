@@ -12,7 +12,7 @@ use crate::cli::init::run_init_command;
 use crate::cli::presentation::{escape, redact_urls};
 use crate::cli::sync::run_sync_command;
 use crate::error::KidoboError;
-use kidobo_app::lookup::{LookupInput, LookupSourceEntry, LookupSummary};
+use kidobo_app::lookup::{Ipv4Cidr, LookupInput, LookupSourceEntry, LookupSummary};
 
 pub fn dispatch_with(command: Command, io: &mut CliIo<'_>) -> Result<(), KidoboError> {
     match command {
@@ -135,8 +135,9 @@ fn run_lookup_command(
         unmatched_targets: Vec::new(),
         output: io.stdout,
     };
-    let outcome =
-        super::lookup::execute_offline(input, |target, matches| renderer.emit(target, matches))?;
+    let outcome = super::lookup::execute_offline(input, |target, matches, mapped_range| {
+        renderer.emit(target, matches, mapped_range)
+    })?;
 
     for notice in &outcome.notices {
         warn!("{}", notice.message);
@@ -166,7 +167,12 @@ struct LookupRenderer<'a> {
 }
 
 impl LookupRenderer<'_> {
-    fn emit(&mut self, target: &str, matches: &[&LookupSourceEntry]) -> Result<(), KidoboError> {
+    fn emit(
+        &mut self,
+        target: &str,
+        matches: &[&LookupSourceEntry],
+        mapped_range: Option<Ipv4Cidr>,
+    ) -> Result<(), KidoboError> {
         match self.format {
             LookupFormat::Human => {
                 let status = if matches.is_empty() {
@@ -178,7 +184,7 @@ impl LookupRenderer<'_> {
                     .paragraph(self.output, &format!("Target: {target}"))?;
                 self.view
                     .paragraph(self.output, &format!("Status: {status}"))?;
-                super::lookup::render_six_to_four_range(self.view, self.output, target)?;
+                super::lookup::render_six_to_four_range(self.view, self.output, mapped_range)?;
                 for source in matches {
                     self.view.record(
                         self.output,
@@ -338,7 +344,7 @@ mod tests {
                 output: &mut output,
             };
             renderer
-                .emit("\t203.0.113.7\n", &[&source])
+                .emit("\t203.0.113.7\n", &[&source], None)
                 .expect("render");
             let stdout = String::from_utf8(output).expect("UTF-8");
             assert!(stdout.contains(r"\t203.0.113.7\n"));
@@ -354,7 +360,7 @@ mod tests {
                 output: &mut broken,
             };
             match renderer
-                .emit("203.0.113.7", &[&source])
+                .emit("203.0.113.7", &[&source], None)
                 .expect_err("writer fails")
             {
                 crate::error::KidoboError::CliIo { source } => {

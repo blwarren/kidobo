@@ -946,7 +946,11 @@ mod tests {
     #[test]
     fn oversized_refresh_and_preview_preserve_existing_or_absent_cache() {
         let prefixes = cache_limit_prefixes("2001:db8:1111:2222:3:4:5:6/128");
-        let effective = kidobo_core::sync::compute_effective_blocklists(&prefixes, &[], true);
+        let effective = kidobo_core::sync::compute_effective_blocklists(
+            &prefixes,
+            &[],
+            kidobo_core::config::Ipv6Policy::Independent,
+        );
         assert_eq!(effective.ipv4.len(), 0);
         assert!(effective.ipv6.len() < 64, "collapsed output fits capacity");
         for (existing, preview) in [(false, true), (true, true), (false, false), (true, false)] {

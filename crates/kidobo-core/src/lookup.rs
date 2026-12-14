@@ -6,7 +6,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::network::{
-    CanonicalCidr, ipv4_to_interval, ipv6_to_interval, parse_ip_cidr_strict,
+    CanonicalCidr, Ipv4Cidr, ipv4_to_interval, ipv6_to_interval, parse_ip_cidr_strict,
     six_to_four_ipv4_overlap,
 };
 
@@ -161,22 +161,26 @@ fn compare_source_entries(a: &LookupSourceEntry, b: &LookupSourceEntry) -> std::
 pub fn run_lookup_by_target<S, F>(
     targets: &[S],
     sources: &[LookupSourceEntry],
+    map_6to4: bool,
     mut emit: F,
 ) -> Vec<String>
 where
     S: AsRef<str>,
     F: FnMut(&str, &[&LookupSourceEntry]),
 {
-    let Ok(invalid_targets) = try_run_lookup_by_target(targets, sources, |target, matches| {
-        emit(target, matches);
-        Ok::<(), std::convert::Infallible>(())
-    });
+    let Ok(invalid_targets) =
+        try_run_lookup_by_target(targets, sources, map_6to4, |target, matches, _| {
+            emit(target, matches);
+            Ok::<(), std::convert::Infallible>(())
+        });
     invalid_targets
 }
 
 /// Runs indexed lookup with a fallible callback for each valid target's borrowed matches.
 ///
 /// Targets and matches are deterministic, including empty batches for unmatched targets.
+/// With mapping enabled, the callback also receives the embedded IPv4 range
+/// searched for each IPv6 target that overlaps the 6to4 address space.
 /// Returns sorted, unique invalid targets after all valid batches have been emitted.
 ///
 /// # Errors
@@ -185,11 +189,12 @@ where
 pub fn try_run_lookup_by_target<S, F, E>(
     targets: &[S],
     sources: &[LookupSourceEntry],
+    map_6to4: bool,
     mut emit: F,
 ) -> Result<Vec<String>, E>
 where
     S: AsRef<str>,
-    F: FnMut(&str, &[&LookupSourceEntry]) -> Result<(), E>,
+    F: FnMut(&str, &[&LookupSourceEntry], Option<Ipv4Cidr>) -> Result<(), E>,
 {
     let v4_index = LazyCell::new(|| {
         IntervalIndex::new(
@@ -240,12 +245,16 @@ where
                 matched_sources.push(source);
             }
         };
+        let mut mapped_range = None;
         let ipv4_query = match parse_target_strict(raw) {
             Ok(CanonicalCidr::V4(cidr)) => Some(cidr),
             Ok(CanonicalCidr::V6(cidr)) => {
                 let interval = ipv6_to_interval(cidr);
                 v6_index.visit_overlaps(interval.start, interval.end, &mut collect_source);
-                six_to_four_ipv4_overlap(cidr)
+                if map_6to4 {
+                    mapped_range = six_to_four_ipv4_overlap(cidr);
+                }
+                mapped_range
             }
             Err(_) => {
                 invalid_targets.push(raw.to_string());
@@ -258,7 +267,7 @@ where
         }
         matched_sources.sort_unstable_by(|left, right| compare_source_entries(left, right));
         matched_sources.dedup();
-        emit(raw, &matched_sources)?;
+        emit(raw, &matched_sources, mapped_range)?;
     }
 
     Ok(invalid_targets)
@@ -276,7 +285,7 @@ where
     S: AsRef<str>,
     F: FnMut(&str, &LookupSourceEntry),
 {
-    run_lookup_by_target(targets, sources, |target, matched_sources| {
+    run_lookup_by_target(targets, sources, false, |target, matched_sources| {
         for source in matched_sources {
             emit(target, source);
         }
@@ -316,7 +325,8 @@ mod tests {
         let result = super::try_run_lookup_by_target(
             &["203.0.113.9", "invalid", "198.51.100.8", "192.0.2.1"],
             &[],
-            |target, matches| {
+            false,
+            |target, matches, _| {
                 assert_eq!(matches.len(), 0);
                 emitted.push(target.to_string());
                 if target == "198.51.100.8" {
@@ -493,7 +503,7 @@ mod tests {
     #[test]
     fn lookup_by_target_emits_empty_matches_for_valid_target() {
         let mut emitted = Vec::new();
-        let invalid = run_lookup_by_target(&["198.51.100.9"], &[], |target, matches| {
+        let invalid = run_lookup_by_target(&["198.51.100.9"], &[], false, |target, matches| {
             emitted.push((target.to_string(), matches.len()));
         });
 
@@ -754,7 +764,7 @@ mod tests {
             .chain(["invalid-z", "invalid-a", "10.0.0.127", "invalid-z"])
             .collect::<Vec<_>>();
         let mut actual = Vec::new();
-        let invalid = run_lookup_by_target(&targets, &sources, |target, matches| {
+        let invalid = run_lookup_by_target(&targets, &sources, true, |target, matches| {
             actual.push((
                 target.to_string(),
                 matches

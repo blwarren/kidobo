@@ -214,7 +214,7 @@ pub fn execute(
         notices.push(kernel_timeout_notice());
     }
     dependencies.cancellation.check()?;
-    let baseline = compute_operator_baseline(candidates, safelist, config.ipset.enable_ipv6);
+    let baseline = compute_operator_baseline(candidates, safelist, config.ipv6_policy());
     let effective = admit_external_safelists(
         baseline,
         external_safelists,

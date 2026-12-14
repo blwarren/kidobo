@@ -632,6 +632,7 @@ fn allow_network_requires_a_dry_run_and_usage_errors_do_not_call_tools() {
 #[test]
 fn offline_preview_uses_validated_local_remote_asn_github_and_temporary_inputs_read_only() {
     let config = fixture_config(Some(FEED_URL), &[64512], true)
+        .replace("[ipset]", "[firewall]\nenable_6to4 = true\n[ipset]")
         .replace("[safe]", "[safe]\nips = ['198.51.100.0/27']");
     let fixture = Fixture::new(&config, "192.0.2.0/24\n");
     write_offline_caches(&fixture);
@@ -715,8 +716,30 @@ fn offline_preview_fails_without_required_asn_cache_without_partial_success() {
 }
 
 #[test]
+fn default_preview_keeps_a_blanket_six_to_four_ban_intact() {
+    let config = fixture_config(None, &[], false)
+        .replace("maxelem = 100", "maxelem = 1")
+        .replace("[safe]", "[safe]\nips = ['203.0.113.7']");
+    let fixture = Fixture::new(&config, "192.0.2.0/24\n2002::/16\n");
+    let output = fixture.run(&["sync", "--dry-run"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for family in ["IPv4", "IPv6"] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.split_whitespace().eq([family, "1", "1"])),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
 fn preview_rejects_ipv6_capacity_exceeded_by_six_to_four_entries() {
-    let config = fixture_config(None, &[], false).replace("maxelem = 100", "maxelem = 1");
+    let config = fixture_config(None, &[], false).replace(
+        "maxelem = 100",
+        "maxelem = 1\n[firewall]\nenable_6to4 = true",
+    );
     let fixture = Fixture::new(&config, "192.0.2.0/24\n2001:db8::/64\n");
     let before = inventory(&fixture.root);
     let output = fixture.run(&["sync", "--dry-run"]);
@@ -770,7 +793,7 @@ fn online_preview_uses_only_the_loopback_feed_and_in_memory_bgpq_result() {
     );
     for expected in [
         &["IPv4", "4", "4"][..],
-        &["IPv6", "5", "5"],
+        &["IPv6", "1", "1"],
         &[url.as_str(), "Fresh", "network", "read"],
         &["AS64512", "Fresh", "network", "read"],
     ] {

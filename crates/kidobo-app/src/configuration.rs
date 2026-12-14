@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use kidobo_core::config::{Config, DEFAULT_GITHUB_META_CATEGORIES, FirewallAction};
+use kidobo_core::config::{Config, DEFAULT_GITHUB_META_CATEGORIES, FirewallAction, Ipv6Policy};
 use kidobo_core::sync::compute_effective_blocklists;
 
 use crate::AppError;
@@ -446,7 +446,12 @@ pub fn prepare(
         .render(&document.contents, &request.edit)?;
     let after = Config::from_toml_str(&candidate)?;
     let changed_fields = changed_fields(&before, &after);
-    let additional = compute_effective_blocklists(&after.safe.ips, &before.safe.ips, true);
+    // Review saved IPv6 exemptions even when IPv6 enforcement is disabled.
+    let policy = match after.ipv6_policy() {
+        Ipv6Policy::Disabled => Ipv6Policy::Independent,
+        policy => policy,
+    };
+    let additional = compute_effective_blocklists(&after.safe.ips, &before.safe.ips, policy);
     let expands_exemption = !additional.ipv4.is_empty() || !additional.ipv6.is_empty();
     dependencies.cancellation.check()?;
     Ok(ConfigurationPreview {
@@ -611,6 +616,10 @@ fn changed_fields(before: &Config, after: &Config) -> Vec<&'static str> {
 fn effective_settings(config: &Config, document: &ConfigurationDocument) -> Vec<ConfigSetting> {
     let entries = vec![
         (
+            "firewall.enable_6to4",
+            SettingValue::Boolean(config.firewall.enable_6to4),
+        ),
+        (
             "ipset.set_name",
             SettingValue::Text(config.ipset.set_name.clone()),
         ),
@@ -707,6 +716,11 @@ fn effective_settings(config: &Config, document: &ConfigurationDocument) -> Vec<
                 SettingOrigin::Default
             },
             note: match key {
+                "firewall.enable_6to4"
+                    if config.firewall.enable_6to4 && !config.ipset.enable_ipv6 =>
+                {
+                    Some("Inactive while IPv6 enforcement is disabled")
+                }
                 "remote.cache_stale_after_secs" => {
                     Some("Compatibility only; this value does not control refresh")
                 }

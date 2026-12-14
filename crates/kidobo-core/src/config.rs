@@ -169,7 +169,7 @@ impl From<AsnCacheStaleAfterSecs> for u32 {
 /// Complete validated Kidobo configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Firewall backend selection.
+    /// Firewall backend and address policy.
     pub firewall: FirewallConfig,
     /// Managed ipset and firewall settings.
     pub ipset: IpsetConfig,
@@ -187,6 +187,8 @@ pub struct Config {
 pub struct FirewallConfig {
     /// Firewall implementation used by Kidobo.
     pub backend: FirewallBackend,
+    /// Extend IPv4 bans and exemptions to 6to4 prefixes when IPv6 is enabled.
+    pub enable_6to4: bool,
 }
 
 /// Firewall implementation selected by configuration.
@@ -357,7 +359,30 @@ struct RawAsnConfig {
     cache_stale_after_secs: Option<i64>,
 }
 
+/// How IPv6 networks participate in blocklist computation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ipv6Policy {
+    /// Skip all IPv6 enforcement.
+    Disabled,
+    /// Only explicit IPv6 entries affect IPv6 coverage.
+    Independent,
+    /// Also map IPv4 bans and exemptions into the 6to4 range.
+    Map6to4,
+}
+
 impl Config {
+    /// Resolves the configured mapping preference against IPv6 availability.
+    #[must_use]
+    pub fn ipv6_policy(&self) -> Ipv6Policy {
+        if !self.ipset.enable_ipv6 {
+            Ipv6Policy::Disabled
+        } else if self.firewall.enable_6to4 {
+            Ipv6Policy::Map6to4
+        } else {
+            Ipv6Policy::Independent
+        }
+    }
+
     /// Parses and validates configuration from in-memory TOML.
     ///
     /// # Errors
@@ -599,6 +624,7 @@ mod tests {
         assert_eq!(config.ipset.set_name, "kidobo");
         assert_eq!(config.ipset.set_name_v6, "kidobo-v6");
         assert!(config.ipset.enable_ipv6);
+        assert!(!config.firewall.enable_6to4);
         assert_eq!(config.ipset.chain_action, FirewallAction::Drop);
         assert_eq!(config.ipset.set_type, "hash:net");
         assert_eq!(config.ipset.hashsize.get(), 65_536);

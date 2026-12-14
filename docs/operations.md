@@ -105,17 +105,44 @@ reported as unknown. Missing connection-tracking support causes sync to fail vis
 
 ### 6to4 bans and exemptions
 
-When IPv6 is enabled, each IPv4 ban also covers its corresponding IPv6 range
-under `2002::/16`. For example, banning `203.0.113.7` covers every address in
-`2002:cb00:7107::/48`. This applies to local bans, active temporary bans, ASN
-prefixes, and remote feeds. An IPv4 exemption covers the same 6to4 range,
-including addresses independently banned by an IPv6 source. An IPv6 exemption
-affects only its specified IPv6 range.
+6to4 embeds an IPv4 address in an IPv6 prefix under `2002::/16`. For example,
+`203.0.113.7` corresponds to `2002:cb00:7107::/48`. An ASN ban can cover the
+IPv4 address and still miss a connection from that 6to4 range because the
+range need not appear in the ASN's advertised IPv6 prefixes.
 
-After upgrading, run `sudo kidobo sync --dry-run` to review IPv6 capacity.
-If the preview succeeds, run `sudo kidobo sync` to apply the policy to existing
-sources. Verify a specific IPv6 address with `sudo kidobo check 2002:cb00:7107::1`,
-substituting the address you want to inspect.
+Choose a policy for either iptables or nftables. IPv6 enforcement requires
+`ipset.enable_ipv6 = true` (the default).
+
+- **Keep the families independent (default).** Leave `firewall.enable_6to4`
+  unset or `false`. IPv4 bans and exemptions affect only IPv4. Explicit IPv6
+  bans and exemptions still apply, including those under `2002::/16`.
+- **Extend IPv4 bans to matching 6to4 ranges.** Set
+  `enable_6to4 = true` in `[firewall]`. This preserves access for other 6to4
+  clients unless an IPv6 ban applies. Local, temporary, ASN and feed bans
+  contribute their IPv4 coverage. Expect roughly one extra IPv6 prefix per
+  effective IPv4 CIDR before overlap and exemptions. Large lists can increase
+  memory use and sync time or exceed `ipset.maxelem`. IPv4 exemptions also
+  exempt the corresponding 6to4 ranges, even from explicit IPv6 bans.
+- **Block the entire 6to4 range.** Leave mapping off and run
+  `sudo kidobo ban 2002::/16 --no-apply`. This closes the 6to4 gap for ASN
+  bans using one IPv6 CIDR before exemptions. It also blocks legitimate 6to4
+  clients. With mapping off, only IPv6 exemptions can split this range. To
+  switch to selective blocking later, remove the explicit ban with
+  `sudo kidobo unban 2002::/16 --no-apply` and enable mapping before syncing.
+
+**When upgrading from v0.17.x**, the first sync with the new default removes
+automatic 6to4 bans and exemptions. This includes scheduled syncs. To retain
+selective mapping, add the following setting to the new version's configuration
+before that sync. Reuse the existing table if present.
+
+```toml
+[firewall]
+enable_6to4 = true
+```
+
+Older versions reject this key. Remove it before downgrading. After choosing
+a policy, review `sudo kidobo sync --dry-run`, apply with `sudo kidobo sync`,
+then verify a specific address with `sudo kidobo check 2002:cb00:7107::1`.
 
 ### Switch firewall backends
 
@@ -309,10 +336,10 @@ compatible cached sources offline. On the default installation,
 `bans` and `lookup` need access to root-owned state. With a custom `KIDOBO_ROOT`,
 the account that owns the files can run both commands directly.
 
-Lookup reports raw source overlaps, including safelist exemptions. A target
-overlapping `2002::/16` also finds IPv4 sources for the embedded address range.
-The match identifies the original IPv4 entry and its source even when IPv6
-enforcement is disabled or the changes are pending sync. A removed feed can
+Lookup reports raw source overlaps, including safelist exemptions. Only when
+IPv6 and [6to4 mapping](#6to4-bans-and-exemptions) are enabled do `lookup` and
+`check` also search the embedded IPv4 range for targets overlapping `2002::/16`.
+Offline matches reflect the saved policy even before sync. A removed feed can
 still appear while its cache exists. Use
 [live inspection](#inspect-live-state-and-saved-bans) to check enforcement for
 one address. An invalid or missing configuration limits lookup to
@@ -447,8 +474,9 @@ Adding an address or CIDR that expands coverage asks for confirmation in a
 terminal. Use `--yes` to approve it in automation. An exact canonical duplicate
 leaves the list unchanged. If a broader range already covers the address,
 Kidobo saves the narrower exemption without prompting, so it can remain exempt
-if you remove the broader range later. An existing IPv4 exemption also covers
-its [6to4 range](#6to4-bans-and-exemptions) for this comparison.
+if you remove the broader range later. An existing IPv4 exemption covers its
+[6to4 range](#6to4-bans-and-exemptions) for this comparison only when IPv6
+and 6to4 mapping are enabled.
 
 `sudo kidobo allow remove 203.0.113.7` removes the exact canonical entry.
 If `203.0.113.0/24` is also on the safelist, that range still exempts the

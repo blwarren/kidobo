@@ -136,10 +136,11 @@ The application sync use case explicitly preserves this order:
 4. Load every registered source and apply provider failure policy. Temporary
    IP and ASN entries are active only when `expires_at` is later than the
    captured cutoff; their source edits become eligible at this sync boundary.
-5. With IPv6 enabled, map each IPv4 candidate and exemption of prefix length
-   `n` to its `/(16+n)` IPv6 prefix under `2002::/16`. Carve native and mapped
-   exemptions out of the combined IPv6 candidates. Admit external safelists
-   against the same policy and use the final CIDRs for capacity checks and enforcement.
+5. Carve exemptions within each family. Only when both `ipset.enable_ipv6` and
+   `firewall.enable_6to4` are true, also map IPv4 bans and exemptions of prefix
+   length `n` to `/(16+n)` under `2002::/16`. Mapped exemptions override explicit
+   IPv6 bans. Apply the same policy to external safelists, then combine and collapse
+   the IPv6 results for capacity checks and enforcement.
 6. Validate each enabled family's capacity before replacing either set. On nftables,
    inspect table ownership, prepare each family's sealed batch and verify the tools
    needed to clean up discovered iptables wiring.

@@ -548,11 +548,58 @@ fn status_json_separates_kernel_header_counts_from_configured_feed_count() {
 }
 
 #[test]
+fn six_to_four_sources_are_independent_by_default() {
+    let target = "2002:b280:d04d::1";
+    let fixture = Fixture::new(
+        Some(
+            "[ipset]\nset_name='kidobo'\n[safe]\ninclude_github_meta=false\nips=['178.128.208.77']\n",
+        ),
+        Some("178.128.208.77\n2002::/16\n"),
+        None,
+    );
+    let lookup = fixture.run(&["lookup", target, "--format", "tsv"], &[]);
+    assert!(lookup.status.success(), "{lookup:?}");
+    assert_eq!(
+        String::from_utf8(lookup.stdout).unwrap(),
+        format!("{target}\tinternal:blocklist\t2002::/16\n")
+    );
+    let check = fixture.run(
+        &["check", target, "--format", "json"],
+        &[("KIDOBO_TEST_MEMBERSHIP", "absent")],
+    );
+    assert!(check.status.success(), "{check:?}");
+    assert_eq!(
+        json_output(&check)["offline_matches"],
+        serde_json::json!([
+            {"source": "internal:blocklist", "entry": "2002::/16"}
+        ])
+    );
+    for command in ["lookup", "check"] {
+        let human = fixture.run(&[command, target], &[("KIDOBO_TEST_MEMBERSHIP", "absent")]);
+        assert!(human.status.success(), "{human:?}");
+        assert!(!String::from_utf8_lossy(&human.stdout).contains("6to4 IPv4 range"));
+    }
+}
+
+#[test]
+fn six_to_four_lookup_requires_ipv6_and_an_explicit_opt_in() {
+    for config in [
+        None,
+        Some("[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[firewall]\nenable_6to4=true\n"),
+    ] {
+        let fixture = Fixture::new(config, Some("178.128.208.77\n"), None);
+        let output = fixture.run(&["lookup", "2002:b280:d04d::1", "--format", "tsv"], &[]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, Vec::<u8>::new(), "{output:?}");
+    }
+}
+
+#[test]
 fn six_to_four_lookup_and_check_preserve_original_sources_and_live_verdict() {
     let target = "2002:b280:d04d::b280:d04d";
     let fixture = Fixture::new(
         Some(
-            "[ipset]\nset_name = 'kidobo'\n[safe]\ninclude_github_meta = false\nips = ['178.128.208.77']\n",
+            "[ipset]\nset_name = 'kidobo'\n[firewall]\nenable_6to4 = true\n[safe]\ninclude_github_meta = false\nips = ['178.128.208.77']\n",
         ),
         Some("178.128.208.77\n178.128.208.78\n2002:b280:d04d::/48\n"),
         None,
