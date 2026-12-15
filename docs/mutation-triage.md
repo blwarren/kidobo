@@ -28,17 +28,6 @@ It matches helpers in both [`ipset.rs`](../crates/kidobo-adapters/src/ipset.rs) 
 are decided separately. Reassess this pattern if exact diagnostic text becomes a supported
 contract or another function with this name is added; the regex does not restrict its module.
 
-### UTF-8 boundary checks
-
-In [`ipset.rs`](../crates/kidobo-adapters/src/ipset.rs):
-
-- Replacing `>` with `>=` in `truncate_to_max_bytes` permits a boundary check at byte index zero.
-  Zero is always a UTF-8 character boundary, so the resulting slice is unchanged.
-- Replacing `-=` with `/=` in that loop leaves its index unchanged because the operand is one.
-  This creates artificial nontermination when truncation lands inside a multibyte character.
-
-Keep the exact prefix and UTF-8 boundary assertions. Revisit these exclusions if the loop changes.
-
 ### Firewall binary selection
 
 The `FirewallFamily::binary` replacement pattern excludes incorrect replacements of `iptables`

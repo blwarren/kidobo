@@ -55,6 +55,8 @@ a configuration path containing invalid UTF-8 uses a display string in
 `configuration_path` and includes the exact native bytes in `configuration_path_bytes`.
 Paths representable as UTF-8 omit the byte array. `last_successful_sync` is
 currently always `null`. Unavailable observations appear as `null` or `unknown`.
+`status` exits `0` when it produces the report, even if enforcement is
+unknown. Automation should inspect the reported fields.
 Both backends report enforcement as `unknown` when a migration receipt cannot
 be validated or a native receipt awaits the [upgrade check](operations.md#switch-firewall-backends).
 
@@ -112,8 +114,9 @@ terminal, it prints guidance and exits with usage status without writing setup
 files. Confirming the final review saves the selected changes and preserves unrelated
 settings. The initial sync requires a separate confirmation after
 provisioning and a successful `doctor` run. At default paths, setup asks separately
-whether to enable the scheduled timer after the initial-sync choice; under
-`KIDOBO_ROOT`, unit files are kept under that root and no host timer is
+whether to enable the scheduled timer after the initial-sync choice.
+Enabling it can [trigger sync immediately](operations.md#scheduling).
+Under `KIDOBO_ROOT`, unit files are kept under that root and no host timer is
 activated. Existing active timers remain active during setup and may apply
 saved settings before the wizard completes.
 
@@ -129,8 +132,8 @@ Remote-cache cleanup rejects a symlinked cache parent and deletes from a pinned
 directory context. A symlink at the final remote-cache path is unlinked without
 removing its target.
 
-`sync --dry-run` is a read-only preview that calculates proposed family counts
-and capacity outcomes. It is offline by default and requires the existing sync
+`sync --dry-run` checks capacity before reporting proposed CIDR and kernel
+entry counts per family. It is offline by default and requires the existing sync
 lock file. `sync --dry-run --allow-network` explicitly permits feed and GitHub
 metadata requests and ASN resolution but still keeps results in memory and does
 not promote or clean caches, prune temporary entries, or alter enforcement.
@@ -147,8 +150,10 @@ full flush remains available and warns about the removal unless `--yes` is
 provided. `flush --cache-only` remains confirmation-free and preserves live
 enforcement. Full flush and host uninstall check the selected backend's tools
 and any tools needed to clean up an interrupted switch. On iptables this includes
-`ip6tables` even for IPv4-only configurations. Full cleanup with native
-nftables requires `nft`.
+`ip6tables` even for IPv4-only configurations. Native cleanup requires `nft`
+and can require [legacy discovery tools](operations.md#switch-firewall-backends).
+If cleanup fails, [uninstall stops](operations.md#uninstall-safely) even though
+live rules and remote cache contents may already have changed.
 
 ## Machine-readable lookup output
 

@@ -12,13 +12,15 @@ and paths, see [Configuration](configuration.md).
 - [Read the logs](#logs-and-output-formats) or [troubleshoot a failed command](#when-a-command-fails).
 - [Remove managed enforcement](#remove-managed-enforcement) or [uninstall Kidobo](#uninstall-safely).
 
-File inputs, including `--file` target lists, configuration, local sources, and
-caches, must resolve to regular files. Kidobo supports symlinks to regular
-files and rejects named pipes, sockets, directories, and devices. Save streamed
-input to a regular file before passing its path to Kidobo. An absent local
-blocklist or temporary-ban file contributes no bans. A dangling symlink to
-either file or its directory stops sync before set replacement. Restore the
-target or correct the link.
+Configuration, local sources, caches, and [target files](#target-files) must
+resolve to regular files. Reads follow symlinks to regular files and reject
+named pipes, sockets, directories, and devices. Save streamed input to a file.
+
+When Kidobo rewrites the configuration, blocklist, or temporary bans, it
+atomically replaces the file at the configured path. If the file itself is
+a symlink, the new file replaces the link and the original target keeps its
+old contents. A dangling symlink to a local ban file or its directory stops
+sync before set replacement. Restore the target or fix the link.
 
 ## First setup
 
@@ -34,27 +36,31 @@ provisions missing files and units, then runs `doctor`. A doctor failure stops
 setup before it offers an initial sync or timer activation. If the reviewed configuration changes
 while you confirm, restart setup to review the new contents.
 
-The initial sync and scheduled timer have separate confirmations. Declining
-the initial sync skips that immediate application, but enabling the timer can
-still apply saved settings later. Setup leaves an existing active timer
-running, so it may apply settings while setup is in progress. Under
-`KIDOBO_ROOT`, unit files stay in that root and no host timer is activated.
+The initial sync and timer have separate confirmations. Enabling the timer
+can trigger an immediate sync even if you declined the first sync. An active
+timer keeps running during setup. To defer application, [pause scheduling](#scheduling)
+before setup and decline both prompts. Under `KIDOBO_ROOT`, unit files stay
+in that root and setup leaves host scheduling alone.
 
 ### Noninteractive provisioning
 
 `setup` requires terminal input and output. Without both it exits with usage
 status before creating files. For automation at default host paths, prepare
-the intended configuration first. The following command
-immediately enables and starts `kidobo-sync.timer`.
+[`/etc/kidobo/config.toml`](configuration.md) with the intended feeds and
+exemptions first. The following command requires running systemd and starts
+`kidobo-sync.timer`, which can run sync immediately.
 
 ```bash
 sudo kidobo init
 ```
 
-`init` creates missing configuration, data, cache, and systemd unit files
-and preserves existing files. See [scheduling](#scheduling) for
-how to pause automatic runs while making changes. With `KIDOBO_ROOT`, new
-unit files refer to the executable running `init` and stay under that root.
+`init` creates missing configuration and data files, cache directories, and
+systemd units before activating the timer. It preserves existing file contents.
+With `--init`, the installer replaces the binary before running `kidobo init`.
+If activation fails, the binary and provisioned files remain in place. Correct the reported
+problem, check [the service path](#scheduling), and retry `sudo kidobo init`
+when ready to apply the configuration. With `KIDOBO_ROOT`, new units refer
+to the executable running `init` and stay under that root without host activation.
 
 ## Apply routine changes
 
@@ -66,8 +72,10 @@ Check the configuration and prerequisites:
 sudo kidobo doctor
 ```
 
-`doctor` validates the local blocklist's syntax and size. A `FAIL` exits with
-status `1`. A cache-access `SKIP` means the read-only probe could not establish
+`doctor` checks that the local blocklist exists and validates its syntax and
+size. A missing blocklist fails this check even though sync treats it as empty.
+Both commands accept a missing temporary-ban file as empty. A `FAIL` exits
+with status `1`. A cache-access `SKIP` means the read-only probe could not establish
 effective writability. See [output formats](#logs-and-output-formats) for human
 and JSON reports.
 
@@ -130,19 +138,26 @@ Choose a policy for either iptables or nftables. IPv6 enforcement requires
   switch to selective blocking later, remove the explicit ban with
   `sudo kidobo unban 2002::/16 --no-apply` and enable mapping before syncing.
 
-**When upgrading from v0.17.x**, the first sync with the new default removes
-automatic 6to4 bans and exemptions. This includes scheduled syncs. To retain
-selective mapping, add the following setting to the new version's configuration
-before that sync. Reuse the existing table if present.
+**Upgrading from automatic mapping.** Binaries built from the v0.17.0 and
+v0.17.1 tags map automatically when IPv6 is enabled and reject `firewall.enable_6to4`.
+A source build can report the same version and support the new setting.
+With a valid configuration, check for `firewall.enable_6to4` in
+`sudo kidobo config show` to identify a build that supports it.
+
+The first sync with mapping disabled removes automatic 6to4 bans and
+exemptions. To keep selective mapping, [pause scheduling](#scheduling)
+before upgrading, install the new binary without `--init`, and add the
+following setting before any sync. Reuse the existing table if present.
 
 ```toml
 [firewall]
 enable_6to4 = true
 ```
 
-Older versions reject this key. Remove it before downgrading. After choosing
-a policy, review `sudo kidobo sync --dry-run`, apply with `sudo kidobo sync`,
-then verify a specific address with `sudo kidobo check 2002:cb00:7107::1`.
+Review `sudo kidobo sync --dry-run`, apply with `sudo kidobo sync`, then
+verify a specific address with `sudo kidobo check 2002:cb00:7107::1`.
+Resume scheduling if desired. Remove the key before downgrading to a build
+that rejects it.
 
 ### Switch firewall backends
 
@@ -154,11 +169,18 @@ enabled family before removing the previous rules. An interrupted switch
 or incomplete cleanup can leave both backends enforcing. Correct the reported
 failure and rerun sync to finish the switch.
 
-After upgrading, the first native sync or full flush checks for leftover
-iptables rules if the runtime receipt is missing or uses version 1. Keep
-the old firewall tools available for that check. A successful native sync
-writes a version 2 receipt. Later native syncs skip discovery unless a switch
-is interrupted or the receipt is lost, for example after a reboot.
+Native sync and full flush check both families for leftover iptables rules
+when the runtime receipt is missing, pending, or at version 1. This includes
+first installations and reboots that clear the receipt. A successful native
+sync writes a version 2 receipt so later syncs can skip discovery.
+
+- A legacy `filter` table requires `iptables-legacy` or `ip6tables-legacy`
+  for inspection, even if all its rules belong to another application.
+- Kidobo chains in the nftables compatibility tables require `iptables-nft`
+  or `ip6tables-nft`. Removing referenced ipsets also requires `ipset`.
+
+Native `doctor` checks `nft` but does not verify these conditional tools.
+If discovery fails, restore the reported command and retry.
 
 To switch back, set `backend = "iptables"`, restore its tools, and run sync
 with `nft` still available for cleanup. Keep Kidobo's native tables out of
@@ -204,23 +226,30 @@ Both forms apply the normal source bounds and admission checks. A missing or
 unusable required offline source, including an unavailable required ASN cache,
 fails the preview rather than reporting a partial successful result.
 
-The preview reports separate IPv4/IPv6 proposed counts and capacity outcomes.
-It does not enumerate live set members, so the exact live count delta is
-unavailable; proposed counts do not establish added or removed CIDRs. Preview
-success does not guarantee a later sync will succeed: configuration, source
-data, caches, live firewall state, and available capacity can change. The
-preview does not record last-sync or freshness receipts. `--allow-network`
+The preview checks `ipset.maxelem` for each enabled family. Exceeding the
+limit fails the preview before it prints the summary. On success the table
+shows proposed CIDRs and kernel entries per family. One proposed `/0` becomes
+two `/1` entries, using two slots on either backend.
+
+Preview does not enumerate live members or calculate additions and removals.
+Configuration, sources, caches, live rules, and capacity can change before
+the next sync. Preview records no sync history or freshness receipts. `--allow-network`
 requires `--dry-run`. The separate `sync --timer` option profiles a real sync
 and cannot be combined with `--dry-run`.
 
 ## Scheduling
 
-At default paths, `init` requires an installed binary at
-`/usr/local/bin/kidobo` or `/usr/bin/kidobo` for its generated service.
-The generated `Type=oneshot` service runs `kidobo sync`; its timer starts two
-minutes after boot and schedules another run one hour after the service was
-last activated. Missed hourly runs during downtime are not replayed. The generated
-service writes journal format logs. To inspect scheduling and the most recent service run, use:
+At default paths, `init` looks for an executable at `/usr/local/bin/kidobo`
+first, then `/usr/bin/kidobo`. A new service uses that path. Existing units
+keep their contents. After moving the binary, use `systemctl cat kidobo-sync.service`
+to check `ExecStart`. If it points to the old binary, correct the unit and
+run `sudo systemctl daemon-reload` before resuming scheduling.
+
+The generated `Type=oneshot` service runs `kidobo sync` and writes journal
+logs. The default timer schedules a run two minutes after boot. **Starting
+the timer after that deadline can trigger sync immediately.** The next run
+is due one hour after the service was last activated. Missed hourly runs
+during downtime are not replayed. To inspect scheduling and the last run, use:
 
 ```bash
 systemctl status kidobo-sync.timer
@@ -241,8 +270,8 @@ changes that must remain unapplied. Re-enable scheduling when ready:
 sudo systemctl enable --now kidobo-sync.timer
 ```
 
-Enabling the timer authorizes subsequent syncs to apply saved settings. To
-remove existing enforcement as well, follow [managed cleanup](#remove-managed-enforcement).
+To remove existing enforcement while scheduling is paused, follow
+[managed cleanup](#remove-managed-enforcement).
 
 ## Logs and output formats
 
@@ -260,6 +289,10 @@ fields for redirected or systemd output. `KIDOBO_LOG_COLOR=auto|always|never`
 controls log colors, and `NO_COLOR` disables automatic color.
 
 ### Human-readable output and pipes
+
+The sync summary counts a source that supplied fallback cache data as both
+loaded and degraded. An unavailable source counts only as degraded. Disabled
+sources count toward neither total.
 
 `lookup` prints labeled, streaming records and a totals line for file input. Its human
 layout wraps to the detected terminal width, with an 80-column fallback, and
@@ -285,10 +318,10 @@ not yet persist a successful-sync receipt. With `KIDOBO_ROOT`, host systemd
 timer state is unknown because the alternate root does not identify a host
 timer.
 
-Use `kidobo status --format json` for the versioned machine-readable status
-report. Its `schema_version` is `1`; nullable observations distinguish missing
-state from state that could not be verified. Retry with appropriate privileges
-when live fields are unknown.
+Use `kidobo status --format json` for the versioned machine-readable report
+(`schema_version` 1). A successful report can contain `null` or `unknown`
+observations. Check the enforcement fields before relying on the result.
+Retry with appropriate privileges when live fields are unknown.
 
 `sudo kidobo check 203.0.113.7` reports a verdict, live-set observations, and
 matching sources for one address. The verdict covers Kidobo's managed rules on
@@ -330,8 +363,8 @@ enforcement.
 ## Find offline source matches
 
 `sudo kidobo lookup 203.0.113.7` finds source entries that overlap an address
-or CIDR. Use `sudo kidobo lookup --file targets.txt` for a list with one
-address or CIDR per line. Both forms read local, active temporary, and
+or CIDR. Use `sudo kidobo lookup --file targets.txt` for a
+[target file](#target-files). Both forms read local, active temporary, and
 compatible cached sources offline. On the default installation,
 `bans` and `lookup` need access to root-owned state. With a custom `KIDOBO_ROOT`,
 the account that owns the files can run both commands directly.
@@ -353,24 +386,35 @@ labels, and matched entries escape control characters in both output formats.
 
 ## Add and remove bans
 
+### Target files
+
+`ban`, `unban`, and `lookup` accept `--file` with a UTF-8 file up to 2 MiB.
+Supply one IP or CIDR per line. Blank lines and comments are invalid here,
+even though the [local blocklist](configuration.md#safelist-and-sources)
+allows them. Any invalid target prevents `ban` and `unban` from saving
+changes. `lookup` still reports valid targets and exits with status `1`.
+
 ### Permanent bans and immediate application
 
 Without `--for`, `sudo kidobo ban 203.0.113.7` and its `--file` form add
-permanent entries to the local blocklist. A file supplies one strict IP or
-CIDR target per line. Permanent `ban --asn 213412` updates `[asn].banned`;
-ASN ban may resolve and cache prefixes, while ASN unban makes a best-effort
-cache cleanup. Ban and unban require valid configuration and save local sources
-before any enforcement work. Their interactive application behavior is
-described below.
+permanent entries to the local blocklist. Ban and unban require valid
+configuration and save local sources before any enforcement work.
+
+`sudo kidobo ban --asn 213412` resolves prefixes and updates `[asn].banned`.
+Kidobo can cache the prefixes and tries to clear the cache on ASN unban.
 ASN arguments accept bare numbers or an `AS` prefix in any ASCII letter case,
 such as `AS64496`, `as64496`, `As64496`, and `aS64496`.
 
-An ASN already in `[asn].banned` is reported as already permanently banned.
-Permanent ASN requests also remove local blocklist entries that exactly match
-the resolved ASN prefixes; overlapping narrower or broader entries remain. This
-cleanup counts as a saved change even when the ASN was already present. Removed
-local entries subsequently depend on ASN coverage; removing that ASN or a later
-prefix change can remove their coverage unless another source supplies it.
+After saving a permanent ASN ban, Kidobo tries to remove local entries that
+exactly match its resolved prefixes. Narrower and broader entries remain.
+If the ASN is already banned, Kidobo reports that and still attempts cleanup.
+Removing duplicates counts as a saved change. Those prefixes then depend on
+continued ASN coverage unless another source also supplies them.
+
+Duplicate cleanup can fail with a warning while the ASN ban succeeds. Any
+remaining local entries still apply after `unban --asn`. Check
+`sudo kidobo bans --permanent --all`, correct the reported problem, and
+retry the ASN ban while it is still wanted.
 
 When both stdin and stdout are terminals outside systemd, a changed ban or
 unban asks whether to run `sync` after saving. Accepting applies the saved
@@ -426,7 +470,8 @@ stores. Repeated targets that identify the same canonical network count once.
 For a partial overlap, approving removal deletes the entire saved entry.
 For example, unbanning `203.0.113.7` can remove a saved `203.0.113.0/24`
 if you approve the overlap. Interactive runs ask first, including with
-`--no-apply`. Noninteractive runs keep partial overlaps unless you pass
+`--no-apply`. Declining keeps partial overlaps and still removes exact matches.
+Noninteractive runs keep partial overlaps unless you pass
 `--yes`. Use `--apply` separately to request a sync.
 
 `unban --asn` removes the ASN from both permanent and temporary ASN state.
@@ -440,9 +485,9 @@ file.
 Feed and safelist commands edit `remote.urls` and `safe.ips` in the saved
 configuration. A manual or scheduled sync applies the changes.
 `kidobo config path` prints the selected file path even before initialization.
-With a valid file, `sudo kidobo config show` displays effective ipset,
-safelist, feed, and ASN settings and identifies explicit, default, and
-derived values. It redacts URL credentials and query or fragment values.
+With a valid file, `sudo kidobo config show` displays effective 6to4, ipset,
+safelist, feed, and ASN settings. It identifies explicit, default, and derived
+values and redacts URL credentials and query or fragment values.
 The report omits the firewall backend. Read `firewall.backend` in the
 selected file to check that choice. It defaults to `iptables`.
 
@@ -459,7 +504,9 @@ sudo kidobo sources add https://example.org/feed.txt
 ```
 
 To remove it later, use `sudo kidobo sources remove URL` with the original
-feed URL. Adding or removing a URL leaves fetching and cache refresh to sync.
+feed URL. Kidobo compares normalized URLs. Adding a duplicate fails, and
+removal deletes all equivalent entries or leaves the file unchanged if
+none match. Sync handles fetching and cache refresh.
 
 ### Safelist exemptions
 
@@ -510,8 +557,9 @@ suggestions, including shell names after `kidobo completions`.
 `sudo kidobo flush` removes managed firewall rules, address sets, and remote cache.
 Full cleanup checks the configured backend's tools before removing rules or clearing
 cache. The iptables backend requires `ipset`, `iptables`, and `ip6tables`
-even when IPv6 is disabled. The native nftables backend requires `nft`.
-Remaining rules from an interrupted backend switch can require both tool sets.
+even when IPv6 is disabled. Native cleanup requires `nft` and may also need
+[iptables discovery and cleanup tools](#switch-firewall-backends).
+An interrupted switch can require both tool sets.
 Kidobo leaves an ipset in place if it cannot verify its name, type, and address
 family. Full flush reports incomplete cleanup. A sync with IPv6 disabled warns
 if it cannot safely remove the old IPv6 set. Check the configured set names
@@ -551,6 +599,11 @@ asks for confirmation and preserves live enforcement.
   204 or 206 trigger fallback. A feed with data lines and zero valid entries
   is unusable, including as a cached fallback.
 
+  In a mixed feed, Kidobo can accept the valid entries and warn about
+  ignored invalid addresses. This smaller list can replace a previously
+  complete cache. Check the feed if coverage drops. Kidobo reads the first
+  whitespace-delimited token before the first comma on each data line.
+
   If cache staging fails and no validated fallback exists, sync stops before
   replacing either set. Remote blocklist downloads default to a 16 MiB limit. The
   `KIDOBO_MAX_HTTP_BODY_BYTES` override is capped at 32 MiB, while GitHub
@@ -561,7 +614,7 @@ asks for confirmation and preserves live enforcement.
   fails. Without usable cached prefixes, a failed ASN refresh stops sync
   before either set is replaced. Check `bgpq4` and source connectivity, then
   rerun `sync`.
-- **Temporary-ban failure:** Check the temporary state with `kidobo doctor`.
+- **Temporary-ban failure:** Check the temporary state with `sudo kidobo doctor`.
   A missing file means no temporary bans; unreadable or malformed state stops
   sync before set replacement. If an unban reports a partially completed
   update, inspect its diagnostic and rerun the unban command.
@@ -576,10 +629,9 @@ asks for confirmation and preserves live enforcement.
   correct the cause, and rerun `sync`.
 - **Cleanup failure:** `sudo kidobo flush` attempts managed firewall and
   remote-cache cleanup and returns `1` if required cleanup remains incomplete.
-  `sudo kidobo flush --cache-only` clears only the remote cache and leaves
-  live enforcement intact. If uninstall cannot confirm config-aware live cleanup, the
-  installer retains the binary and runtime files; inspect the failure before
-  attempting uninstall again.
+  Independent cleanup steps continue after a failure. Some rules, sets, or
+  remote cache files may already be gone. Inspect `sudo kidobo status` and
+  the cleanup diagnostics before retrying [uninstall](#uninstall-safely) or flush.
 
 Exit status is `0` for success, help, version, or a declined confirmation; `1`
 for runtime, `doctor`, or requested-sync failure; `2` for command-line usage
@@ -614,10 +666,14 @@ or removing artifacts. `--uninstall` authorizes this cleanup; the installer runs
 its internal flush with noninteractive input and no additional confirmation,
 including when uninstall is started from a terminal. Cleanup output and failures
 remain visible. Standalone interactive `kidobo flush` still asks for confirmation.
-A missing binary, invalid configuration, held lock, or
-cleanup failure preserves the installed files. If uninstall fails or receives HUP, INT, or TERM
-before artifact removal, it restores any persistent or runtime enablement it may have changed
-and restarts a previously active timer. It reports any restoration failure.
+
+A missing binary, invalid configuration, held lock, or failed flush stops
+the installer before it removes the binary, units, configuration, or saved
+bans. A failed flush can still remove some live enforcement and clear the
+remote cache. On failure or HUP, INT, or TERM before artifact removal, the
+installer tries to restore any enablement it changed and restart a previously
+active timer. It reports restoration failures. Check scheduling and live
+enforcement before retrying.
 
 With `KIDOBO_ROOT`, uninstall skips host systemd operations and removes the
 runtime files and two managed unit files under the selected root. The flush

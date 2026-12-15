@@ -141,7 +141,8 @@ The application sync use case explicitly preserves this order:
    length `n` to `/(16+n)` under `2002::/16`. Mapped exemptions override explicit
    IPv6 bans. Apply the same policy to external safelists, then combine and collapse
    the IPv6 results for capacity checks and enforcement.
-6. Validate each enabled family's capacity before replacing either set. On nftables,
+6. Expand each `/0` to two `/1` entries on both backends and validate each
+   enabled family's capacity before replacing either set. On nftables,
    inspect table ownership, prepare each family's sealed batch and verify the tools
    needed to clean up discovered iptables wiring.
 7. Promote every accepted staged cache manifest; any promotion failure aborts.
@@ -201,7 +202,8 @@ of action or set timeout requires rebuilding the family table using its verified
 The namespace lock serializes backend switches. Native sync and full flush
 discover legacy wiring when the receipt is absent, pending or still at version 1.
 A pending receipt retains set names even after chain removal. Discovery adds
-new backend and family pairs and rejects changed set references for saved pairs.
+new backend and family pairs. For an existing pair, references may disappear
+as cleanup progresses. Any newly referenced set outside the saved names stops cleanup.
 Sync verifies destination enforcement in every enabled family before removing
 old wiring and marking the version 2 receipt complete. A successful switch to
 iptables or full flush clears the receipt. Read-only inspection never upgrades it.
@@ -236,7 +238,8 @@ return no successful partial totals. Neither mode publishes normalized remote
 data, promotes manifests, removes staging generations, cleans caches, prunes
 expired temporary bans, or enters enforcement.
 
-The preview outcome keeps IPv4 and IPv6 counts and capacity results separate.
+The preview reports proposed CIDRs and kernel entries separately for each
+family after capacity validation succeeds.
 It does not enumerate live set members, so its exact live delta is unavailable
 rather than zero or an estimate. It records no sync history or cache freshness
 receipt. Later sync still reloads and validates the current config, sources,

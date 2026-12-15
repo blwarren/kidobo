@@ -3,8 +3,8 @@
 Kidobo reads `/etc/kidobo/config.toml` by default. For a first installation,
 run `sudo kidobo setup` in a terminal to review settings and choose when to
 apply them. For automation, put the intended configuration in place before
-running `sudo kidobo init`. At default host paths, `init` creates missing
-files and immediately enables and starts the sync timer. See
+running `sudo kidobo init`. At default host paths, `init` requires running
+systemd and starts the sync timer, which can apply settings immediately. See
 [first setup](operations.md#first-setup) and [applying later changes](operations.md#apply-routine-changes).
 
 ```toml
@@ -22,7 +22,8 @@ urls = []
 banned = []
 ```
 
-Only `[ipset]` and its `set_name` are required. The defaults below apply
+The configuration must be UTF-8 and fit within 64 KiB. Only `[ipset]` and
+its `set_name` are required. The defaults below apply
 when an optional key is omitted. Unknown tables and keys are errors.
 
 ## Managed sets and firewall action
@@ -101,13 +102,15 @@ The GitHub metadata safelist accepts at most 4,096 distinct entries. It
 rejects IPv4 prefixes broader than `/8`, IPv6 prefixes broader than `/16`, and
 collapsed coverage above one-sixteenth of either family's address space.
 
-The local blocklist lives at `/var/lib/kidobo/blocklist.txt` by default. It
-stores permanent IP/CIDR bans, one address or CIDR per line. Blank lines
+The local blocklist lives at `/var/lib/kidobo/blocklist.txt` by default. This
+UTF-8 file is limited to 16 MiB and stores one permanent IP or CIDR per line. Blank lines
 and full-line `#` comments are allowed. Trailing text on a data line,
 including an inline comment, is a syntax error. Sync aggregates adjacent and
 overlapping CIDRs for enforcement and preserves the original file, so
 `unban` operates on the individual saved entries. `asn.banned` stores
-permanent ASN bans.
+permanent ASN bans. Separate [`--file` target lists](operations.md#target-files)
+have stricter syntax and a 2 MiB limit.
+
 Temporary entries live separately in `/var/lib/kidobo/temporary-bans.toml`.
 This versioned state file records canonical IP/CIDR or ASN entries with
 absolute Unix expiry times. `init` creates a valid empty file when absent and

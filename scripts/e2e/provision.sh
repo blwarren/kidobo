@@ -333,12 +333,12 @@ provision_main() {
       ;;
     --check-kernel)
       [[ $# == 1 ]] || fail '--check-kernel accepts no additional arguments'
-      e2e_check_start 'running kernel capabilities and firewall backends' 'required modules load for the running kernel; both firewall backends work'
+      e2e_check_start 'running kernel capabilities and firewall backends' 'running kernel supports the selected firewall backend for IPv4 and IPv6'
       verify_running_kernel
       family=$(sed -n 's/^family=//p' "$PREPARED/provision.txt")
       wait_for_network "$family"
       printf 'post_upgrade_kernel=%s\n' "$(uname -r)" >> "$PREPARED/provision.txt"
-      e2e_check_pass "running kernel=$(uname -r); required modules loaded; both firewall backends and network available"
+      e2e_check_pass "running kernel=$(uname -r), selected firewall backend verified for IPv4 and IPv6, network ready"
       e2e_check_start 'prepared SELinux enforcement' 'requested security mode verified after relabeling; persistent enforcement configured where required'
       finish_selinux
       rm -f /etc/systemd/system/selinux-autorelabel.service.d/kidobo-e2e.conf

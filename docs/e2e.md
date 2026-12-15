@@ -116,9 +116,10 @@ they neither erase application failures nor prevent an otherwise valid target fr
 Use an x86-64 Linux host with usable `/dev/kvm` and an installed, running Incus server with VM
 support. Follow the official [Incus installation guide](https://linuxcontainers.org/incus/docs/main/installing/)
 and arrange local daemon access. Setup does not install host packages, change user groups, or
-initialize unrelated resources. Release builds need the pinned Rust target, `musl-gcc`, `readelf`,
-and `just`. Install host `tar`, plus `genisoimage` or `mkisofs` for the
-[agent configuration disk](https://linuxcontainers.org/incus/docs/main/reference/devices_disk/#types-of-disk-devices).
+initialize unrelated resources. Building and packaging a candidate requires the
+[pinned Rust toolchain and target](development.md#toolchain-and-validation), `rustup`,
+Python 3.11+, `musl-gcc`, `readelf`, and `just`. Install host `tar`, plus
+`genisoimage` or `mkisofs` for the [agent configuration disk](https://linuxcontainers.org/incus/docs/main/reference/devices_disk/#types-of-disk-devices).
 Diagnostic capture uses GNU coreutils `head` and `stdbuf`. Candidate launcher use requires `tmux`.
 Image discovery uses `curl`. Vendor targets require `gpg` even with a cached image, and
 fresh vendor disk imports require `qemu-img`.
@@ -208,16 +209,21 @@ approval. Debian and Ubuntu continue resolving their existing Incus sources norm
 
 ## Guest preparation
 
-Each worker completes one target through creation, provisioning, environment validation,
-application tests, diagnostics, and cleanup before taking another target. There is no prepare-all
-barrier or parking stage. Preparation resolves an upstream image fingerprint, installs packaged
-prerequisites, updates within the pinned distro release, and reboots using the distro's boot
-defaults. Ordinary package-manager boot hooks remain in effect; the harness does not select a
-kernel or generate initramfs files. Before installing the artifact, it requires successful loading
-of `ip_set`, `xt_set`, and `ip_set_hash_net`, working IPv4/IPv6 firewall backends, network readiness,
-the requested SELinux mode, and absence of pre-existing Kidobo state. Running kernel versions
-before and after preparation and application reboot, plus package inventories, identify what
-was tested without imposing version requirements.
+The coordinator groups targets into batches using the VM limit set by preflight. Each worker takes
+its target through creation, provisioning, environment validation, application tests, diagnostics,
+and cleanup. A target starts application tests as soon as its own preparation finishes.
+The next batch starts after all workers in the current batch finish.
+Preparation resolves an upstream image fingerprint, installs packaged prerequisites, updates
+within the pinned distro release, and reboots using the distro's boot defaults. Ordinary
+package-manager boot hooks remain in effect. The harness does not select a kernel or
+generate initramfs files.
+
+Before installation, both lanes require network readiness, the requested SELinux mode, and a
+guest free of pre-existing Kidobo state. The iptables lane loads `ip_set`, `xt_set`, and
+`ip_set_hash_net` and checks `iptables` and `ip6tables`. The native nftables lane checks
+IPv4 and IPv6 kernel support for nftables rules with conntrack. Native guests also have iptables
+tools available for migration checks. The harness records running kernel versions before and
+after preparation and after application reboot, along with package inventories.
 
 Vendor guests receive the agent and cloud-init configuration disks before first boot. Cloud-init
 installs the Incus-provided agent and the bounded SELinux label accommodation. Preparation waits
@@ -230,14 +236,14 @@ up to 180 seconds for an active timer and a successful sync service run. It then
 restored sets and IPv4/IPv6 traffic enforcement. This check relies on Kidobo's boot behavior
 without preloading modules, and the requested SELinux state must persist.
 
-AlmaLinux enables EPEL/CRB. SELinux setup retains a bounded readiness deadline, observes completion
-of relabeling across boot identities, and requires a saved successful enforcement result plus an
-observed enforcing state. The existing Incus-agent label accommodation is described in the scope
-contract above. The detached enforcement helper writes output to the system journal and retains
-its mandatory completion status and deadline; a failed unit is not treated as pending success.
-Missing packages, failed boot, unusable modules, unsupported agent layouts, or
-incorrect security state fail the target. The harness does not build replacement dependencies,
-rewrite Fedora GRUB/BLS/EFI configuration, or select an automatic fallback environment.
+AlmaLinux enables EPEL/CRB. To prepare enforcing mode on Fedora and AlmaLinux, the harness uses
+`grubby` to adjust SELinux kernel arguments in the guest's boot entries. It observes relabel
+completion across boot identities and requires both a saved successful enforcement result
+and an observed enforcing state within the readiness deadline. The detached enforcement helper
+writes output to the system journal. A failed helper unit fails the check immediately.
+Missing packages, failed boot, unusable modules, unsupported agent layouts, or incorrect
+security state fail the target. The harness does not build replacement dependencies,
+repair the bootloader, or select a fallback environment.
 
 A responsive Incus agent does not establish network connectivity. Guests need an IPv4 lease and
 default route, bridge DHCP/DNS, and outbound HTTP/HTTPS for packages and release downloads.
@@ -279,8 +285,12 @@ just e2e-published "${RELEASE_TAG:?set RELEASE_TAG}" --distro debian-12
 just e2e-artifact "${RELEASE_ARCHIVE:?set RELEASE_ARCHIVE}" "${RELEASE_TAG:?set RELEASE_TAG}"
 ```
 
-Candidate testing normally builds the static release binary and packages it with the publication
-packager in a unique directory under `target/e2e-candidate/<tag>/`. Supplying `--archive ARCHIVE`
+By default, candidate testing builds the static release binary from the current working tree,
+including uncommitted changes, and uses the publication packager to create an archive in a
+unique directory under `target/e2e-candidate/<tag>/`. The tag comes from the binary's
+`--version`. The launcher does not check out that Git tag.
+
+Supplying `--archive ARCHIVE`
 (or `--archive=ARCHIVE`) and `--tag TAG` avoids rebuilding but still runs every selected target
 from scratch. `just e2e-artifact ARCHIVE TAG` selects all required targets. For both commands,
 keep `kidobo-<tag>-linux-x86_64.tar.gz` and `SHA256SUMS` in the same directory. Use the full
@@ -311,10 +321,11 @@ traffic. Paired IPv4/IPv6 probes run concurrently with one-second blocked-connec
 The expected-check manifest rejects missing, duplicate, unsuccessful, unstarted, or unexpected
 assertions; process exit status alone cannot establish success.
 
-The published lane uses iptables. It resolves `latest` once and installs genuine GitHub
-assets, then tests initialization, configuration, doctor, synchronization, flush, and
-uninstall. It uses fresh provisioning and runs independently of publication. Post-install
-reboot and upgrade coverage require the candidate lane.
+The published lane uses iptables. It resolves `latest` once and downloads the release archive
+and checksums from GitHub. The installer and lifecycle scripts come from the current checkout.
+The lane provisions fresh guests and tests initialization, configuration, doctor,
+synchronization, flush, and uninstall independently of publication. Post-install reboot and
+upgrade coverage require the candidate lane.
 
 ## Diagnose and clean up
 

@@ -33,7 +33,7 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just lint` (locked workspace Clippy and ShellCheck for the installer and release scripts)
 - `just check` (rewrite formatting, run non-E2E workspace tests, and lint the full workspace)
 - `just ci` (local formatting, lint, dependency-policy, audit, and application correctness test gate)
-- `just coverage` (requires 90% each for regions, functions, and lines when run directly)
+- `just coverage` (requires 90% each for regions, functions, and lines). Run `just _install-coverage` first.
 - `just exercise-release` (release-only build and isolated binary exercise)
 - `just release-compat` (release-only static ELF, Debian 11, and Alpine 3.22 gate)
 - `just e2e-setup` (configure suite-owned Incus infrastructure; see [distro testing](../docs/e2e.md))
@@ -120,9 +120,9 @@ all four combinations. The optional frozen directory supplies `data/blocklist.tx
 The runner serves these payloads over guest loopback and verifies an HTTP 304 for every
 warm fetch. It records a reason when frozen inputs are unavailable or invalid.
 
-The runner measures first population, then six identical and six changed refreshes
-with one warm-up per workload. It rotates the four lanes, verifies kernel address
-coverage outside the timed interval, and records each native `nft --file`
+For each workload and lane, the runner measures first population, then six identical
+and six changed refreshes with a separate warm-up before each group. It rotates the four
+lanes, verifies kernel address coverage outside the timed interval, and records each native `nft --file`
 invocation in a separate diagnostic run. Copy the output back to `target/perf/<run-id>/` before
 deleting the guest. `report.md` summarizes successful runs; `samples.jsonl`, per-sync logs,
 input hashes, and `environment.json` provide the underlying measurements.
@@ -174,7 +174,7 @@ publication command after addressing the failure.
 
 After a failed push response, the publisher reads the remote main, annotated tag, and peeled tag.
 An exact match allows publication to continue. If it cannot confirm the refs, the publisher stops
-and retains the tag and artifacts. Verify the reported object IDs on the remote before retrying.
+and retains the tag and artifacts. Use the recovery checks below to establish the push outcome.
 
 The publisher reserves `target/release-artifacts/<tag>/` before validation. If another publisher
 is using that directory, wait for it to finish. If the directory belongs to an abandoned
@@ -184,10 +184,51 @@ refs were already pushed, use the recovery workflow below instead of retrying pu
 ## Release Recovery
 
 The publisher retains the archive, checksum, and release notes under
-`target/release-artifacts/<tag>/` whenever Git refs have been pushed but the GitHub release was
-not confirmed published. From the checkout root, set `RELEASE_REPO` to the exact `OWNER/REPO`
-and `RELEASE_TAG` to the pushed tag from the publisher's `gh release view` command. Run these
-blocks in the same Bash session.
+`target/release-artifacts/<tag>/` when a push was attempted and publication was
+not confirmed. From the original checkout root, set `RELEASE_TAG` to the reported
+tag and `RELEASE_REPO` to the exact GitHub `OWNER/REPO`. If the publisher printed
+no `gh release view` command, obtain the slug from `git config --get remote.origin.url`.
+Drop the GitHub URL prefix and any trailing `.git`. Run these blocks in the same
+Bash session.
+
+Compare the remote refs at `origin` and every configured push destination. The
+annotated tag must match the retained local tag object. The peeled tag and
+`refs/heads/main` must match its commit. For an uncertain push, also compare the
+IDs with those printed by the publisher. Review any mismatch or missing ref
+before proceeding. If remote `main` has since advanced, verify that it contains
+the release commit before continuing.
+
+```bash
+(
+    set -euo pipefail
+    tag_ref="refs/tags/${RELEASE_TAG:?set RELEASE_TAG to the reported tag}"
+    printf 'Expected tag object and release commit\n'
+    git rev-parse --verify "${tag_ref}^{tag}"
+    git rev-parse --verify "${tag_ref}^{commit}"
+    push_urls="$(git remote get-url --push --all origin)"
+    while IFS= read -r destination; do
+        git ls-remote --exit-code -- "${destination}" refs/heads/main "${tag_ref}" "${tag_ref}^{}"
+    done <<< "origin"$'\n'"${push_urls}"
+)
+```
+
+Once the remote refs are confirmed, reconcile local `main` from a clean worktree.
+This fast-forwards to the release commit if local `main` is behind and stops on
+divergence. Resolve a failed fast-forward before continuing with release recovery.
+
+```bash
+(
+    set -euo pipefail
+    release_commit="$(git rev-parse --verify "refs/tags/${RELEASE_TAG:?}^{commit}")"
+    worktree_status="$(git status --porcelain)"
+    if [[ -n "${worktree_status}" ]]; then
+        echo 'Release recovery requires a clean worktree.' >&2
+        exit 1
+    fi
+    git switch main
+    git merge --ff-only "${release_commit}"
+)
+```
 
 ```bash
 release_artifacts="target/release-artifacts/${RELEASE_TAG:?set RELEASE_TAG to the pushed tag}"
@@ -199,11 +240,12 @@ if [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 else
     create_flags+=(--prerelease)
 fi
-gh release view "${RELEASE_TAG:?}" --repo "${RELEASE_REPO:?set RELEASE_REPO to the printed OWNER/REPO}" --json url,isDraft
+gh release view "${RELEASE_TAG:?}" --repo "${RELEASE_REPO:?set RELEASE_REPO to the verified OWNER/REPO}" --json url,isDraft
 ```
 
-If the release is already published, recovery is complete. If GitHub confirms that the release
-is absent, create the draft. Resolve authentication or network errors before proceeding.
+If the release is already published and local `main` is reconciled, recovery is
+complete. If GitHub confirms that the release is absent, create the draft.
+Resolve authentication or network errors before proceeding.
 
 ```bash
 gh release create "${RELEASE_TAG:?}" \

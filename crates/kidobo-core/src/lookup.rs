@@ -58,8 +58,8 @@ pub enum LookupTargetParseError {
 ///
 /// # Errors
 ///
-/// Returns [`LookupTargetParseError::Invalid`] when the input is not exactly one valid IP or
-/// CIDR.
+/// Returns [`LookupTargetParseError::Empty`] for blank input and
+/// [`LookupTargetParseError::Invalid`] for any other input that fails to parse as a single IP or CIDR.
 pub fn parse_target_strict(input: &str) -> Result<CanonicalCidr, LookupTargetParseError> {
     let normalized = input.trim();
     if normalized.is_empty() {

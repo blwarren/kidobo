@@ -17,12 +17,12 @@ with the systemd timer.
 - Kidobo runs firewall updates through `sudo -n`. The default backend uses
   `iptables` and `ipset`. It also needs `ip6tables` for IPv6 (enabled by
   default) and for full cleanup or uninstall, even on IPv4-only configurations.
-  The opt-in native backend uses `nft` for both families. Keep the previous
-  backend's tools available until a switch completes. See
+  The opt-in native backend uses `nft` for both families. Checking for existing
+  rules can also require iptables tools, even on a first native sync. See
   [Switch firewall backends](docs/operations.md#switch-firewall-backends).
 - ASN prefix refreshes require `bgpq4`. Guided setup runs `doctor`, which
   checks for `bgpq4` even when you have no ASN bans.
-- Scheduled syncs with the supplied timer require systemd.
+- Host `init` and timer activation require a running systemd manager.
 
 ## Install
 
@@ -32,8 +32,11 @@ Install the latest release on the intended host.
 curl -fsSL https://raw.githubusercontent.com/blwarren/kidobo/main/scripts/install.sh | sudo bash
 ```
 
-For documentation matching an installed binary, run `kidobo --version` and
+For a published binary, run `kidobo --version` and
 open the corresponding `vX.Y.Z` in the [repository tags](https://github.com/blwarren/kidobo/tags).
+For a source build, use the documentation from the checkout used to build it.
+The version can match a release even when settings such as
+[6to4 mapping](docs/operations.md#6to4-bans-and-exemptions) differ.
 
 For a controlled deployment, download and review a tag-pinned installer before
 running it with elevated privileges. See [installation options](#installation-options).
@@ -47,10 +50,10 @@ sudo kidobo setup
 ```
 
 Add the feeds and safelist entries you want to use. Setup shows the proposed
-configuration before saving and runs `doctor` to check the host. Choose the
-initial sync to apply your settings now. Setup asks separately about enabling
-the timer, which can apply saved settings later even if you decline the initial sync.
-An already active timer keeps running during setup.
+configuration before saving and runs `doctor` to check the host. Setup asks
+separately about the first sync and the timer. **Enabling the timer can trigger
+an immediate sync.** To defer application, [pause any active timer](docs/operations.md#scheduling)
+before setup and decline both prompts.
 
 ### Verify the result
 
@@ -89,17 +92,20 @@ the archive checksum and the staged binary's version before replacing the instal
 sudo bash ./kidobo-install.sh --version vX.Y.Z
 ```
 
-For noninteractive provisioning, `--init` installs the binary and creates
-missing files. **At default host paths this immediately enables and starts the
-sync timer.** Prepare the intended configuration before using this option.
+For noninteractive provisioning, prepare the configuration and exemptions
+first. At default host paths, `--init` installs the binary, creates missing
+files, and starts the sync timer. If initialization fails, the new binary
+remains installed. See [provisioning and recovery](docs/operations.md#noninteractive-provisioning).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/blwarren/kidobo/main/scripts/install.sh | sudo bash -s -- --init
 ```
 
-Host `--init` supports `/usr/local/bin/kidobo`, or `/usr/bin/kidobo` when the
-former does not take precedence. For a custom binary-only install, set
-`KIDOBO_INSTALL_DIR` and omit `--init`. To remove Kidobo, follow
+Host `--init` accepts `/usr/local/bin/kidobo` or, if there is no executable
+there, `/usr/bin/kidobo`. After moving the binary,
+[check the service path](docs/operations.md#scheduling).
+For a custom binary-only install, set `KIDOBO_INSTALL_DIR` to the destination
+directory and omit `--init`. To remove Kidobo, follow
 [Uninstall safely](docs/operations.md#uninstall-safely).
 
 ## More information

@@ -22,15 +22,20 @@ Usage:
 
 Options:
   --version vX.Y.Z  Install a specific release tag. Defaults to latest.
-  --init            Run `kidobo init` after installing the binary.
-  --uninstall       Remove kidobo binary and runtime artifacts.
+  --init            Provision missing files after installing the binary.
+                    At host paths, requires running systemd and starts the
+                    sync timer, which can apply saved settings immediately.
+  --uninstall       Flush managed firewall rules, sets, and remote cache using
+                    the installed configuration, then delete the binary, saved
+                    configuration, bans, caches, and managed systemd units.
   -h, --help        Show this help.
 
 Environment:
   KIDOBO_REPO_SLUG   Override GitHub repo slug (default: blwarren/kidobo)
   KIDOBO_RELEASE_BASE_URL Override release asset base URL; requires --version
-  KIDOBO_INSTALL_DIR Override install path (default: /usr/local/bin)
-  KIDOBO_ROOT        Override runtime artifact root (matches `kidobo init`)
+  KIDOBO_INSTALL_DIR Override the binary directory (default /usr/local/bin)
+  KIDOBO_ROOT        Relocate runtime files and skip host scheduling changes.
+                     Uninstall still flushes the current network namespace.
 EOF
 }
 
@@ -345,25 +350,25 @@ uninstall_scoped_artifacts() (
     fi
     if ! cd -P -- "${KIDOBO_ROOT_OVERRIDE}" || ! physical_directory="$(pwd -P)" \
         || [[ "${physical_directory}" != "${KIDOBO_ROOT_OVERRIDE}" ]]; then
-        echo "uninstall aborted: alternate root could not be pinned; runtime artifacts were preserved" >&2
+        echo "uninstall aborted because the alternate root could not be pinned" >&2
         return 1
     fi
     validate_scoped_uninstall_directories || return 1
 
     local root_directory_fd
     if ! exec {root_directory_fd}< .; then
-        echo "uninstall aborted: alternate root could not be pinned; runtime artifacts were preserved" >&2
+        echo "uninstall aborted because the alternate root could not be pinned" >&2
         return 1
     fi
     local unit_directory_fd=""
     if [[ -d ./systemd/system ]]; then
         if ! cd -P -- ./systemd/system || ! physical_directory="$(pwd -P)" \
             || [[ "${physical_directory}" != "${SYSTEMD_DIR}" ]]; then
-            echo "uninstall aborted: systemd directory escaped alternate root; runtime artifacts were preserved" >&2
+            echo "uninstall aborted because the systemd directory escaped the alternate root" >&2
             return 1
         fi
         if ! exec {unit_directory_fd}< .; then
-            echo "uninstall aborted: systemd directory could not be pinned; runtime artifacts were preserved" >&2
+            echo "uninstall aborted because the systemd directory could not be pinned" >&2
             return 1
         fi
         cd -P -- "/dev/fd/${root_directory_fd}" || return 1
@@ -372,17 +377,16 @@ uninstall_scoped_artifacts() (
 
     # The child resolves relative state paths from the pinned root, even if its name is replaced.
     if ! KIDOBO_ROOT=. TARGET_PATH="${target_path}" run_config_aware_flush; then
-        echo "uninstall aborted: config-aware flush failed; runtime artifacts were preserved" >&2
         return 1
     fi
     if [[ -L "${KIDOBO_ROOT_OVERRIDE}" || ! . -ef "${KIDOBO_ROOT_OVERRIDE}" ]]; then
-        echo "uninstall aborted: alternate root changed during flush; runtime artifacts were preserved" >&2
+        echo "uninstall aborted because the alternate root changed during flush" >&2
         return 1
     fi
     validate_scoped_uninstall_directories || return 1
     if [[ -n "${unit_directory_fd}" ]]; then
         if [[ ! ./systemd/system -ef "/dev/fd/${unit_directory_fd}" ]]; then
-            echo "uninstall aborted: systemd directory changed during flush; runtime artifacts were preserved" >&2
+            echo "uninstall aborted because the systemd directory changed during flush" >&2
             return 1
         fi
         (
@@ -391,7 +395,7 @@ uninstall_scoped_artifacts() (
             remove_path ./kidobo-sync.service "systemd service"
         ) || return 1
     elif [[ -e ./systemd/system ]]; then
-        echo "uninstall aborted: systemd directory appeared during flush; runtime artifacts were preserved" >&2
+        echo "uninstall aborted because the systemd directory appeared during flush" >&2
         return 1
     fi
 
@@ -423,7 +427,8 @@ run_config_aware_flush() {
         return 0
     fi
 
-    echo "${BINARY_NAME} flush failed; no direct firewall cleanup was attempted" >&2
+    echo "Uninstall stopped because config-aware flush failed. The installer skipped removal of the binary, configuration, saved bans, and units." >&2
+    echo "Firewall rules or remote cache contents may already have changed. Review the flush output before retrying." >&2
     return 1
 }
 
@@ -522,12 +527,12 @@ restore_uninstall_timer() {
         enabled|enabled-runtime)
             if [[ "$2" == enabled-runtime ]]; then enable_args+=(--runtime); fi
             if ! run_with_optional_sudo systemctl "${enable_args[@]}" kidobo-sync.timer; then
-                echo "failed to restore previous $2 state for kidobo-sync.timer; runtime artifacts were preserved" >&2
+                echo "failed to restore previous $2 state for kidobo-sync.timer" >&2
             fi
             ;;
     esac
     if [[ "$1" == 1 ]] && ! run_with_optional_sudo systemctl start kidobo-sync.timer; then
-        echo "failed to restore previously active kidobo-sync.timer; runtime artifacts were preserved" >&2
+        echo "failed to restore previously active kidobo-sync.timer" >&2
     fi
 }
 
@@ -541,23 +546,23 @@ abort_host_uninstall() {
     # Bash can receive a signal while waiting for rm and run this trap just after unlink.
     if [[ -z "${pending_unlink}" || -e "${pending_unlink}" || -L "${pending_unlink}" ]]; then
         restore_uninstall_timer "${timer_was_active}" "${restore_enablement}"
-        echo "uninstall aborted; runtime artifacts were preserved" >&2
+        echo "uninstall stopped before removing the binary and saved settings" >&2
     else
-        echo "uninstall aborted after removing ${pending_unlink}; scheduling was left stopped" >&2
+        echo "uninstall aborted after removing ${pending_unlink}. Scheduling remains stopped." >&2
     fi
     exit "$1"
 }
 
 stop_uninstall_scheduling() {
     if [[ "$1" == 1 ]] && ! run_with_optional_sudo systemctl stop kidobo-sync.timer; then
-        echo "uninstall aborted: timer could not be stopped; runtime artifacts were preserved" >&2
+        echo "uninstall aborted because the timer could not be stopped" >&2
         return 1
     fi
     read_systemd_unit_state kidobo-sync.service || return 1
     case "${SYSTEMD_UNIT_LOAD}/${SYSTEMD_UNIT_ACTIVE}/${SYSTEMD_UNIT_JOB}" in
         loaded/inactive/0|loaded/failed/0|not-found/inactive/0) ;;
         *)
-            echo "uninstall aborted: sync service is active, has a pending job, or its state is uncertain; runtime artifacts were preserved" >&2
+            echo "uninstall aborted because the sync service is active, has a pending job, or its state is uncertain" >&2
             return 1
             ;;
     esac
@@ -599,7 +604,7 @@ uninstall_artifacts() {
         check_offline_timer_enablement "${OFFLINE_UNIT_DIRS[@]}" || return 1
     else
         if ! has_cmd systemctl || ! read_systemd_unit_state kidobo-sync.timer; then
-            echo "uninstall aborted: timer state could not be confirmed; runtime artifacts were preserved" >&2
+            echo "uninstall aborted because the timer state could not be confirmed" >&2
             return 1
         fi
         case "${SYSTEMD_UNIT_LOAD}/${SYSTEMD_UNIT_ACTIVE}/${SYSTEMD_UNIT_JOB}" in
@@ -607,7 +612,7 @@ uninstall_artifacts() {
             loaded/active/0) timer_present=1; timer_was_active=1 ;;
             loaded/inactive/0|loaded/failed/0) timer_present=1 ;;
             *)
-                echo "uninstall aborted: timer state is uncertain or has a pending job; runtime artifacts were preserved" >&2
+                echo "uninstall aborted because the timer state is uncertain or it has a pending job" >&2
                 return 1
                 ;;
         esac
@@ -616,7 +621,7 @@ uninstall_artifacts() {
             case "${timer_file_state}" in
                 enabled|enabled-runtime|disabled|static) ;;
                 *)
-                    echo "uninstall aborted: timer enablement cannot be safely restored (${timer_file_state:-unknown}); runtime artifacts were preserved" >&2
+                    echo "uninstall aborted because timer enablement cannot be safely restored (${timer_file_state:-unknown})" >&2
                     return 1
                     ;;
             esac
@@ -631,7 +636,6 @@ uninstall_artifacts() {
     if [[ "${use_systemd}" == 1 ]] && ! stop_uninstall_scheduling "${timer_present}"; then
         preparation_failed=1
     elif ! run_config_aware_flush; then
-        echo "uninstall aborted: config-aware flush failed; runtime artifacts were preserved" >&2
         preparation_failed=1
     elif [[ "${timer_file_state}" == enabled || "${timer_file_state}" == enabled-runtime ]]; then
         # disable can change enablement before returning a failure or receiving a signal.
@@ -639,7 +643,7 @@ uninstall_artifacts() {
         local -a disable_args=(disable)
         if [[ "${timer_file_state}" == enabled-runtime ]]; then disable_args+=(--runtime); fi
         if ! run_with_optional_sudo systemctl "${disable_args[@]}" kidobo-sync.timer; then
-            echo "uninstall aborted: timer could not be disabled; runtime artifacts were preserved" >&2
+            echo "flush completed, but uninstall stopped because the timer could not be disabled" >&2
             preparation_failed=1
         fi
     fi
@@ -784,7 +788,7 @@ if [[ "${INIT_AFTER_INSTALL}" -eq 1 ]]; then
     echo "running ${BINARY_NAME} init"
     init_log_path="${workdir}/init.log"
     if ! run_init_after_install "${init_log_path}"; then
-        echo "${BINARY_NAME} init failed" >&2
+        echo "${BINARY_NAME} init failed after installing the binary at ${TARGET_PATH}. Setup files may already exist." >&2
         exit 1
     fi
 fi

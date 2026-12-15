@@ -177,7 +177,7 @@ _install-cooldown:
 _install-audit:
     @cargo install --locked cargo-audit --version "${CARGO_AUDIT_VERSION:-0.22.1}"
 
-# Install cargo-llvm-cov for CI and release validation.
+# Install LLVM coverage tools for standalone checks and release validation.
 _install-coverage:
     @rustup component add llvm-tools-preview
     @cargo install --locked cargo-llvm-cov --version "${CARGO_LLVM_COV_VERSION:-0.8.4}"

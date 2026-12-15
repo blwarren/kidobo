@@ -33,6 +33,9 @@ just ci
 just release-notes-check
 ```
 
+For standalone coverage, run `just _install-coverage` to install the pinned Cargo
+tool and Rust's `llvm-tools-preview` component, then run `just coverage`.
+
 Run the fixture suite as an unprivileged user. Firewall CLI fixtures use a temporary lock directory
 and disable privilege gains before invoking fake commands. The suite also uses injected runners,
 temporary storage roots, and loopback services.

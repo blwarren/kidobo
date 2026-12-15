@@ -187,7 +187,7 @@ pub enum Command {
     },
     #[command(
         about = "Review settings and guide first-time configuration",
-        long_about = "Interactively review IPv4/IPv6, feeds, and safelists before saving. Preserve existing files, provision missing files, and run doctor. Confirm initial sync and timer activation separately.",
+        long_about = "Interactively review IPv4/IPv6, feeds, and safelists before saving. Preserve unrelated settings, provision missing files, and run doctor. Confirm initial sync and timer activation separately. Enabling the timer can trigger an immediate sync.",
         after_help = "Example: sudo kidobo setup"
     )]
     Setup,
@@ -268,8 +268,8 @@ pub enum Command {
         all: bool,
     },
     #[command(
-        about = "Create missing config/data/cache files and systemd units",
-        long_about = "Create missing config, data, cache, and systemd unit files. Preserve existing files. At default system paths, reload systemd, reset failed units, and enable and start kidobo-sync.timer.",
+        about = "Create missing files and enable scheduling at default paths",
+        long_about = "Create missing configuration and data files, cache directories, and systemd units. Preserve existing file contents. At default paths, reload systemd, reset the failed service state, and enable and start kidobo-sync.timer. Prepare feeds and exemptions first because sync can run immediately.",
         after_help = "Example: sudo kidobo init"
     )]
     Init,

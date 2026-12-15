@@ -19,7 +19,12 @@ const MAX_SETUP_DATA_BYTES: usize = 64 * 1024;
 
 pub fn run(io: &mut CliIo<'_>) -> Result<(), KidoboError> {
     if !io.interactive() {
-        io.presentation().paragraph(io.stdout, "Setup requires interactive stdin and terminal output. For automation use sudo kidobo init, sudo kidobo sources add URL, sudo kidobo allow add IP_OR_CIDR --yes, kidobo doctor, then sudo kidobo sync. At default paths init enables the sync timer immediately.")?;
+        io.presentation().paragraph(
+            io.stdout,
+            "Setup requires interactive stdin and terminal output. For automation at default paths, \
+             configure feeds and safelist entries in /etc/kidobo/config.toml before running \
+             sudo kidobo init. The timer can run sync immediately. Check the host with sudo kidobo doctor.",
+        )?;
         return Err(KidoboError::Usage {
             message:
                 "Run sudo kidobo setup in a terminal, or use the noninteractive commands above."
@@ -293,7 +298,10 @@ fn after_save(
     if alternate_root {
         io.presentation().paragraph(io.stdout, "Alternate root: systemd units were provisioned locally; the host timer was not activated.")?;
     } else {
-        io.presentation().paragraph(io.stdout, "Scheduled synchronization can apply saved settings even if the first sync was declined.")?;
+        io.presentation().paragraph(
+            io.stdout,
+            "Enabling the timer can run sync immediately, even if you declined the first sync.",
+        )?;
         if confirm(
             io,
             "Enable scheduled synchronization with kidobo-sync.timer?",
@@ -402,7 +410,10 @@ mod tests {
         let (result, events, output) = follow_up(&["n", ""], false, None);
         result.expect("all optional actions declined");
         assert_eq!(events, ["provision", "doctor"]);
-        assert!(output.contains("Scheduled synchronization can apply saved settings"));
+        let (warning, _) = output
+            .split_once("Enable scheduled synchronization")
+            .expect("separate timer confirmation");
+        assert!(warning.contains("can run sync immediately"));
         let (result, events, _) = follow_up(&["n", "yes"], false, None);
         result.expect("scheduling explicitly approved");
         assert_eq!(events, ["provision", "doctor", "timer"]);

@@ -439,8 +439,12 @@ fn terminal_uninstall_completes_real_flush_before_removing_artifacts() {
 }
 
 #[test]
-fn terminal_uninstall_preserves_artifacts_and_restores_timer_when_real_flush_fails() {
+fn terminal_uninstall_retains_saved_state_and_restores_timer_when_flush_clears_cache() {
     let fixture = DefaultUninstallFixture::new();
+    let remote_cache = fixture.root.join("cache/remote");
+    fs::create_dir(&remote_cache).expect("remote cache directory");
+    let cached_feed = remote_cache.join("cached-feed");
+    fs::write(&cached_feed, "203.0.113.7\n").expect("cached feed");
     let mut command = fixture.use_current_binary();
     command.env("KIDOBO_TEST_FAIL_CLEANUP", "iptables");
     let output = PtyCommand::spawn(command, 80, OutputDestination::Terminal)
@@ -450,6 +454,12 @@ fn terminal_uninstall_preserves_artifacts_and_restores_timer_when_real_flush_fai
     assert!(!output.stdout.contains("[y/N]"), "{output:?}");
     assert!(
         output.stderr.contains("config-aware flush failed"),
+        "{output:?}"
+    );
+    assert!(
+        output
+            .stderr
+            .contains("Firewall rules or remote cache contents may already have changed"),
         "{output:?}"
     );
     let events = fixture.events();
@@ -470,6 +480,8 @@ fn terminal_uninstall_preserves_artifacts_and_restores_timer_when_real_flush_fai
         "{events:?}"
     );
     assert!(fixture.install_dir.join("kidobo").exists());
+    assert!(remote_cache.is_dir());
+    assert!(!cached_feed.exists(), "flush should clear the remote cache");
     for artifact in [
         "config/config.toml",
         "data/blocklist.txt",

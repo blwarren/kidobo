@@ -72,6 +72,17 @@ fn noninteractive_setup_exits_with_guidance_without_creating_files() {
 
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.contains("Setup requires interactive stdin"));
+    let guidance = output
+        .stdout
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (before_init, after_init) = guidance
+        .split_once("sudo kidobo init")
+        .expect("host provisioning command");
+    assert!(before_init.contains("safelist"));
+    assert!(after_init.contains("can run sync immediately"));
+    assert!(after_init.contains("sudo kidobo doctor"));
     assert!(!fixture.root().join("config/config.toml").exists());
     assert!(!fixture.root().join("systemd/system").exists());
     assert_eq!(fixture.tool_log(), "");

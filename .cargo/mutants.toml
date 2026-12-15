@@ -1,21 +1,15 @@
-# Keep mutation testing focused on production Rust sources. The test command
-# mirrors the repository's normal all-features test gate, excluding doctests.
-# examine_globs = ["src/**/*.rs"]
+# Run library, binary and integration tests with all features, excluding doctests.
 all_features = true
 additional_cargo_test_args = ["--lib", "--bins", "--tests"]
-# cargo-mutants does not support job count in this config; `just mutants`
-# defaults CARGO_MUTANTS_JOBS to 4 for local mutation runs.
+# `just mutants` defaults CARGO_MUTANTS_JOBS to 4 for local mutation runs.
 
-# Ignore mutations that only alter diagnostics, preserve a UTF-8 boundary, or
-# create artificial non-progress. Exact firewall binary selection is directly
-# tested, but its replacement mutants hang unrelated integration tests before
-# cargo-mutants can classify them.
+# The first three patterns only affect diagnostics. Firewall binary selection
+# has a direct test, but its replacement mutants hang unrelated integration
+# tests before cargo-mutants can classify them.
 exclude_re = [
     'replace match guard .* in best_effort_destroy_set',
     'replace \|\| with && in best_effort_destroy_set',
     'replace stderr_detail -> &str with',
-    'replace > with >= in truncate_to_max_bytes',
-    'replace -= with /= in truncate_to_max_bytes',
     'replace FirewallFamily::binary .* with',
 ]
 
