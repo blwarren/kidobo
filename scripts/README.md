@@ -53,8 +53,8 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just licenses-refresh` (regenerate [third-party notices for review](../docs/development.md#dependency-licenses))
 - `just udeps` (manual dependency-usage audit, enables unstable dependency tracking only for this command)
 - `just release-notes-check` (required after repository changes and during release validation)
-- `just publish-release X.Y.Z` (complete local preparation, validation, required Incus coverage, upload, verification, and publication)
-- `just publish-release X.Y.Z --skip-e2e` (publish with the [non-E2E gates](#publication))
+- `just publish-release minor` (publish the next minor release with required Incus coverage)
+- `just publish-release patch --skip-e2e` (publish the next patch with the [non-E2E gates](#publication))
 - `just mutants`
 - `just mutants --shard 1/4`
 
@@ -191,15 +191,24 @@ statistical significance. Keep datasets and machine load comparable. Use
 
 ## Publication
 
-Authenticate GitHub CLI with `gh auth login` and ensure local `main` contains every change
-intended for the release. Run `just publish-release X.Y.Z` from a clean checkout. The publisher
-switches to local `main` and requires it to include the current `origin/main` before preparing
-the candidate. Before creating release artifacts, it reads the package version from local
-`main`. If GitHub already has published releases, the most recent one, including a prerelease,
-must match that version. Request the next patch, minor, or major version. For example, from
-`0.15.5` the choices are `0.15.6`,
-`0.16.0`, or `1.0.0`. Each can carry a prerelease suffix such as `-rc.1`. To continue a
-prerelease on the same version, advance its suffix or remove it for the stable release.
+Authenticate GitHub CLI with `gh auth login` and run the publisher from a clean checkout.
+The publisher reads the package version from local `main`, even when invoked from another
+branch. If GitHub already has published releases, the most recent one, including a prerelease,
+must match that version. The publisher switches to local `main` and requires it to include
+the current `origin/main` before preparing the candidate.
+
+| Command | Result from `0.17.2` |
+| --- | --- |
+| `just publish-release patch` | `0.17.3` |
+| `just publish-release minor` | `0.18.0` |
+| `just publish-release major` | `1.0.0` |
+
+You can also specify the next version explicitly, with or without a leading `v`, as in
+`just publish-release 0.18.0` or `just publish-release v0.18.0-rc.1`.
+Keywords increment the numeric version and drop any prerelease suffix. To advance a
+prerelease or publish its stable version, specify the full version explicitly.
+Append `--skip-e2e` to either form to skip E2E validation.
+
 The publisher requires the pinned deny and audit tools. Code coverage is advisory in both
 release modes. If coverage tool installation fails, the publisher warns and skips measurement.
 If measurement fails or misses a 90% threshold, it warns and continues.

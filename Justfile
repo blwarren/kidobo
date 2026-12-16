@@ -142,7 +142,7 @@ _release-rustdoc-without-e2e:
 mutants *args:
     @env CARGO_MUTANTS_JOBS="${CARGO_MUTANTS_JOBS:-4}" cargo mutants -vV {{ args }}
 
-# Prepare, validate, package, and publish a release locally.
+# Validate and publish the next major, minor, or patch release or an explicit version.
 [positional-arguments]
 publish-release version *args:
     @./scripts/publish-release.sh "$@"

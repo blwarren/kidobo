@@ -364,12 +364,18 @@ fn publisher_requires_exactly_one_version() {
 
 #[test]
 fn publisher_rejects_invalid_version_before_repository_changes() {
-    let output = Command::new(publisher_path())
-        .arg("release-0.11.0")
-        .output()
-        .expect("run publisher with invalid version");
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("expected X.Y.Z or vX.Y.Z"));
+    for invalid in ["release-0.11.0", "minro", "vminor"] {
+        let output = Command::new(publisher_path())
+            .arg(invalid)
+            .output()
+            .expect("run publisher with invalid version");
+        assert_eq!(output.status.code(), Some(2), "{invalid}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("major, minor, patch, X.Y.Z, or vX.Y.Z"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -413,6 +419,31 @@ fn publisher_accepts_patch_minor_major_and_prerelease_successors() {
     let output = fixture.run_publisher_for("0.16.0-rc.9", "y\n");
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("prerelease order"));
+}
+
+#[test]
+fn publisher_resolves_version_increments_from_local_main() {
+    for (current, increment, expected) in [
+        ("0.15.5", "patch", "0.15.6"),
+        ("0.15.5", "minor", "0.16.0"),
+        ("0.15.5", "major", "1.0.0"),
+        ("1.9.3-rc.2", "patch", "1.9.4"),
+    ] {
+        let fixture = ReleaseFixture::with_version(current);
+        let mut command = fixture.publisher_command_for(increment);
+        command.env("KIDOBO_TEST_BINARY_VERSION", expected);
+
+        let output = run_with_confirmation(&mut command, "y\n");
+
+        assert_success(&output, &format!("publish {increment} after {current}"));
+        assert!(fixture.remote_tag_exists(&format!("v{expected}")));
+        let manifest =
+            read_to_string_with_limit(&fixture.repo.join("Cargo.toml"), FIXTURE_LOG_READ_LIMIT);
+        assert!(
+            manifest.contains(&format!("version = \"{expected}\"")),
+            "{manifest}"
+        );
+    }
 }
 
 #[test]

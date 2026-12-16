@@ -3,8 +3,9 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: just publish-release [v]X.Y.Z [--skip-e2e]
+Usage: just publish-release <major|minor|patch|[v]X.Y.Z> [--skip-e2e]
 
+Increments the selected component of local main's version or uses an explicit version.
 Prepares and validates a release in a temporary worktree, asks for confirmation,
 then atomically pushes the release commit and tag, uploads locally built assets
 with GitHub CLI, verifies the uploaded archive, and publishes the GitHub release.
@@ -43,13 +44,11 @@ done
 component='(0|[1-9][0-9]*)'
 prerelease_id='(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)'
 version_pattern="${component}[.]${component}[.]${component}(-${prerelease_id}([.]${prerelease_id})*)?"
-if [[ ! "${requested_version}" =~ ^v?${version_pattern}$ ]]; then
-    echo "invalid release version: ${requested_version} (expected X.Y.Z or vX.Y.Z)" >&2
+if [[ ! "${requested_version}" =~ ^(major|minor|patch|v?${version_pattern})$ ]]; then
+    echo "invalid release version: ${requested_version} (expected major, minor, patch, X.Y.Z, or vX.Y.Z)" >&2
     exit 2
 fi
 
-release_tag="v${requested_version#v}"
-release_version="${release_tag#v}"
 matrix_result="not run"
 if [[ "${skip_e2e}" == true ]]; then
     matrix_result="SKIPPED (--skip-e2e)"
@@ -104,26 +103,6 @@ github_repo="$(gh repo view --json nameWithOwner --jq '.nameWithOwner')"
 if [[ "${github_repo,,}" != "${origin_repo,,}" ]]; then
     echo "GitHub CLI repository (${github_repo}) does not match origin (${origin_repo})" >&2
     exit 1
-fi
-
-original_branch="$(git branch --show-current)"
-original_head="$(git rev-parse HEAD)"
-switched_to_main=false
-temporary_root=""
-release_worktree=""
-artifact_root="${repo_root}/target/release-artifacts/${release_tag}"
-archive_root="kidobo-${release_tag}-linux-x86_64"
-archive_name="${archive_root}.tar.gz"
-archive_path="${artifact_root}/${archive_name}"
-checksums_path="${artifact_root}/SHA256SUMS"
-release_notes_copy="${artifact_root}/release-notes.md"
-artifacts_created=false
-tag_object=""
-push_state=unattempted
-release_published=false
-is_prerelease=false
-if [[ ! "${release_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    is_prerelease=true
 fi
 
 # The operator's shell expands the printed commands during recovery.
@@ -191,7 +170,6 @@ cleanup() {
     fi
     exit "${status}"
 }
-trap cleanup EXIT
 
 worktree_status="$(git status --porcelain)"
 if [[ -n "${worktree_status}" ]]; then
@@ -237,11 +215,18 @@ later_prerelease() {
 }
 
 current_core=${current_version%%-*}
-requested_core=${release_version%%-*}
 IFS=. read -r major minor patch <<< "${current_core}"
 next_patch="${major}.${minor}.$((patch + 1))"
 next_minor="${major}.$((minor + 1)).0"
 next_major="$((major + 1)).0.0"
+case "${requested_version}" in
+    major) release_version="${next_major}" ;;
+    minor) release_version="${next_minor}" ;;
+    patch) release_version="${next_patch}" ;;
+    *) release_version="${requested_version#v}" ;;
+esac
+release_tag="v${release_version}"
+requested_core=${release_version%%-*}
 if [[ "${requested_core}" == "${current_core}" && "${current_version}" == *-* ]]; then
     if [[ "${release_version}" == *-* ]] && ! later_prerelease "${current_version#*-}" "${release_version#*-}"; then
         echo "v${release_version} must follow v${current_version} in prerelease order" >&2
@@ -251,6 +236,27 @@ elif [[ "${requested_core}" != "${next_patch}" && "${requested_core}" != "${next
     echo "invalid release step from v${current_version} to ${release_tag}; expected ${next_patch}, ${next_minor}, or ${next_major} (optionally with a prerelease suffix)" >&2
     exit 1
 fi
+
+original_branch="$(git branch --show-current)"
+original_head="$(git rev-parse HEAD)"
+switched_to_main=false
+temporary_root=""
+release_worktree=""
+artifact_root="${repo_root}/target/release-artifacts/${release_tag}"
+archive_root="kidobo-${release_tag}-linux-x86_64"
+archive_name="${archive_root}.tar.gz"
+archive_path="${artifact_root}/${archive_name}"
+checksums_path="${artifact_root}/SHA256SUMS"
+release_notes_copy="${artifact_root}/release-notes.md"
+artifacts_created=false
+tag_object=""
+push_state=unattempted
+release_published=false
+is_prerelease=false
+if [[ "${release_version}" == *-* ]]; then
+    is_prerelease=true
+fi
+trap cleanup EXIT
 
 mkdir -p -- "${artifact_root%/*}"
 if ! mkdir -- "${artifact_root}"; then
