@@ -230,7 +230,10 @@ fn write_encoded_field(
 }
 
 /// Encodes control characters exactly as the compatibility-sensitive lookup TSV boundary does.
-pub fn escape(value: &str) -> String {
+pub fn escape(value: &str) -> std::borrow::Cow<'_, str> {
+    if !value.chars().any(|c| c == '\\' || c.is_control()) {
+        return std::borrow::Cow::Borrowed(value);
+    }
     let mut encoded = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
@@ -249,7 +252,7 @@ pub fn escape(value: &str) -> String {
             character => encoded.push(character),
         }
     }
-    encoded
+    std::borrow::Cow::Owned(encoded)
 }
 
 /// Escapes text once and wraps it without splitting Unicode grapheme clusters.
@@ -258,7 +261,7 @@ pub fn wrap(value: &str, width: usize) -> Vec<String> {
 }
 
 fn encode_human(value: &str) -> String {
-    escape(&redact_urls(value))
+    escape(&redact_urls(value)).into_owned()
 }
 
 fn wrap_encoded(value: &str, width: usize) -> Vec<String> {

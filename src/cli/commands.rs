@@ -198,17 +198,22 @@ impl LookupRenderer<'_> {
             }
             LookupFormat::Tsv => {
                 let target = escape(target);
-                for source in matches {
-                    writeln!(
-                        self.output,
-                        "{}\t{}\t{}",
-                        target,
-                        escape(&redact_urls(&source.source_label)),
-                        escape(&source.source_line)
-                    )?;
+                // Matches are sorted by raw source label. Redact once per group,
+                // then escape only the fields which need encoding.
+                for group in matches.chunk_by(|a, b| a.source_label == b.source_label) {
+                    let Some(first) = group.first() else { continue };
+                    let redacted = redact_urls(&first.source_label);
+                    let label = escape(&redacted);
+                    for source in group {
+                        writeln!(
+                            self.output,
+                            "{target}\t{label}\t{}",
+                            escape(&source.source_line)
+                        )?;
+                    }
                 }
                 if matches.is_empty() {
-                    self.unmatched_targets.push(target);
+                    self.unmatched_targets.push(target.into_owned());
                 }
             }
         }
@@ -316,6 +321,38 @@ mod tests {
                 other => panic!("unexpected error: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn tsv_groups_preserve_redaction_and_label_boundaries() {
+        let entry = |label: &str, line: &str| kidobo_app::lookup::LookupSourceEntry {
+            source_label: label.into(),
+            source_line: line.into(),
+            cidr: kidobo_core::network::parse_ip_cidr_token("203.0.113.7").expect("cidr"),
+        };
+        let label = "https://user:private@example.org/list?token=secret";
+        let first = entry(label, "first");
+        let second = entry(label, "second\tline");
+        let other = entry("local\nfile", "last");
+        let mut output = Vec::new();
+        let mut renderer = super::LookupRenderer {
+            format: super::LookupFormat::Tsv,
+            view: crate::cli::presentation::Presentation::new(120, false),
+            unmatched_targets: Vec::new(),
+            output: &mut output,
+        };
+        renderer
+            .emit("target", &[&first, &second, &other], None)
+            .expect("output");
+        let output = String::from_utf8(output).expect("UTF-8");
+        let redacted = super::redact_urls(label);
+        assert!(!output.contains("private") && !output.contains("secret"));
+        assert_eq!(
+            output,
+            format!(
+                "target\t{redacted}\tfirst\ntarget\t{redacted}\tsecond\\tline\ntarget\tlocal\\nfile\tlast\n"
+            )
+        );
     }
 
     #[test]
