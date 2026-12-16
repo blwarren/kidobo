@@ -57,6 +57,36 @@ impl FlushOutcome {
     }
 }
 
+/// Whether to preserve discovered identities for a locked full flush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupMode {
+    /// Inspect prerequisites without writing a receipt.
+    Preflight,
+    /// Record discovered wiring before removing anything under the firewall lock.
+    Execute,
+}
+
+/// Identity to verify against the kernel before destroying one managed ipset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupSet {
+    /// Name used when the set was created or referenced.
+    pub set_name: String,
+    /// Expected kernel set type.
+    pub set_type: String,
+    /// Address family of the original set.
+    pub family: kidobo_core::AddressFamily,
+}
+
+impl From<&ManagedSetSpec> for CleanupSet {
+    fn from(spec: &ManagedSetSpec) -> Self {
+        Self {
+            set_name: spec.set_name.clone(),
+            set_type: spec.set_type.clone(),
+            family: spec.family,
+        }
+    }
+}
+
 /// Adapter boundary for Kidobo-owned firewall, ipset, and cache cleanup.
 pub trait FlushBackend {
     /// Verifies that the tools required for full cleanup can run before removing managed state.
@@ -64,9 +94,10 @@ pub trait FlushBackend {
     /// # Errors
     ///
     /// Returns a diagnostic naming the unavailable tool.
-    fn check_cleanup_tools(&self, backend: FirewallBackend) -> Result<(), String>;
+    fn prepare_cleanup(&self, backend: FirewallBackend, mode: CleanupMode) -> Result<(), String>;
 
-    /// Removes managed firewall wiring for one address family.
+    /// Removes managed wiring for one family and returns the identities to verify before set removal.
+    /// An interrupted migration may own different sets from the current configuration.
     ///
     /// # Errors
     ///
@@ -75,25 +106,22 @@ pub trait FlushBackend {
         &self,
         backend: FirewallBackend,
         family: FirewallFamily,
-    ) -> Result<(), String>;
+        configured_set: Option<&ManagedSetSpec>,
+    ) -> Result<Vec<CleanupSet>, String>;
 
     /// Destroys one managed ipset.
     ///
     /// # Errors
     ///
     /// Returns a diagnostic when the set cannot be removed or confirmed absent.
-    fn destroy_ipset(&self, spec: &ManagedSetSpec) -> Result<(), String>;
+    fn destroy_ipset(&self, spec: &CleanupSet) -> Result<(), String>;
 
-    /// Removes verified artifacts from an incomplete or pending backend switch.
+    /// Clears the receipt once all wiring and set cleanup succeeded.
     ///
     /// # Errors
     ///
-    /// Returns a diagnostic when previous enforcement cannot be removed or confirmed absent.
-    fn cleanup_backend_residue(
-        &self,
-        backend: FirewallBackend,
-        selected_complete: bool,
-    ) -> Result<(), String>;
+    /// Returns a diagnostic if the receipt cannot be removed.
+    fn finish_cleanup(&self) -> Result<(), String>;
 
     /// Clears cached remote source data.
     ///
@@ -136,7 +164,7 @@ pub fn preflight(
     dependencies.cancellation.check()?;
     let checked = dependencies
         .backend
-        .check_cleanup_tools(config.firewall.backend);
+        .prepare_cleanup(config.firewall.backend, CleanupMode::Preflight);
     dependencies.cancellation.check()?;
     checked.map_err(|details| AppError::FlushIncomplete {
         failures: 1,
@@ -184,7 +212,10 @@ pub fn execute(
     let mut outcome = FlushOutcome::default();
     let plan = EnforcementPlan::from_config(&config);
     let backend = plan.backend;
-    if let Err(reason) = dependencies.backend.check_cleanup_tools(backend) {
+    if let Err(reason) = dependencies
+        .backend
+        .prepare_cleanup(backend, CleanupMode::Execute)
+    {
         outcome.failed.push(CleanupFailure {
             operation: "cleanup prerequisites".to_string(),
             reason,
@@ -193,45 +224,45 @@ pub fn execute(
     }
     dependencies.cancellation.check()?;
     // Once cleanup starts, continue independent steps even if cancellation arrives.
-    let ipv4_clean = attempt(
-        &mut outcome,
-        "IPv4 firewall",
-        dependencies
+    let mut sets = Vec::new();
+    for (family, label, spec) in [
+        (FirewallFamily::Ipv4, "IPv4 firewall", &plan.ipv4),
+        (FirewallFamily::Ipv6, "IPv6 firewall", &plan.ipv6),
+    ] {
+        // With IPv6 disabled its derived name can be too long or equal to IPv4's.
+        let configured_set = (backend == FirewallBackend::Iptables
+            && (family == FirewallFamily::Ipv4
+                || (spec.set_name != plan.ipv4.set_name
+                    && spec.set_name.len() <= IPSET_NAME_MAX_LEN)))
+            .then_some(spec);
+        match dependencies
             .backend
-            .cleanup_firewall(backend, FirewallFamily::Ipv4),
-    );
-    let ipv6_clean = attempt(
-        &mut outcome,
-        "IPv6 firewall",
-        dependencies
-            .backend
-            .cleanup_firewall(backend, FirewallFamily::Ipv6),
-    );
-    if backend == FirewallBackend::Iptables && ipv4_clean {
+            .cleanup_firewall(backend, family, configured_set)
+        {
+            Ok(family_sets) => {
+                outcome.completed.push(label.to_owned());
+                sets.extend(family_sets);
+            }
+            Err(reason) => outcome.failed.push(CleanupFailure {
+                operation: label.to_owned(),
+                reason,
+            }),
+        }
+    }
+    // A recorded set may still be referenced through another iptables variant.
+    // Finish every wiring attempt before destroying any set.
+    for set in sets {
         attempt(
             &mut outcome,
-            format!("ipset `{}`", plan.ipv4.set_name),
-            dependencies.backend.destroy_ipset(&plan.ipv4),
+            format!("ipset `{}`", set.set_name),
+            dependencies.backend.destroy_ipset(&set),
         );
     }
-    // Disabled IPv6 permits an overlong derived name, which cannot exist in ipset.
-    if backend == FirewallBackend::Iptables
-        && ipv6_clean
-        && plan.ipv6.set_name != plan.ipv4.set_name
-        && (plan.enable_ipv6 || plan.ipv6.set_name.len() <= IPSET_NAME_MAX_LEN)
-    {
-        attempt(
-            &mut outcome,
-            format!("ipset `{}`", plan.ipv6.set_name),
-            dependencies.backend.destroy_ipset(&plan.ipv6),
-        );
-    }
-    if let Err(reason) = dependencies
-        .backend
-        .cleanup_backend_residue(backend, ipv4_clean && ipv6_clean)
+    if outcome.failed.is_empty()
+        && let Err(reason) = dependencies.backend.finish_cleanup()
     {
         outcome.failed.push(CleanupFailure {
-            operation: "previous firewall backend".to_string(),
+            operation: "firewall backend receipt".to_owned(),
             reason,
         });
     }
@@ -252,21 +283,11 @@ pub fn execute(
     Ok(outcome)
 }
 
-fn attempt(
-    outcome: &mut FlushOutcome,
-    operation: impl Into<String>,
-    result: Result<(), String>,
-) -> bool {
+fn attempt(outcome: &mut FlushOutcome, operation: impl Into<String>, result: Result<(), String>) {
     let operation = operation.into();
     match result {
-        Ok(()) => {
-            outcome.completed.push(operation);
-            true
-        }
-        Err(reason) => {
-            outcome.failed.push(CleanupFailure { operation, reason });
-            false
-        }
+        Ok(()) => outcome.completed.push(operation),
+        Err(reason) => outcome.failed.push(CleanupFailure { operation, reason }),
     }
 }
 
@@ -278,8 +299,8 @@ mod tests {
     use kidobo_core::config::{Config, FirewallBackend};
 
     use super::{
-        FirewallFamily, FlushBackend, FlushDependencies, FlushOutcome, FlushRequest, execute,
-        preflight,
+        CleanupSet, FirewallFamily, FlushBackend, FlushDependencies, FlushOutcome, FlushRequest,
+        ManagedSetSpec, execute, preflight,
     };
     use crate::AppError;
     use crate::paths::{ConfigRequirement, PathResolutionInput, ResolvedPaths};
@@ -367,7 +388,11 @@ mod tests {
     }
 
     impl FlushBackend for Backend {
-        fn check_cleanup_tools(&self, backend: FirewallBackend) -> Result<(), String> {
+        fn prepare_cleanup(
+            &self,
+            backend: FirewallBackend,
+            _: super::CleanupMode,
+        ) -> Result<(), String> {
             match backend {
                 FirewallBackend::Iptables => Ok(()),
                 FirewallBackend::Nftables => self.run("nft prerequisites"),
@@ -378,27 +403,22 @@ mod tests {
             &self,
             backend: FirewallBackend,
             family: FirewallFamily,
-        ) -> Result<(), String> {
+            configured_set: Option<&ManagedSetSpec>,
+        ) -> Result<Vec<CleanupSet>, String> {
             let event = match backend {
                 FirewallBackend::Iptables => format!("firewall:{family:?}"),
                 FirewallBackend::Nftables => format!("nft:{family:?}"),
             };
-            self.run(&event)
+            self.run(&event)?;
+            Ok(configured_set.into_iter().map(CleanupSet::from).collect())
         }
 
-        fn destroy_ipset(&self, spec: &crate::sync::ManagedSetSpec) -> Result<(), String> {
+        fn destroy_ipset(&self, spec: &CleanupSet) -> Result<(), String> {
             self.run(&format!("ipset:{}", spec.set_name))
         }
 
-        fn cleanup_backend_residue(
-            &self,
-            backend: FirewallBackend,
-            complete: bool,
-        ) -> Result<(), String> {
-            match backend {
-                FirewallBackend::Iptables => Ok(()),
-                FirewallBackend::Nftables => self.run(&format!("migration:{complete}")),
-            }
+        fn finish_cleanup(&self) -> Result<(), String> {
+            self.run("finish")
         }
 
         fn clear_remote_cache(&self, _path: &Path) -> std::io::Result<()> {
@@ -434,11 +454,12 @@ mod tests {
         }
     }
 
-    const CLEANUP_EVENTS: [&str; 5] = [
+    const CLEANUP_EVENTS: [&str; 6] = [
         "firewall:Ipv4",
         "firewall:Ipv6",
         "ipset:kidobo",
         "ipset:kidobo-v6",
+        "finish",
         "cache",
     ];
 
@@ -496,6 +517,7 @@ mod tests {
                 events.push(format!("ipset:{name}"));
                 completed.push(format!("ipset `{name}`"));
             }
+            events.push("finish".to_string());
             events.push("cache".to_string());
             completed.push("remote cache".to_string());
             assert_eq!(*backend.events.lock().expect("events"), events);
@@ -714,13 +736,7 @@ mod tests {
         assert_eq!(outcome.failure_details(), "nft:Ipv4 failed");
         assert_eq!(
             *backend.events.lock().expect("events"),
-            [
-                "nft prerequisites",
-                "nft:Ipv4",
-                "nft:Ipv6",
-                "migration:false",
-                "cache"
-            ]
+            ["nft prerequisites", "nft:Ipv4", "nft:Ipv6", "cache"]
         );
     }
 }

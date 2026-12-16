@@ -3,15 +3,16 @@
 use std::fs;
 use std::path::Path;
 
-use kidobo_app::flush::{FirewallFamily as AppFirewallFamily, FlushBackend};
+use kidobo_app::flush::{
+    CleanupMode, CleanupSet, FirewallFamily as AppFirewallFamily, FlushBackend,
+};
 use kidobo_app::paths::PathResolutionInput;
 use kidobo_app::sync::ManagedSetSpec;
-use kidobo_core::AddressFamily;
 use kidobo_core::config::FirewallBackend;
 
 use crate::command_runner::{SudoCommandRunner, SystemCommandExecutor};
 use crate::ipset::{IpsetCommandRunner, destroy_managed_ipset};
-use crate::iptables::{FirewallCommandRunner, FirewallFamily, cleanup_firewall_wiring};
+use crate::iptables::FirewallCommandRunner;
 
 /// Flush backend using injected firewall and ipset command runners.
 #[derive(Debug)]
@@ -51,7 +52,7 @@ impl<R> FlushBackend for CommandFlushBackend<R>
 where
     R: FirewallCommandRunner + IpsetCommandRunner,
 {
-    fn check_cleanup_tools(&self, backend: FirewallBackend) -> Result<(), String> {
+    fn prepare_cleanup(&self, backend: FirewallBackend, mode: CleanupMode) -> Result<(), String> {
         let tools: &[&str] = match backend {
             FirewallBackend::Iptables => &["ipset", "iptables", "ip6tables"],
             FirewallBackend::Nftables => &["nft"],
@@ -72,7 +73,7 @@ where
             }
         }
         if let Some(input) = &self.input {
-            crate::firewall_migration::check_cleanup(&self.runner, input, backend)?;
+            crate::firewall_migration::prepare_flush(&self.runner, input, backend, mode)?;
         }
         Ok(())
     }
@@ -81,41 +82,25 @@ where
         &self,
         backend: FirewallBackend,
         family: AppFirewallFamily,
-    ) -> Result<(), String> {
-        if backend == FirewallBackend::Nftables {
-            let family = match family {
-                AppFirewallFamily::Ipv4 => AddressFamily::Ipv4,
-                AppFirewallFamily::Ipv6 => AddressFamily::Ipv6,
-            };
-            return crate::nftables::remove(
-                |args| IpsetCommandRunner::run_os(&self.runner, "nft", args),
-                family,
-            )
-            .map_err(|error| format!("native firewall cleanup failed for {family:?}: {error}"));
-        }
-        let family = match family {
-            AppFirewallFamily::Ipv4 => FirewallFamily::Ipv4,
-            AppFirewallFamily::Ipv6 => FirewallFamily::Ipv6,
-        };
-        cleanup_firewall_wiring(&self.runner, family)
-            .map_err(|error| format!("firewall cleanup failed for {family:?}: {error}"))
+        configured_set: Option<&ManagedSetSpec>,
+    ) -> Result<Vec<CleanupSet>, String> {
+        crate::firewall_migration::flush_family(
+            &self.runner,
+            self.input.as_ref(),
+            backend,
+            family == AppFirewallFamily::Ipv6,
+            configured_set,
+        )
     }
 
-    fn cleanup_backend_residue(
-        &self,
-        backend: FirewallBackend,
-        selected_complete: bool,
-    ) -> Result<(), String> {
+    fn finish_cleanup(&self) -> Result<(), String> {
         if let Some(input) = &self.input {
-            crate::firewall_migration::cleanup_residue(&self.runner, input, backend)?;
-            if selected_complete {
-                crate::firewall_migration::clear_after_flush(input)?;
-            }
+            crate::firewall_migration::clear_after_flush(input)?;
         }
         Ok(())
     }
 
-    fn destroy_ipset(&self, spec: &ManagedSetSpec) -> Result<(), String> {
+    fn destroy_ipset(&self, spec: &CleanupSet) -> Result<(), String> {
         destroy_managed_ipset(&self.runner, &spec.set_name, &spec.set_type, spec.family)
     }
 
@@ -225,10 +210,10 @@ mod tests {
         })
     }
 
-    fn spec() -> super::ManagedSetSpec {
+    fn spec() -> super::CleanupSet {
         let config = kidobo_core::config::Config::from_toml_str("[ipset]\nset_name = 'kidobo'")
             .expect("config");
-        kidobo_app::sync::EnforcementPlan::from_config(&config).ipv4
+        super::CleanupSet::from(&kidobo_app::sync::EnforcementPlan::from_config(&config).ipv4)
     }
 
     fn assert_destroy_call(backend: &CommandFlushBackend<Runner>, set_name: &str) {

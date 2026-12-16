@@ -316,28 +316,47 @@ pub fn create_ipset(
     runner: &dyn IpsetCommandRunner,
     spec: &IpsetSetSpec,
 ) -> Result<(), IpsetError> {
+    create_set(runner, spec, true)
+}
+
+/// Only a successful exclusive create establishes ownership during a switch.
+pub(crate) fn create_missing_for_switch(
+    runner: &dyn IpsetCommandRunner,
+    spec: &IpsetSetSpec,
+) -> Result<bool, IpsetError> {
+    if compatible_set_exists(runner, &spec.set_name, &spec.set_type, spec.family)? {
+        return Ok(false);
+    }
+    create_set(runner, spec, false)?;
+    Ok(true)
+}
+
+fn create_set(
+    runner: &dyn IpsetCommandRunner,
+    spec: &IpsetSetSpec,
+    allow_existing: bool,
+) -> Result<(), IpsetError> {
     let hashsize = spec.hashsize.to_string();
     let maxelem = spec.maxelem.to_string();
     let timeout = spec.timeout.to_string();
 
-    run_checked(
-        runner,
-        "ipset",
-        &[
-            "create",
-            &spec.set_name,
-            &spec.set_type,
-            "family",
-            spec.family.as_str(),
-            "hashsize",
-            &hashsize,
-            "maxelem",
-            &maxelem,
-            "timeout",
-            &timeout,
-            "-exist",
-        ],
-    )?;
+    let mut args = vec![
+        "create",
+        spec.set_name.as_str(),
+        &spec.set_type,
+        "family",
+        spec.family.as_str(),
+        "hashsize",
+        &hashsize,
+        "maxelem",
+        &maxelem,
+        "timeout",
+        &timeout,
+    ];
+    if allow_existing {
+        args.push("-exist");
+    }
+    run_checked(runner, "ipset", &args)?;
 
     Ok(())
 }

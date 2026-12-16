@@ -400,9 +400,7 @@ impl<E: CommandExecutor> SystemLiveProbe<E> {
             return Ok(true);
         }
         let ipv6 = family == AddressFamily::Ipv6;
-        if crate::firewall_migration::native_active(input)?
-            || !crate::firewall_migration::legacy_filter_present(input, ipv6)?
-        {
+        if !crate::firewall_migration::legacy_filter_present(input, ipv6)? {
             return Ok(false);
         }
         let program = if ipv6 {

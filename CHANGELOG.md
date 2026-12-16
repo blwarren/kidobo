@@ -15,6 +15,20 @@
   record their source and retrieval time. `doctor` reports today's and the
   last 30 days' resolver usage.
 
+### Fixed
+
+- Native sync and full flush now detect restored iptables rules after a
+  completed switch. Keep the required iptables tools available on hosts
+  with legacy filter tables or Kidobo compatibility chains.
+- Interrupted firewall switches retain set names and iptables variants for
+  cleanup. Finish pending switches with the current binary before downgrading.
+- Retrying an ASN unban confirms temporary state was saved before deleting
+  caches or applying changes.
+- Remote feeds and GitHub safelists remain readable offline when large HTTP
+  validators would exceed the cache metadata limit.
+- Sync and preview report worker startup failures without panicking.
+- Resolver usage counts only bgpq4 processes that started.
+
 ## [0.17.2] - 2026-12-15
 
 ### Changed

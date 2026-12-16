@@ -11,7 +11,8 @@ use thiserror::Error;
 
 use crate::cache_generation::{
     GenerationCandidate, GenerationFile, GenerationFileLimit, StagedGeneration,
-    generation_candidates, prepare_online_generations, read_verified_generation, stage_generation,
+    generation_candidates, prepare_online_generations, read_verified_generation,
+    serialize_metadata, stage_generation,
 };
 use crate::cached_fetch::{cache_hash_matches, parse_json_lossy, read_optional_json_lossy};
 use crate::hash::sha256_hex;
@@ -448,7 +449,7 @@ fn handle_network_response(
     else {
         return Ok(prepared_fallback(cached_networks, cached_meta));
     };
-    let metadata = RemoteCacheMetadata {
+    let mut metadata = RemoteCacheMetadata {
         url: url.to_string(),
         validator_scope: response.validator_scope,
         etag: response.etag,
@@ -462,7 +463,7 @@ fn handle_network_response(
         url,
         &normalized,
         &response.body,
-        &metadata,
+        &mut metadata,
         previous_generation,
         max_iplist_bytes,
     ) {
@@ -552,48 +553,42 @@ fn stage_cache(
     url: &str,
     iplist: &str,
     raw: &[u8],
-    meta: &RemoteCacheMetadata,
+    meta: &mut RemoteCacheMetadata,
     previous_generation: Option<&str>,
     max_iplist_bytes: usize,
 ) -> Result<StagedGeneration, HttpCacheError> {
     let store = remote_generation_store(cache_dir, url);
+    let write_error = |err: std::io::Error| HttpCacheError::WriteMetadata {
+        path: store.join("current.json"),
+        source: Box::new(err),
+    };
+    let max_iplist_bytes = max_iplist_bytes.min(MAX_IPLIST_READ_BYTES);
     ensure_normalized_size(iplist.len(), max_iplist_bytes).map_err(|error| {
-        HttpCacheError::WriteMetadata {
-            path: store.join("current.json"),
-            source: Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                error.to_string(),
-            )),
-        }
+        write_error(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            error.to_string(),
+        ))
     })?;
-    let metadata =
-        serde_json::to_vec_pretty(meta).map_err(|err| HttpCacheError::WriteMetadata {
-            path: store.join("current.json"),
-            source: Box::new(err),
-        })?;
+    let metadata = serialize_metadata(meta, MAX_METADATA_READ_BYTES, |meta| {
+        meta.validator_scope = None;
+        meta.etag = None;
+        meta.last_modified = None;
+    })
+    .map_err(|err| write_error(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))?;
     stage_generation(
         &store,
         cache_dir,
         &[
-            GenerationFile {
-                name: GENERATION_RAW_FILE,
-                contents: raw,
-            },
-            GenerationFile {
-                name: GENERATION_IPLIST_FILE,
-                contents: iplist.as_bytes(),
-            },
-            GenerationFile {
-                name: GENERATION_METADATA_FILE,
-                contents: &metadata,
-            },
+            GenerationFile::bounded(GENERATION_RAW_FILE, raw, MAX_HTTP_BODY_BYTES)
+                .map_err(write_error)?,
+            GenerationFile::bounded(GENERATION_IPLIST_FILE, iplist.as_bytes(), max_iplist_bytes)
+                .map_err(write_error)?,
+            GenerationFile::bounded(GENERATION_METADATA_FILE, &metadata, MAX_METADATA_READ_BYTES)
+                .map_err(write_error)?,
         ],
         previous_generation,
     )
-    .map_err(|err| HttpCacheError::WriteMetadata {
-        path: store.join("current.json"),
-        source: Box::new(err),
-    })
+    .map_err(write_error)
 }
 
 fn cached_for_refresh(cached: Result<LoadedRemoteCache, HttpCacheError>) -> LoadedRemoteCache {
@@ -1046,6 +1041,150 @@ mod tests {
     const TEST_IPLIST_LIMIT: usize = 148;
 
     #[test]
+    fn unsalvageable_metadata_preserves_selected_generations_and_requires_fallback() {
+        let env = BTreeMap::new();
+        let body = b"192.0.2.0/24";
+        let meta = RemoteCacheMetadata {
+            url: "https://example.test/".into(),
+            validator_scope: None,
+            etag: None,
+            last_modified: None,
+            sha256_raw: sha256_hex(body),
+            sha256_iplist: sha256_hex(body),
+        };
+        let limit = super::MAX_METADATA_READ_BYTES;
+        let url = format!(
+            "{}{}",
+            meta.url,
+            "x".repeat(limit - serde_json::to_vec(&meta).expect("compact metadata").len())
+        );
+        let temp = TempDir::new().expect("cache");
+        let client = || MockHttpClient::new(vec![Ok(network_response_for_test(body))]);
+        let rejected =
+            fetch_iplist_with_cache(&client(), &url, temp.path(), &env).expect_err("no fallback");
+        assert!(matches!(
+            rejected,
+            super::HttpCacheError::WriteMetadata { .. }
+        ));
+        let store = remote_generation_store(temp.path(), &url);
+        assert!(!store.exists());
+
+        // Existing files at the reader limit can fit with compact serialization.
+        let mut previous = None;
+        for old in [b"198.51.100.0/24".as_slice(), b"203.0.113.0/24"] {
+            let metadata = serde_json::to_vec(&RemoteCacheMetadata {
+                url: url.clone(),
+                sha256_raw: sha256_hex(old),
+                sha256_iplist: sha256_hex(old),
+                ..meta.clone()
+            })
+            .expect("compact metadata");
+            assert_eq!(metadata.len(), limit);
+            previous = Some(
+                commit_generation(
+                    &store,
+                    &[
+                        GenerationFile {
+                            name: super::GENERATION_RAW_FILE,
+                            contents: old,
+                        },
+                        GenerationFile {
+                            name: super::GENERATION_IPLIST_FILE,
+                            contents: old,
+                        },
+                        GenerationFile {
+                            name: super::GENERATION_METADATA_FILE,
+                            contents: &metadata,
+                        },
+                    ],
+                    previous.as_deref(),
+                )
+                .expect("selected generation"),
+            );
+        }
+        let before = snapshot(temp.path());
+        let fallback =
+            fetch_iplist_with_cache(&client(), &url, temp.path(), &env).expect("usable fallback");
+        assert_eq!(fallback.source, CacheSource::FallbackCache);
+        assert_eq!(fallback.networks[0].to_string(), "203.0.113.0/24");
+        assert!(snapshot(temp.path()) == before, "cache generations changed");
+    }
+
+    #[test]
+    fn metadata_budget_keeps_exact_limit_and_sheds_oversized_validators() {
+        let env = BTreeMap::new();
+        let url = "https://example.test/feed";
+        let body = b"192.0.2.0/24";
+        for oversized in [false, true] {
+            let temp = TempDir::new().expect("cache");
+            let mut response = network_response_for_test(body);
+            response.validator_scope = Some("resource-scope".into());
+            response.last_modified = Some("Mon, 01 Jan 2024 00:00:00 GMT".into());
+            let mut metadata = RemoteCacheMetadata {
+                url: url.into(),
+                validator_scope: response.validator_scope.clone(),
+                etag: Some(String::new()),
+                last_modified: response.last_modified.clone(),
+                sha256_raw: sha256_hex(body),
+                sha256_iplist: sha256_hex(body),
+            };
+            let limit = super::MAX_METADATA_READ_BYTES;
+            let remaining = limit - serde_json::to_vec_pretty(&metadata).expect("JSON").len();
+            let etag = if oversized {
+                "\\".repeat(remaining / 2 + 1)
+            } else {
+                "x".repeat(remaining)
+            };
+            metadata.etag = Some(etag.clone());
+            response.etag = Some(etag);
+            assert_eq!(
+                serde_json::to_vec_pretty(&metadata).expect("JSON").len() > limit,
+                oversized
+            );
+            let loaded = fetch_iplist_with_cache(
+                &MockHttpClient::new(vec![Ok(response)]),
+                url,
+                temp.path(),
+                &env,
+            )
+            .expect("publish valid feed");
+            if oversized {
+                metadata.validator_scope = None;
+                metadata.etag = None;
+                metadata.last_modified = None;
+            }
+            assert!(
+                loaded.metadata.as_ref() == Some(&metadata),
+                "returned metadata must match the persisted validator policy"
+            );
+            let saved = read_bytes_with_limit(
+                &current_generation_dir(temp.path(), url).join(super::GENERATION_METADATA_FILE),
+                limit,
+            )
+            .expect("bounded metadata");
+            assert!(
+                saved == serde_json::to_vec_pretty(&metadata).expect("JSON"),
+                "saved metadata must match the persisted validator policy"
+            );
+            let offline = read_iplist_for_preview(None, url, temp.path(), &env, 100)
+                .expect("offline preview");
+            assert_eq!(offline.provenance, SourceProvenance::Cache);
+            assert_eq!(offline.networks, loaded.networks);
+            let outage = MockHttpClient::new(vec![Err(HttpClientError::Request {
+                reason: "offline".into(),
+            })]);
+            let cached =
+                fetch_iplist_with_cache(&outage, url, temp.path(), &env).expect("outage fallback");
+            assert_eq!(cached.source, CacheSource::FallbackCache);
+            assert_eq!(cached.networks, loaded.networks);
+            let requests = outage.requests();
+            assert_eq!(requests[0].validator_scope, metadata.validator_scope);
+            assert_eq!(requests[0].if_none_match, metadata.etag);
+            assert_eq!(requests[0].if_modified_since, metadata.last_modified);
+        }
+    }
+
+    #[test]
     fn preview_cache_reads_select_current_previous_and_legacy_without_cleanup_or_repair() {
         let url = "https://example.test/feed";
         for (corrupt, expected) in [
@@ -1354,7 +1493,7 @@ mod tests {
             "x".repeat(super::MAX_IPLIST_READ_BYTES - 14)
         );
         assert_eq!(iplist.len(), 16 * 1024 * 1024);
-        let metadata = RemoteCacheMetadata {
+        let mut metadata = RemoteCacheMetadata {
             validator_scope: None,
             url: url.into(),
             etag: None,
@@ -1367,7 +1506,7 @@ mod tests {
             url,
             &iplist,
             raw,
-            &metadata,
+            &mut metadata,
             None,
             super::MAX_IPLIST_READ_BYTES,
         )
@@ -1389,7 +1528,7 @@ mod tests {
             url,
             &iplist,
             raw,
-            &metadata,
+            &mut metadata,
             None,
             super::MAX_IPLIST_READ_BYTES,
         )

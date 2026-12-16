@@ -513,6 +513,7 @@ mod tests {
         Aggregate,
         Budget,
         Staging,
+        Worker,
         Interrupted,
     }
 
@@ -560,6 +561,12 @@ mod tests {
                         provider: self.descriptor.id,
                         reason: "normalized response exceeds the supported cache representation"
                             .to_string(),
+                    });
+                }
+                Failure::Worker => {
+                    return Err(AppError::SourceWorker {
+                        provider: self.descriptor.id,
+                        source: std::io::Error::from(std::io::ErrorKind::WouldBlock),
                     });
                 }
                 Failure::Staging => {
@@ -808,6 +815,7 @@ mod tests {
             (Failure::Aggregate, FailurePolicy::BestEffort, false),
             (Failure::Budget, FailurePolicy::BestEffort, false),
             (Failure::Staging, FailurePolicy::BestEffort, false),
+            (Failure::Worker, FailurePolicy::BestEffort, false),
             (Failure::Interrupted, FailurePolicy::BestEffort, false),
         ] {
             let fixture = Fixture::new(config(true, 10));
@@ -839,6 +847,7 @@ mod tests {
                         Failure::RequiredAsn => assert!(matches!(error, AppError::Asn { .. })),
                         Failure::Interrupted => assert!(matches!(error, AppError::Interrupted)),
                         Failure::Staging => assert!(matches!(error, AppError::CacheStaging { .. })),
+                        Failure::Worker => assert!(matches!(error, AppError::SourceWorker { .. })),
                         _ => assert!(matches!(error, AppError::Source { .. })),
                     }
                 }

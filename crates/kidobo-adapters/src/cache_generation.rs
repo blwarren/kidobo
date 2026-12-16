@@ -42,6 +42,37 @@ pub(crate) struct GenerationFile<'a> {
     pub(crate) contents: &'a [u8],
 }
 
+impl<'a> GenerationFile<'a> {
+    pub(crate) fn bounded(
+        name: &'static str,
+        contents: &'a [u8],
+        read_limit: usize,
+    ) -> io::Result<Self> {
+        if contents.len() > read_limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cache member {name} exceeds {read_limit} byte limit"),
+            ));
+        }
+        Ok(Self { name, contents })
+    }
+}
+
+pub(crate) fn serialize_metadata<T: Serialize>(
+    metadata: &mut T,
+    read_limit: usize,
+    clear_validators: impl FnOnce(&mut T),
+) -> Result<Vec<u8>, serde_json::Error> {
+    let bytes = serde_json::to_vec_pretty(metadata)?;
+    if bytes.len() <= read_limit {
+        return Ok(bytes);
+    }
+    // The response is still usable without validators. The next refresh can
+    // fetch it unconditionally.
+    clear_validators(metadata);
+    serde_json::to_vec_pretty(metadata)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct GenerationFileLimit {
     pub(crate) name: &'static str,

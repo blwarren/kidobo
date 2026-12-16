@@ -35,6 +35,12 @@ pub trait TemporaryBanRepository: TemporaryBanReader {
     ///
     /// Returns an error if validation or persistence fails.
     fn save(&self, path: &Path, state: &TemporaryBans) -> Result<(), AppError>;
+
+    /// Confirms a previous publication when an idempotent retry sees the desired state.
+    ///
+    /// # Errors
+    /// Returns an error if an existing parent directory cannot be synchronized.
+    fn confirm_durable(&self, path: &Path) -> Result<(), AppError>;
 }
 
 /// Warns that a configured kernel timeout operates separately from source expiry.

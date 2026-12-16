@@ -25,6 +25,17 @@ pub enum AppError {
         /// Persistence or validation diagnostic.
         reason: String,
     },
+    /// Temporary ban state is visible, but its directory synchronization was not confirmed.
+    #[error(
+        "could not confirm durability of temporary ban state {path}: {source}; rerun the command"
+    )]
+    TemporaryBanDurability {
+        /// Operator-managed state path.
+        path: PathBuf,
+        /// Directory synchronization failure.
+        #[source]
+        source: std::io::Error,
+    },
     /// Wall-clock time could not be represented as a supported Unix timestamp.
     #[error("could not determine temporary ban time: {reason}")]
     Clock {
@@ -54,6 +65,15 @@ pub enum AppError {
         provider: &'static str,
         /// Limit diagnostic, without implying a cache write was attempted.
         reason: String,
+    },
+    /// A worker could not start, so the source batch is incomplete.
+    #[error("could not start a source worker for `{provider}`: {source}")]
+    SourceWorker {
+        /// Source whose worker could not be started.
+        provider: &'static str,
+        /// Operating-system thread creation error.
+        #[source]
+        source: std::io::Error,
     },
     /// A fresh source could not be staged and no admissible cache was available.
     #[error("cache staging failed for `{provider}` without a usable fallback: {source}")]

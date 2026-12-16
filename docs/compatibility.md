@@ -59,6 +59,8 @@ currently always `null`. Unavailable observations appear as `null` or `unknown`.
 unknown. Automation should inspect the reported fields.
 Both backends report enforcement as `unknown` when a migration receipt cannot
 be validated or a native receipt awaits the [upgrade check](operations.md#switch-firewall-backends).
+Native inspection also reports `unknown` when previous iptables wiring is
+present or cannot be ruled out, even after a completed switch.
 
 `check IP` accepts one IPv4 or IPv6 address, not a CIDR. Its verdict is
 `blocked`, `not_blocked`, or `unknown` for Kidobo's managed rules on the incoming
@@ -206,8 +208,10 @@ to test firewall enforcement, systemd, upgrades, and uninstall.
 
 The installer requires Bash and its documented command-line tools. The default
 firewall backend requires `ipset` and `iptables`/`ip6tables`. The native
-nftables backend requires `nft`, with the previous backend's tools needed until
-a switch completes. The supplied timer requires systemd. Guided setup and
+nftables backend requires `nft` and may require
+[iptables tools](operations.md#switch-firewall-backends) on each sync or inspection.
+Finish a pending switch before downgrading because older binaries cannot read
+version 3 runtime receipts. The supplied timer requires systemd. Guided setup and
 `doctor` require `bgpq4` only when it is the sole configured ASN provider.
 The `binary_bgpq4` check reports `SKIP` when disabled or missing with RIPE enabled.
 Resolver usage appears in the existing `checks` array. See

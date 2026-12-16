@@ -163,16 +163,15 @@ that rejects it.
 
 Set `backend = "nftables"` under `[firewall]`, install the distro's `nft`
 command, and run `sudo kidobo sync`. The timer also applies this choice on
-its next scheduled sync. Keep the previous backend's tools available until
-the first successful sync. Kidobo verifies the new enforcement for every
+its next scheduled sync. Kidobo verifies the new enforcement for every
 enabled family before removing the previous rules. An interrupted switch
 or incomplete cleanup can leave both backends enforcing. Correct the reported
 failure and rerun sync to finish the switch.
 
-Native sync and full flush check both families for leftover iptables rules
-when the runtime receipt is missing, pending, or at version 1. This includes
-first installations and reboots that clear the receipt. A successful native
-sync writes a version 2 receipt so later syncs can skip discovery.
+Every native sync and full flush checks both families for leftover iptables
+rules, including rules restored by a host firewall reload. Native `status`
+and `check` also look for old rules in each family they inspect. Keep these
+tools available whenever the corresponding tables or chains exist.
 
 - A legacy `filter` table requires `iptables-legacy` or `ip6tables-legacy`
   for inspection, even if all its rules belong to another application.
@@ -192,6 +191,10 @@ recognized Kidobo table to add a refresh marker. Routine syncs preserve rule
 counters when the action and set timeout match. Leave the empty
 `kidobo_refresh_…` chain under Kidobo's control. It protects updates against
 stale transactions.
+
+Finish any interrupted switch with the current binary before downgrading.
+Pending switches can use a version 3 runtime receipt that older binaries
+cannot read. Rerun sync and verify each enabled family with `sudo kidobo status`.
 
 Before downgrading a native installation to v0.17.0 or earlier, use the
 current binary to switch to iptables. Complete the sync and confirm that
@@ -469,8 +472,9 @@ Each cache is limited to 8 MiB. RIPE responses use the [HTTP body limit](#when-a
 Run `sudo kidobo doctor --format human` for today's and the last 30 UTC days'
 request counts, failures, successful fallbacks and average time per attempt.
 One RIPE lookup normally makes one HTTP request. A bgpq4 lookup normally
-starts two processes. Kidobo counts those invocations independently of any
-registry queries made inside bgpq4. The owner-only `asn/usage.json` under
+starts two processes. A process that starts and then fails or times out counts
+as an invocation. A launch failure counts as a failed attempt with no process
+started for that family. The owner-only `asn/usage.json` under
 the cache root stores daily aggregates without ASNs or prefixes. Missing or
 damaged history does not block sync. Move damaged history aside to start over.
 
@@ -521,10 +525,11 @@ Noninteractive runs keep partial overlaps unless you pass
 `--yes`. Use `--apply` separately to request a sync.
 
 `unban --asn` removes the ASN from both permanent and temporary ASN state.
-Each two-file update writes temporary state
-first and permanent state second, so a failure on the second write can leave a
-partial change. `flush` and `flush --cache-only` preserve the temporary-ban
-file.
+Each two-file update writes temporary state first. A failure updating
+permanent state can leave a partial change. If the temporary file changes
+but directory synchronization fails, fix the reported error and repeat the
+unban. The retry confirms durability before deleting ASN caches or running
+a requested sync. Both forms of `flush` preserve the temporary-ban file.
 
 ## Manage feeds and exemptions
 
@@ -605,7 +610,10 @@ Full cleanup checks the configured backend's tools before removing rules or clea
 cache. The iptables backend requires `ipset`, `iptables`, and `ip6tables`
 even when IPv6 is disabled. Native cleanup requires `nft` and may also need
 [iptables discovery and cleanup tools](#switch-firewall-backends).
-An interrupted switch can require both tool sets.
+An interrupted switch can require both tool sets. Full flush also checks
+recorded iptables variants and set names, even if the system aliases or
+configuration have changed. If cleanup fails, correct the reported error
+and repeat the flush with the current binary.
 Kidobo leaves an ipset in place if it cannot verify its name, type, and address
 family. Full flush reports incomplete cleanup. A sync with IPv6 disabled warns
 if it cannot safely remove the old IPv6 set. Check the configured set names
@@ -632,6 +640,9 @@ asks for confirmation and preserves live enforcement.
   or command error. Correct the file or missing prerequisite, rerun `doctor`,
   then run `sync`. Unknown configuration keys and invalid local blocklist
   entries fail validation.
+- **Source worker startup failure:** Sync and preview wait for running
+  workers and exit with an error. Check system resource and process limits,
+  then retry. Sync stops before publishing staged caches or applying rules.
 - **Remote feed or GitHub metadata warning:** If a fetch or response
   validation fails, sync uses a validated cache when available. Otherwise,
   sync can proceed without that source. Addresses blocked only by an omitted
@@ -644,6 +655,9 @@ asks for confirmation and preserves live enforcement.
   HTTP 304 reuses the validated cache for that resource. Responses such as
   204 or 206 trigger fallback. A feed with data lines and zero valid entries
   is unusable, including as a cached fallback.
+
+  If HTTP validators push cache metadata over 512 KiB, Kidobo omits them
+  and keeps the validated data. The next refresh requests a full response.
 
   In a mixed feed, Kidobo can accept the valid entries and warn about
   ignored invalid addresses. This smaller list can replace a previously

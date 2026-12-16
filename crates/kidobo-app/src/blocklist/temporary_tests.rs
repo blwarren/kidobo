@@ -29,6 +29,7 @@ enum Event {
     Resolve(u32),
     Clock,
     TemporarySave,
+    TemporaryConfirm,
     ConfigWrite,
     CacheDelete(u32),
     BlocklistRead,
@@ -45,6 +46,7 @@ struct Harness {
     now: Cell<u64>,
     fail_resolve: Cell<Option<u32>>,
     fail_temporary_save: Cell<bool>,
+    fail_temporary_durability: Cell<bool>,
     fail_config_write: Cell<bool>,
     caches: RefCell<BTreeSet<u32>>,
 }
@@ -90,6 +92,16 @@ impl Harness {
             "operation outside process lock: {event:?}"
         );
         self.events.borrow_mut().push(event);
+    }
+
+    fn check_temporary_durability(&self, path: &Path) -> Result<(), AppError> {
+        if self.fail_temporary_durability.get() {
+            return Err(AppError::TemporaryBanDurability {
+                path: path.to_path_buf(),
+                source: std::io::Error::other("injected temporary directory sync failure"),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -169,7 +181,12 @@ impl TemporaryBanRepository for Harness {
             });
         }
         *self.state.borrow_mut() = state.clone();
-        Ok(())
+        self.check_temporary_durability(path)
+    }
+
+    fn confirm_durable(&self, path: &Path) -> Result<(), AppError> {
+        self.record(Event::TemporaryConfirm);
+        self.check_temporary_durability(path)
     }
 }
 
@@ -474,6 +491,7 @@ fn partial_asn_unban_keeps_shared_cache_until_retry_completes_both_stores() {
         *fixture.events.borrow(),
         [
             Event::Lock,
+            Event::TemporaryConfirm,
             Event::ConfigWrite,
             Event::CacheDelete(64496),
             Event::CacheDelete(64497),
@@ -498,6 +516,47 @@ fn temporary_save_failure_prevents_asn_config_and_cache_changes() {
     assert_eq!(
         *fixture.events.borrow(),
         [Event::Lock, Event::TemporarySave, Event::Unlock]
+    );
+}
+
+#[test]
+fn asn_unban_retry_confirms_published_temporary_removal_before_config_and_cache_changes() {
+    let fixture = Harness::new();
+    fixture.permanent_asns.borrow_mut().insert(64496);
+    fixture.state.borrow_mut().asns.insert(64496, 5000);
+    fixture.caches.borrow_mut().insert(64496);
+    fixture.fail_temporary_durability.set(true);
+    let unban = unban_request(&["AS64496"]);
+
+    for expected_event in [Event::TemporarySave, Event::TemporaryConfirm] {
+        fixture.events.borrow_mut().clear();
+        assert!(matches!(
+            execute_unban_asn(&unban, &fixture.unban_dependencies()),
+            Err(AppError::TemporaryBanDurability { .. })
+        ));
+        assert!(fixture.state.borrow().asns.is_empty());
+        assert_eq!(*fixture.permanent_asns.borrow(), BTreeSet::from([64496]));
+        assert_eq!(*fixture.caches.borrow(), BTreeSet::from([64496]));
+        assert_eq!(
+            *fixture.events.borrow(),
+            [Event::Lock, expected_event, Event::Unlock]
+        );
+    }
+
+    fixture.fail_temporary_durability.set(false);
+    fixture.events.borrow_mut().clear();
+    execute_unban_asn(&unban, &fixture.unban_dependencies()).expect("durable retry");
+    assert!(fixture.permanent_asns.borrow().is_empty());
+    assert!(fixture.caches.borrow().is_empty());
+    assert_eq!(
+        *fixture.events.borrow(),
+        [
+            Event::Lock,
+            Event::TemporaryConfirm,
+            Event::ConfigWrite,
+            Event::CacheDelete(64496),
+            Event::Unlock,
+        ]
     );
 }
 

@@ -73,7 +73,9 @@ IP unban preparation reads the current sources without acquiring the process loc
 the lock, reloads configuration and sources, and revalidates the preview before writing. Temporary ASN
 deadlines are sampled once after prefix resolution. Two-store removals write temporary state first and
 permanent state second, retaining explicit partial-update diagnostics. ASN cache cleanup follows the
-source updates while the lock remains held. Workflow-specific interfaces preserve these ordering and
+source updates while the lock remains held. An ASN unban with no temporary
+removals confirms the temporary file's parent directory first, so retrying
+after a rename cannot bypass a failed directory sync. Workflow-specific interfaces preserve these ordering and
 cancellation boundaries; they do not introduce a shared transaction or global runtime abstraction.
 
 ## ASN resolution
@@ -148,8 +150,8 @@ The application sync use case explicitly preserves this order:
    permission failure aborts before source loading or firewall preparation.
 3. Acquire the firewall lock shared across storage roots in the same network namespace.
    When switching to iptables, check native cleanup prerequisites and record
-   the pending switch. Then ensure iptables sets and chains exist without
-   activating new wiring.
+   the pending switch. Routine iptables sync prepares inactive artifacts
+   here. A switch defers creation until step 6.
 4. Load every registered source and apply provider failure policy. Temporary
    IP and ASN entries are active only when `expires_at` is later than the
    captured cutoff; their source edits become eligible at this sync boundary.
@@ -161,7 +163,9 @@ The application sync use case explicitly preserves this order:
 6. Expand each `/0` to two `/1` entries on both backends and validate each
    enabled family's capacity before replacing either set. On nftables,
    inspect table ownership, prepare each family's sealed batch and verify the tools
-   needed to clean up discovered iptables wiring.
+   needed to clean up discovered iptables wiring. When switching to
+   iptables, create missing destination sets exclusively, record each new
+   set immediately, and prepare the chains before cache promotion.
 7. Promote every accepted staged cache manifest; any promotion failure aborts.
 8. Replace IPv6 (when enabled), then IPv4. The iptables backend swaps each
    ipset. Native nftables submits one atomic batch per family with `nft --file`.
@@ -217,19 +221,28 @@ the batch fails at the consumed marker. Initial adoption of an unmarked table or
 of action or set timeout requires rebuilding the family table using its verified handle.
 
 The namespace lock serializes backend switches. Native sync and full flush
-discover legacy wiring when the receipt is absent, pending or still at version 1.
-A pending receipt retains set names even after chain removal. Discovery adds
-new backend and family pairs. For an existing pair, references may disappear
-as cleanup progresses. Any newly referenced set outside the saved names stops cleanup.
-Sync verifies destination enforcement in every enabled family before removing
-old wiring and marking the version 2 receipt complete. A successful switch to
-iptables or full flush clears the receipt. Read-only inspection never upgrades it.
+check both families for iptables-nft and iptables-legacy wiring even after
+a completed switch. Read-only inspection checks the requested families and
+never upgrades the receipt. Version 1 native receipts require reconciliation.
+A completed native receipt uses version 2.
+
+Pending receipts retain verified set names after chain removal. Version 3
+records the name, type and family of each set created exclusively by the
+switch. It also tracks planned changes to a recorded variant's set name.
+A planned name becomes a cleanup candidate only after discovery observes
+the reference. Unexpected new references stop cleanup.
+Sync verifies all enabled destination families before retiring old wiring.
+When switching back to iptables, the selected variant and active sets survive.
+Full flush removes all recorded variants before destroying their sets. A
+successful switch to iptables or complete firewall cleanup clears the receipt.
 
 Before destroying a managed ipset, cleanup verifies the reported name, set
 type and address family. A missing set needs no further cleanup.
 
 The CLI signal handler supplies the application cancellation port. Workflows check it between operations,
 source workers stop taking new work and join active requests, and prompt input polls for cancellation.
+Worker startup failures abort sync and preview after joining started workers,
+even for a best-effort source. Partial results cannot reach cache promotion or enforcement.
 Sync checks cancellation before promotions and immediately before entering enforcement. Once enforcement
 starts, SIGINT does not interrupt family replacements, activation, or disabled-family cleanup. Full
 flush also continues independent cleanup after SIGINT. If iptables wiring cleanup fails,
@@ -272,6 +285,9 @@ source semantics and both enabled-family capacities pass, and before either set 
 `v2/remote/<url-hash>/generations/<sha256>/`; GitHub metadata is stored below
 `v2/github-meta/generations/<sha256>/`. Each manifest names a current and optional previous generation.
 
+Staging checks each member against its reader's size limit. If serialized
+metadata exceeds 512 KiB, drop the ETag, Last-Modified and validator scope
+and serialize again. A remaining size violation is a staging failure.
 Generation readers validate the manifest, generation identifiers, bounded members, and checksums.
 Sync and preview check remote feeds against their configured URLs and GitHub metadata against its
 configured category scope. Offline lookup enumerates cached remote feeds independently of the current

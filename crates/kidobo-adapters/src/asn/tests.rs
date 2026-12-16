@@ -120,6 +120,52 @@ impl CommandExecutor for &MockCommandExecutor {
 }
 
 #[test]
+fn bgpq4_usage_counts_children_started_before_resolution_failed() {
+    let spawn_error = || CommandRunnerError::Spawn {
+        command: "bgpq4".into(),
+        source: std::io::Error::from(std::io::ErrorKind::NotFound),
+    };
+    let ipv4_success = || CommandResult {
+        status: ProcessStatus::Exited(0),
+        stdout: "203.0.113.0/24\n".into(),
+        stderr: String::new(),
+    };
+    for (responses, expected_count) in [
+        (vec![Err(spawn_error())], 0),
+        (vec![Ok(ipv4_success()), Err(spawn_error())], 1),
+        (
+            vec![Ok(CommandResult {
+                status: ProcessStatus::Exited(1),
+                ..ipv4_success()
+            })],
+            1,
+        ),
+        (
+            vec![Err(CommandRunnerError::Timeout {
+                command: "bgpq4".into(),
+                timeout_ms: 5000,
+            })],
+            1,
+        ),
+        (
+            vec![Ok(CommandResult {
+                stdout: "malformed data\n".into(),
+                ..ipv4_success()
+            })],
+            1,
+        ),
+    ] {
+        let executor = MockCommandExecutor::new(responses);
+        let resolver = Bgpq4AsnPrefixResolver::new(&executor, Duration::from_secs(5));
+        let mut launches = 0;
+        resolver
+            .fetch(64512, &NoCancellation, &mut launches)
+            .expect_err("resolution must fail");
+        assert_eq!(launches, expected_count);
+    }
+}
+
+#[test]
 fn bgpq4_resolver_executes_both_families_and_dedupes_prefixes() {
     let executor = MockCommandExecutor::new(vec![
         Ok(CommandResult {
@@ -287,7 +333,11 @@ fn bgpq4_resolver_propagates_second_family_failure_after_ipv4_success() {
     ]);
     let resolver = Bgpq4AsnPrefixResolver::new(&executor, Duration::from_secs(5));
 
-    let err = resolver.resolve_prefixes(64512).expect_err("must fail");
+    let mut launches = 0;
+    let err = resolver
+        .fetch(64512, &NoCancellation, &mut launches)
+        .expect_err("must fail");
+    assert_eq!(launches, 2);
     match err {
         AsnError::ResolveFailed { asn, reason } => {
             assert_eq!(asn, 64512);

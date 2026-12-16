@@ -15,8 +15,8 @@ use crate::command_runner::{
     CommandResult, CommandRunnerError, SudoCommandRunner, SystemCommandExecutor,
 };
 use crate::ipset::{
-    IpsetCommandRunner, IpsetSetSpec, atomic_replace_ipset_values, destroy_managed_ipset,
-    ensure_ipset_exists,
+    IpsetCommandRunner, IpsetSetSpec, atomic_replace_ipset_values, create_missing_for_switch,
+    destroy_managed_ipset, ensure_ipset_exists,
 };
 use crate::iptables::{
     ChainAction, FirewallFamily, cleanup_firewall_wiring, ensure_firewall_artifacts_for_families,
@@ -79,9 +79,13 @@ where
             return Ok(());
         }
         if let Some(input) = &self.input {
-            let switching = firewall_migration::prepare(&self.runner, input, plan.backend)
+            let switching = firewall_migration::prepare(&self.runner, input, plan)
                 .map_err(map_migration_error)?;
             self.switching.set(switching);
+            if switching {
+                // Do not create destination artifacts before source and capacity validation.
+                return Ok(());
+            }
         }
         ensure_ipset_exists(&self.runner, &to_ipset_spec(&plan.ipv4)).map_err(map_ipset_error)?;
         if plan.enable_ipv6 {
@@ -99,6 +103,22 @@ where
         ipv6: &[CanonicalCidr],
     ) -> Result<(), AppError> {
         if plan.backend != FirewallBackend::Nftables {
+            if let Some(input) = &self.input
+                && self.switching.get()
+            {
+                for spec in
+                    std::iter::once(&plan.ipv4).chain(plan.enable_ipv6.then_some(&plan.ipv6))
+                {
+                    if create_missing_for_switch(&self.runner, &to_ipset_spec(spec))
+                        .map_err(map_ipset_error)?
+                    {
+                        firewall_migration::record_created_set(&self.runner, input, spec)
+                            .map_err(map_migration_error)?;
+                    }
+                }
+                ensure_firewall_artifacts_for_families(&self.runner, plan.enable_ipv6)
+                    .map_err(map_firewall_error)?;
+            }
             return Ok(());
         }
         let input = self
@@ -117,8 +137,8 @@ where
             .map_err(map_native_error)?;
         *self.ipv6.borrow_mut() = first;
         *self.ipv4.borrow_mut() = Some(second);
-        let switching = firewall_migration::prepare(&self.runner, input, plan.backend)
-            .map_err(map_migration_error)?;
+        let switching =
+            firewall_migration::prepare(&self.runner, input, plan).map_err(map_migration_error)?;
         self.switching.set(switching);
         Ok(())
     }
@@ -178,9 +198,9 @@ where
                     }
                 }
             }
-            firewall_migration::finish_switch(&self.runner, input, plan.backend).map_err(
-                |err| map_migration_error(format!("backend switch cleanup incomplete: {err}")),
-            )?;
+            firewall_migration::finish_switch(&self.runner, input, plan).map_err(|err| {
+                map_migration_error(format!("backend switch cleanup incomplete: {err}"))
+            })?;
         }
         Ok(())
     }

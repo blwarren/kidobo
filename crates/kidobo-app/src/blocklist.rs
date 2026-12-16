@@ -253,6 +253,10 @@ mod tests {
         ) -> Result<(), AppError> {
             panic!("permanent-only test must not save temporary bans");
         }
+
+        fn confirm_durable(&self, _: &Path) -> Result<(), AppError> {
+            Ok(())
+        }
     }
 
     struct FixedClock(u64);
@@ -397,6 +401,10 @@ mod tests {
                 });
             }
             *self.state.lock().expect("state") = state.clone();
+            Ok(())
+        }
+
+        fn confirm_durable(&self, _: &Path) -> Result<(), AppError> {
             Ok(())
         }
     }

@@ -75,6 +75,33 @@ fn missing_bgpq4_fails_only_when_it_is_the_sole_provider() {
 }
 
 #[test]
+fn doctor_records_missing_bgpq4_as_failed_attempt_without_a_subprocess() {
+    let temp = resolver_fixture();
+    let root = temp.path();
+    fs::write(
+        root.join("config/config.toml"),
+        "[ipset]\nset_name='kidobo'\n[asn]\nproviders = ['bgpq4']\n",
+    )
+    .expect("config");
+    let output = isolated_command(root)
+        .args(["ban", "--asn", "64496", "--no-apply"])
+        .output()
+        .expect("ban");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed to spawn command `bgpq4"));
+
+    let report = doctor_report(root, 1);
+    assert_eq!(check(&report, "binary_bgpq4")["status"], "FAIL");
+    let resolver = check(&report, "asn_usage_bgpq4");
+    assert_eq!(resolver["status"], "OK");
+    let detail = resolver["detail"].as_str().expect("usage summary");
+    assert!(
+        detail.contains("Last 30 days subprocesses 0, attempts 1, failures 1"),
+        "{detail}"
+    );
+}
+
+#[test]
 fn doctor_reports_successful_and_failed_attempts_without_changing_history() {
     let temp = resolver_fixture();
     let root = temp.path();

@@ -80,7 +80,7 @@ impl EnforcementPlan {
 
 /// Side-effect boundary for atomic set replacement and fail-closed firewall wiring.
 pub trait EnforcementBackend {
-    /// Ensures inactive managed sets and chains exist without enabling new wiring.
+    /// Checks migration prerequisites and prepares inactive artifacts for routine iptables sync.
     ///
     /// # Errors
     ///
@@ -89,6 +89,7 @@ pub trait EnforcementBackend {
 
     /// Runs backend checks after every enabled family passes its capacity check and before
     /// cache promotion. The nftables backend prepares a batch for each enabled family here.
+    /// A switch to iptables creates and records missing destination sets here.
     /// The iptables backend builds each temporary set during [`Self::replace_set`].
     ///
     /// # Errors
@@ -1416,6 +1417,10 @@ mod tests {
             *self.state.lock().expect("temporary state") = state.clone();
             Ok(())
         }
+
+        fn confirm_durable(&self, _: &Path) -> Result<(), AppError> {
+            Ok(())
+        }
     }
 
     struct TemporarySource;
@@ -2471,6 +2476,69 @@ mod tests {
                 "unexpected side effect for {family}, staged={staged}: {events:?}"
             );
         }
+    }
+
+    #[test]
+    fn worker_failure_discards_earlier_staging_and_prevents_enforcement() {
+        struct FailedWorker;
+        impl SyncSourceProvider for FailedWorker {
+            fn descriptor(&self) -> SyncSourceDescriptor {
+                SyncSourceDescriptor {
+                    id: "remote",
+                    role: SourceRole::Candidate,
+                    failure_policy: FailurePolicy::BestEffort,
+                }
+            }
+            fn load(&self, _: &SyncSourceContext<'_>) -> Result<SyncSourceLoad, AppError> {
+                Err(AppError::SourceWorker {
+                    provider: "remote",
+                    source: std::io::Error::from(std::io::ErrorKind::WouldBlock),
+                })
+            }
+        }
+        let ledger = Ledger::default();
+        let mut sources = SyncSourceRegistry::new();
+        sources
+            .register(DeferredSource {
+                ledger: Arc::clone(&ledger),
+                descriptor: SyncSourceDescriptor {
+                    id: "first",
+                    role: SourceRole::Candidate,
+                    failure_policy: FailurePolicy::Required,
+                },
+                primary: vec![cidr("192.0.2.0/24")],
+                fallback: Vec::new(),
+                fail_promotion: false,
+            })
+            .expect("first source");
+        sources.register(FailedWorker).expect("remote source");
+        let enforcement = FakeEnforcement {
+            ledger: Arc::clone(&ledger),
+            fail_at: None,
+            replacements: Mutex::new(Vec::new()),
+        };
+        let result = execute_with(
+            &ledger,
+            config(true, 10),
+            &sources,
+            &enforcement,
+            &RecordingObserver::default(),
+        );
+        assert!(matches!(result, Err(AppError::SourceWorker { .. })));
+        let events = events(&ledger);
+        assert!(events.iter().any(|event| event == "source:first"));
+        assert!(
+            !events
+                .iter()
+                .any(|event| event == "promote" || event == "activate")
+        );
+        assert!(
+            enforcement
+                .replacements
+                .lock()
+                .expect("replacements")
+                .is_empty()
+        );
     }
 
     #[test]

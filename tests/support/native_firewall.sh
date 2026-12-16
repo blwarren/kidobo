@@ -42,7 +42,7 @@ nft() {
     case "$*" in
         '--version') printf 'nftables fixture\n'; return ;;
         '--file '*)
-            batch="${@: -1}"
+            batch=${!#}
             family=$(sed -nE 's/^(add|flush) set (ip6?) kidobo blocked_sources( \{.*)?$/\2/p' "$batch" | sort -u)
             [[ "$family" == ip || "$family" == ip6 ]] || unexpected "$@"
             live="$state/native-$family"
@@ -104,8 +104,11 @@ nft() {
             printf '{"nftables":[{"table":{"family":"%s","name":"host_filter"}}]}\n' "$family" ;;
         "-j list chains $family")
             [[ "$fault" != "discover-$family" ]] || fail 'injected legacy discovery failure'
-            if [[ -f "$KIDOBO_ROOT/cache/test-$legacy/kidobo-input" ]]; then
-                printf '{"nftables":[{"chain":{"family":"%s","table":"filter","name":"kidobo-input"}}]}\n' "$family"
+            if [[ -f "$KIDOBO_ROOT/cache/test-$legacy/kidobo-input" ||
+                  -f "$KIDOBO_ROOT/cache/test-$legacy/kidobo-input-stage" ]]; then
+                local chain=kidobo-input
+                [[ -f "$KIDOBO_ROOT/cache/test-$legacy/$chain" ]] || chain=kidobo-input-stage
+                printf '{"nftables":[{"chain":{"family":"%s","table":"filter","name":"%s"}}]}\n' "$family" "$chain"
             else
                 printf '{"nftables":[]}\n'
             fi ;;
@@ -122,7 +125,7 @@ nft() {
 }
 
 ipset() {
-    local name=${2:-} family restore
+    local name=${2:-} family restore chain
     case "$1" in
         version) printf 'ipset fixture\n' ;;
         list)
@@ -131,45 +134,77 @@ ipset() {
             printf 'Name: %s\nType: hash:net\nHeader: family %s\n' "$name" "$family" ;;
         create)
             [[ "$3" == hash:net && "$4" == family ]] || unexpected "$@"
+            event create-set "$name"
+            [[ "$fault" != "create-set-$name" ]] || fail "injected ipset creation failure for $name"
+            if [[ -f "$state/set-$name" ]]; then
+                [[ "${!#}" == -exist ]] || fail "set $name already exists"
+                return
+            fi
             printf '%s\n' "$5" > "$state/set-$name" ;;
         restore)
             [[ "$2" == -file ]] || unexpected "$@"
             restore=$3
             name=$(sed -n 's/^swap [^ ]* \([^ ]*\)$/\1/p' "$restore")
+            [[ "$fault" != "restore-set-$name" ]] || fail "injected ipset restore failure for $name"
             [[ -f "$state/set-$name" ]] || fail 'missing ipset swap destination'
             read -r family < "$state/set-$name"
             { printf '%s\n' "$family"; cat "$restore"; } > "$state/set-$name" ;;
         destroy)
             [[ -f "$state/set-$name" ]] || fail 'The set with the given name does not exist'
             event destroy-set "$name"
+            [[ "$fault" != "destroy-set-$name" ]] || fail "injected ipset destruction failure for $name"
+            for chain in "$KIDOBO_ROOT"/cache/test-*/kidobo-input "$state"/xtables/cache/test-*/kidobo-input; do
+                if [[ -f "$chain" ]] && grep -Fq -- " --match-set $name src " "$chain"; then
+                    fail "set $name is in use"
+                fi
+            done
             rm "$state/set-$name" ;;
         *) unexpected "$@" ;;
     esac
 }
 
 legacy() {
-    local cmd=$tool family=ip
+    local cmd=${tool%%-*} family=ip variant listing_version fixture_root=$KIDOBO_ROOT
+    local fixture_tool="$KIDOBO_ROOT/bin/iptables-fixture"
     case "$cmd" in
-        iptables-nft) cmd=iptables ;;
-        ip6tables|ip6tables-nft) cmd=ip6tables; family=ip6 ;;
+        ip6tables) family=ip6 ;;
     esac
-    if [[ "$tool" == *-nft && ${3:-} =~ ^-(D|F|X)$ ]]; then
-        event cleanup-legacy "$family" "${@:3}"
+    case "$tool" in
+        *-nft) variant=nft ;;
+        *-legacy) variant=legacy ;;
+        *)
+            variant=nft
+            if [[ -f "$state/alias-$family" ]]; then
+                read -r variant < "$state/alias-$family"
+            fi ;;
+    esac
+    case "$variant" in
+        nft) listing_version=nf_tables ;;
+        legacy) listing_version=legacy; fixture_root="$state/xtables" ;;
+        *) unexpected "$@" ;;
+    esac
+    if [[ "$tool" != "$cmd" && ${3:-} =~ ^-(D|F|X)$ ]]; then
+        event cleanup-legacy "$family" "$variant" "${@:3}"
+        [[ "$fault" != "cleanup-$variant-$family" ]] || fail "injected $variant cleanup failure for $family"
     fi
     case "$*" in
-        '-V') printf '%s fixture\n' "$cmd" ;;
-        '-w 5 -S')
-            event list-legacy "$family"
+        '-V'|'--version')
+            if [[ "$fault" == "unknown-variant-$tool" ]]; then
+                listing_version=unknown
+            fi
+            printf '%s v1.8.10 (%s)\n' "$tool" "$listing_version" ;;
+        '-S'|'-w 5 -S')
+            event list-legacy "$family" "$tool"
             if [[ "$fault" == "verify-legacy-$family" && "$tool" == "$cmd" ]]; then
                 # The kernel listing still has canonical INPUT wiring. Omitting the managed
                 # block rule triggers destination verification, which checks more than the jump.
-                "$KIDOBO_ROOT/bin/iptables-fixture" -n "$cmd" "$@" |
+                KIDOBO_ROOT="$fixture_root" "$fixture_tool" -n "$cmd" "$@" |
                     sed '/^-A kidobo-input .*--match-set/d'
             else
-                "$KIDOBO_ROOT/bin/iptables-fixture" -n "$cmd" "$@"
+                KIDOBO_ROOT="$fixture_root" "$fixture_tool" -n "$cmd" "$@"
             fi ;;
         '-w 5 -'[SNAIRFDX]*)
-            "$KIDOBO_ROOT/bin/iptables-fixture" -n "$cmd" "$@" ;;
+            KIDOBO_ROOT="$fixture_root" "$fixture_tool" -n "$cmd" "$@" ;;
         *) unexpected "$@" ;;
     esac
 }
@@ -177,6 +212,6 @@ legacy() {
 case "$tool" in
     nft) nft "$@" ;;
     ipset) ipset "$@" ;;
-    iptables|ip6tables|iptables-nft|ip6tables-nft) legacy "$@" ;;
+    iptables|ip6tables|iptables-nft|ip6tables-nft|iptables-legacy|ip6tables-legacy) legacy "$@" ;;
     *) unexpected "$@" ;;
 esac

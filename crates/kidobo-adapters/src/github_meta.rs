@@ -11,7 +11,8 @@ use thiserror::Error;
 
 use crate::cache_generation::{
     GenerationCandidate, GenerationFile, GenerationFileLimit, StagedGeneration,
-    generation_candidates, prepare_online_generations, read_verified_generation, stage_generation,
+    generation_candidates, prepare_online_generations, read_verified_generation,
+    serialize_metadata, stage_generation,
 };
 use crate::cached_fetch::{
     cache_hash_matches, parse_json_lossy, read_optional_json_lossy, read_validated_bytes_lossy,
@@ -545,7 +546,7 @@ fn handle_network_response(
     let Some(networks) = validate_github_response(&response, max_bytes, selection) else {
         return Ok(prepared_github_fallback(cached));
     };
-    let metadata = GithubMetaCacheMetadata {
+    let mut metadata = GithubMetaCacheMetadata {
         url: github_meta_url.to_string(),
         validator_scope: response.validator_scope,
         etag: response.etag,
@@ -556,7 +557,7 @@ fn handle_network_response(
     let pending_promotion = match stage_cache(
         paths,
         &response.body,
-        &metadata,
+        &mut metadata,
         selection,
         cached.generation_id.as_deref(),
     ) {
@@ -617,44 +618,45 @@ fn validate_github_response(
 fn stage_cache(
     paths: &CachePaths,
     raw: &[u8],
-    metadata: &GithubMetaCacheMetadata,
+    metadata: &mut GithubMetaCacheMetadata,
     selection: &CategorySelection,
     previous_generation: Option<&str>,
 ) -> Result<StagedGeneration, GithubMetaLoadError> {
+    let write_error = |err: std::io::Error| GithubMetaLoadError::WriteCacheFile {
+        path: paths.generation_store.join("current.json"),
+        source: Box::new(err),
+    };
     let sidecar = selection.to_sidecar();
-    let sidecar_bytes =
-        serde_json::to_vec_pretty(&sidecar).map_err(|err| GithubMetaLoadError::WriteCacheFile {
-            path: paths.generation_store.join("current.json"),
-            source: Box::new(err),
-        })?;
-    let metadata_bytes =
-        serde_json::to_vec_pretty(metadata).map_err(|err| GithubMetaLoadError::WriteCacheFile {
-            path: paths.generation_store.join("current.json"),
-            source: Box::new(err),
-        })?;
+    let sidecar_bytes = serde_json::to_vec_pretty(&sidecar)
+        .map_err(|err| write_error(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))?;
+    let metadata_bytes = serialize_metadata(metadata, GITHUB_META_META_READ_LIMIT, |metadata| {
+        metadata.validator_scope = None;
+        metadata.etag = None;
+        metadata.last_modified = None;
+    })
+    .map_err(|err| write_error(std::io::Error::new(std::io::ErrorKind::InvalidData, err)))?;
     stage_generation(
         &paths.generation_store,
         &paths.cache_root,
         &[
-            GenerationFile {
-                name: GENERATION_RAW_FILE,
-                contents: raw,
-            },
-            GenerationFile {
-                name: GENERATION_CATEGORY_FILE,
-                contents: &sidecar_bytes,
-            },
-            GenerationFile {
-                name: GENERATION_META_FILE,
-                contents: &metadata_bytes,
-            },
+            GenerationFile::bounded(GENERATION_RAW_FILE, raw, GITHUB_META_CACHE_READ_LIMIT)
+                .map_err(write_error)?,
+            GenerationFile::bounded(
+                GENERATION_CATEGORY_FILE,
+                &sidecar_bytes,
+                GITHUB_META_CATEGORY_READ_LIMIT,
+            )
+            .map_err(write_error)?,
+            GenerationFile::bounded(
+                GENERATION_META_FILE,
+                &metadata_bytes,
+                GITHUB_META_META_READ_LIMIT,
+            )
+            .map_err(write_error)?,
         ],
         previous_generation,
     )
-    .map_err(|err| GithubMetaLoadError::WriteCacheFile {
-        path: paths.generation_store.join("current.json"),
-        source: Box::new(err),
-    })
+    .map_err(write_error)
 }
 
 fn prepared_github_fallback(cached: GithubMetaCache) -> PreparedGithubMetaLoad {
@@ -927,6 +929,152 @@ mod tests {
             .next()
             .expect("current GitHub cache generation")
             .directory
+    }
+
+    #[test]
+    fn metadata_budget_keeps_exact_limit_and_sheds_oversized_validators() {
+        let env = BTreeMap::new();
+        let mode = GithubMetaCategoryMode::All;
+        let body = br#"{"api":["192.0.2.0/24"]}"#;
+        for oversized in [false, true] {
+            let temp = TempDir::new().expect("cache");
+            let mut response = network_response(body);
+            let mut metadata = GithubMetaCacheMetadata {
+                url: TEST_GITHUB_META_URL.into(),
+                validator_scope: response.validator_scope.clone(),
+                etag: Some(String::new()),
+                last_modified: response.last_modified.clone(),
+                sha256_raw: sha256_hex(body),
+            };
+            let limit = GITHUB_META_META_READ_LIMIT;
+            let remaining = limit - serde_json::to_vec_pretty(&metadata).expect("JSON").len();
+            let etag = if oversized {
+                "\\".repeat(remaining / 2 + 1)
+            } else {
+                "x".repeat(remaining)
+            };
+            metadata.etag = Some(etag.clone());
+            response.etag = Some(etag);
+            assert_eq!(
+                serde_json::to_vec_pretty(&metadata).expect("JSON").len() > limit,
+                oversized
+            );
+            let loaded = load_github_meta_safelist(
+                &MockHttpClient::new(vec![Ok(response)]),
+                temp.path(),
+                TEST_GITHUB_META_URL,
+                &mode,
+                &env,
+            )
+            .expect("publish valid metadata");
+            if oversized {
+                metadata.validator_scope = None;
+                metadata.etag = None;
+                metadata.last_modified = None;
+            }
+            assert!(
+                loaded.metadata.as_ref() == Some(&metadata),
+                "returned metadata must match the persisted validator policy"
+            );
+            let saved = read_bytes_with_limit(
+                &current_generation_dir(temp.path()).join(super::GENERATION_META_FILE),
+                limit,
+            )
+            .expect("bounded metadata");
+            assert!(
+                saved == serde_json::to_vec_pretty(&metadata).expect("JSON"),
+                "saved metadata must match the persisted validator policy"
+            );
+            let offline =
+                read_github_meta_for_preview(None, temp.path(), TEST_GITHUB_META_URL, &mode, &env);
+            assert_eq!(offline.primary.provenance, SourceProvenance::Cache);
+            assert_eq!(offline.primary.networks, loaded.networks);
+            let outage = MockHttpClient::new(vec![Err(HttpClientError::Request {
+                reason: "offline".into(),
+            })]);
+            let cached =
+                load_github_meta_safelist(&outage, temp.path(), TEST_GITHUB_META_URL, &mode, &env)
+                    .expect("outage fallback");
+            assert_eq!(cached.source, GithubMetaSource::FallbackCache);
+            assert_eq!(cached.networks, loaded.networks);
+            let requests = outage.requests();
+            assert_eq!(requests[0].validator_scope, metadata.validator_scope);
+            assert_eq!(requests[0].if_none_match, metadata.etag);
+            assert_eq!(requests[0].if_modified_since, metadata.last_modified);
+        }
+    }
+
+    #[test]
+    fn unsalvageable_category_sidecar_preserves_selected_generations_and_requires_fallback() {
+        let env = BTreeMap::new();
+        let temp = TempDir::new().expect("cache");
+        let raw = |category: &str, network: &str| format!(r#"{{"{category}":["{network}"]}}"#);
+        let mut sidecar = GithubMetaCategorySidecar {
+            mode: "selected".into(),
+            categories: vec![String::new()],
+        };
+        let category = "x".repeat(
+            GITHUB_META_CATEGORY_READ_LIMIT - serde_json::to_vec(&sidecar).expect("JSON").len(),
+        );
+        sidecar.categories[0] = category.clone();
+        let sidecar_bytes = serde_json::to_vec(&sidecar).expect("compact sidecar");
+        assert_eq!(sidecar_bytes.len(), GITHUB_META_CATEGORY_READ_LIMIT);
+
+        let mode = GithubMetaCategoryMode::Explicit(vec![category.clone()]);
+        let url = TEST_GITHUB_META_URL;
+        let client = || {
+            MockHttpClient::new(vec![Ok(network_response(
+                raw(&category, "192.0.2.0/24").as_bytes(),
+            ))])
+        };
+        let rejected = load_github_meta_safelist(&client(), temp.path(), url, &mode, &env)
+            .expect_err("no fallback");
+        assert!(matches!(
+            rejected,
+            super::GithubMetaLoadError::WriteCacheFile { .. }
+        ));
+        let store = CachePaths::from_cache_dir(temp.path()).generation_store;
+        assert!(!store.exists());
+
+        let mut previous = None;
+        for network in ["198.51.100.0/24", "203.0.113.0/24"] {
+            let raw = raw(&category, network);
+            let metadata = serde_json::to_vec(&GithubMetaCacheMetadata {
+                url: url.into(),
+                validator_scope: None,
+                etag: None,
+                last_modified: None,
+                sha256_raw: sha256_hex(raw.as_bytes()),
+            })
+            .expect("metadata");
+            previous = Some(
+                commit_generation(
+                    &store,
+                    &[
+                        GenerationFile {
+                            name: super::GENERATION_RAW_FILE,
+                            contents: raw.as_bytes(),
+                        },
+                        GenerationFile {
+                            name: super::GENERATION_CATEGORY_FILE,
+                            contents: &sidecar_bytes,
+                        },
+                        GenerationFile {
+                            name: super::GENERATION_META_FILE,
+                            contents: &metadata,
+                        },
+                    ],
+                    previous.as_deref(),
+                )
+                .expect("selected generation"),
+            );
+        }
+        let before = snapshot(temp.path());
+        let fallback = load_github_meta_safelist(&client(), temp.path(), url, &mode, &env)
+            .expect("usable fallback");
+        assert_eq!(fallback.source, GithubMetaSource::FallbackCache);
+        assert_eq!(fallback.networks[0].to_string(), "203.0.113.0/24");
+        assert!(snapshot(temp.path()) == before, "cache generations changed");
     }
 
     #[test]

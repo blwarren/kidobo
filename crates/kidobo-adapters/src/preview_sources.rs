@@ -119,7 +119,7 @@ fn remote(
     let mut notices = Vec::new();
     for chunk in urls.chunks(MAX_REMOTE_FETCH_WORKERS) {
         context.sync.cancellation.check()?;
-        let results = read_chunk(context, chunk, client.as_ref());
+        let results = read_chunk(context, chunk, client.as_ref())?;
         context.sync.cancellation.check()?;
         for RemoteRead { url, result } in results {
             let loaded = match result {
@@ -180,28 +180,34 @@ fn read_chunk<'a>(
     context: &PreviewSourceContext<'_>,
     urls: &[&'a str],
     client: Option<&ReqwestHttpClient>,
-) -> Vec<RemoteRead<'a>> {
-    read_chunk_with(context.sync.cancellation, urls, |url| {
-        let client = client.map(|inner| CancellableHttpClient {
-            inner,
-            cancellation: context.sync.cancellation,
-        });
-        let client = client.as_ref().map(|client| -> &dyn HttpClient { client });
-        read_iplist_for_preview(
-            client,
-            url,
-            &context.sync.paths.remote_cache_dir,
-            context.sync.env,
-            context.sync.config.ipset.maxelem.get(),
-        )
-    })
+) -> Result<Vec<RemoteRead<'a>>, AppError> {
+    read_chunk_with(
+        context.sync.cancellation,
+        urls,
+        || Ok(()),
+        |url| {
+            let client = client.map(|inner| CancellableHttpClient {
+                inner,
+                cancellation: context.sync.cancellation,
+            });
+            let client = client.as_ref().map(|client| -> &dyn HttpClient { client });
+            read_iplist_for_preview(
+                client,
+                url,
+                &context.sync.paths.remote_cache_dir,
+                context.sync.env,
+                context.sync.config.ipset.maxelem.get(),
+            )
+        },
+    )
 }
 
 fn read_chunk_with<'a, F>(
     cancellation: &dyn kidobo_app::ports::Cancellation,
     urls: &[&'a str],
+    mut before_spawn: impl FnMut() -> std::io::Result<()>,
     read: F,
-) -> Vec<RemoteRead<'a>>
+) -> Result<Vec<RemoteRead<'a>>, AppError>
 where
     F: Fn(&'a str) -> Result<ReadOnlyIplist, ReadOnlyIplistError> + Sync,
 {
@@ -213,17 +219,25 @@ where
                 break;
             }
             let read = &read;
-            scope.spawn(move || {
-                if !cancellation.is_cancelled() {
-                    *result = Some(RemoteRead {
-                        url,
-                        result: read(url),
-                    });
-                }
-            });
+            before_spawn()
+                .and_then(|()| {
+                    thread::Builder::new().spawn_scoped(scope, move || {
+                        if !cancellation.is_cancelled() {
+                            *result = Some(RemoteRead {
+                                url,
+                                result: read(url),
+                            });
+                        }
+                    })
+                })
+                .map_err(|source| AppError::SourceWorker {
+                    provider: BuiltinSource::Remote.descriptor().id,
+                    source,
+                })?;
         }
-    });
-    results.into_iter().flatten().collect()
+        Ok::<(), AppError>(())
+    })?;
+    Ok(results.into_iter().flatten().collect())
 }
 
 fn github(
@@ -416,6 +430,7 @@ mod tests {
         let results = read_chunk_with(
             &cancelled,
             &["https://a.test", "https://b.test", "https://c.test"],
+            || Ok(()),
             |_| {
                 reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Ok(ReadOnlyIplist {
@@ -424,7 +439,8 @@ mod tests {
                     notices: Vec::new(),
                 })
             },
-        );
+        )
+        .expect("cancel without starting a worker");
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(cancelled.0.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(results.len(), 0);
@@ -440,17 +456,68 @@ mod tests {
         }
         let cancelled = CancelAfterSpawn(std::sync::atomic::AtomicUsize::new(0));
         let reads = std::sync::atomic::AtomicUsize::new(0);
-        let results = read_chunk_with(&cancelled, &["https://a.test"], |_| {
-            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(ReadOnlyIplist {
-                networks: Vec::new(),
-                provenance: SourceProvenance::Unavailable,
-                notices: Vec::new(),
-            })
-        });
+        let results = read_chunk_with(
+            &cancelled,
+            &["https://a.test"],
+            || Ok(()),
+            |_| {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(ReadOnlyIplist {
+                    networks: Vec::new(),
+                    provenance: SourceProvenance::Unavailable,
+                    notices: Vec::new(),
+                })
+            },
+        )
+        .expect("cancel before cache reads");
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(cancelled.0.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(results.len(), 0);
+    }
+
+    #[test]
+    fn preview_worker_startup_failure_discards_partial_remote_results() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for failed_launch in [1, 2] {
+            let entered = Barrier::new(2);
+            let finished = AtomicUsize::new(0);
+            let mut launches = 0;
+            let result = read_chunk_with(
+                &kidobo_app::ports::NoCancellation,
+                &["https://a.test", "https://b.test", "https://c.test"],
+                || {
+                    launches += 1;
+                    if launches == failed_launch {
+                        if failed_launch > 1 {
+                            entered.wait();
+                        }
+                        return Err(std::io::Error::other("fixture worker startup failure"));
+                    }
+                    Ok(())
+                },
+                |url| {
+                    assert_eq!(url, "https://a.test");
+                    entered.wait();
+                    finished.fetch_add(1, Ordering::Relaxed);
+                    Ok(ReadOnlyIplist {
+                        networks: Vec::new(),
+                        provenance: SourceProvenance::Cache,
+                        notices: Vec::new(),
+                    })
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(AppError::SourceWorker {
+                    provider: "remote-feeds",
+                    source,
+                }) if source.to_string() == "fixture worker startup failure"
+            ));
+            assert_eq!(launches, failed_launch);
+            assert_eq!(finished.load(Ordering::Relaxed), failed_launch - 1);
+        }
     }
 
     #[test]

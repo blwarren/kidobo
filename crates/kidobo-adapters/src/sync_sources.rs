@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -358,49 +358,29 @@ where
 
     for chunk in unique_urls.chunks(MAX_REMOTE_FETCH_WORKERS) {
         cancellation.check()?;
-        let worker_count = remote_fetch_worker_count(chunk.len());
-        let next_idx = AtomicUsize::new(0);
-        let results = Mutex::new(Vec::with_capacity(chunk.len()));
-        thread::scope(|scope| {
-            for _ in 0..worker_count {
-                scope.spawn(|| {
-                    loop {
-                        if cancellation.is_cancelled() {
-                            break;
-                        }
-                        let index = next_idx.fetch_add(1, Ordering::Relaxed);
-                        let Some(url) = chunk.get(index) else {
-                            break;
-                        };
-                        let url = *url;
-                        let result =
-                            prepare_iplist_with_cache(&http_client, url, cache_dir, env, maxelem)
-                                .map_err(|error| AppError::CacheStaging {
-                                    provider: source_id,
-                                    source: Box::new(RemoteFeedError {
-                                        url: kidobo_core::url_redaction::redact_http_url(url),
-                                        source: error,
-                                    }),
-                                });
-                        results
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push((index, url.to_string(), result));
-                    }
-                });
-            }
-        });
-
+        let chunk_results = collect_remote_chunk(
+            chunk,
+            remote_fetch_worker_count(chunk.len()),
+            cancellation,
+            || Ok(()),
+            |url| {
+                prepare_iplist_with_cache(&http_client, url, cache_dir, env, maxelem).map_err(
+                    |error| AppError::CacheStaging {
+                        provider: source_id,
+                        source: Box::new(RemoteFeedError {
+                            url: kidobo_core::url_redaction::redact_http_url(url),
+                            source: error,
+                        }),
+                    },
+                )
+            },
+        )?;
         cancellation.check()?;
 
-        let mut chunk_results = results
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        chunk_results.sort_unstable_by_key(|(index, _, _)| *index);
         for (_, label, result) in chunk_results {
             let prepared = result?;
             observations.push(SourceObservation {
-                label,
+                label: label.to_owned(),
                 provenance: remote_provenance(prepared.loaded.source),
             });
             for network in prepared.loaded.networks {
@@ -428,6 +408,50 @@ where
         fallback_failure: None,
         observations,
     })
+}
+
+fn collect_remote_chunk<'a, T: Send>(
+    urls: &[&'a str],
+    worker_count: usize,
+    cancellation: &dyn kidobo_app::ports::Cancellation,
+    mut before_spawn: impl FnMut() -> std::io::Result<()>,
+    load: impl Fn(&str) -> T + Sync,
+) -> Result<Vec<(usize, &'a str, T)>, AppError> {
+    let next_idx = AtomicUsize::new(0);
+    let launch_failed = AtomicBool::new(false);
+    let results = Mutex::new(Vec::with_capacity(urls.len()));
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let started = before_spawn().and_then(|()| {
+                thread::Builder::new().spawn_scoped(scope, || {
+                    while !launch_failed.load(Ordering::Relaxed) && !cancellation.is_cancelled() {
+                        let index = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(&url) = urls.get(index) else {
+                            break;
+                        };
+                        let result = load(url);
+                        results
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push((index, url, result));
+                    }
+                })
+            });
+            if let Err(source) = started {
+                launch_failed.store(true, Ordering::Relaxed);
+                return Err(AppError::SourceWorker {
+                    provider: BuiltinSource::Remote.descriptor().id,
+                    source,
+                });
+            }
+        }
+        Ok(())
+    })?;
+    let mut completed = results
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    completed.sort_unstable_by_key(|(index, _, _)| *index);
+    Ok(completed)
 }
 
 pub(crate) fn remote_aggregate_limit(maxelem: u32) -> usize {
@@ -795,6 +819,46 @@ mod tests {
             MAX_REMOTE_FETCH_WORKERS
         );
         assert_eq!(remote_fetch_worker_count_for(2, 0), 1);
+    }
+
+    #[test]
+    fn worker_startup_failure_discards_partial_remote_results() {
+        for failed_launch in [1, 2] {
+            let entered = std::sync::Barrier::new(2);
+            let started = AtomicUsize::new(0);
+            let finished = AtomicUsize::new(0);
+            let mut launches = 0;
+            let result = super::collect_remote_chunk(
+                &["https://example.test/feed"],
+                3,
+                &kidobo_app::ports::NoCancellation,
+                || {
+                    launches += 1;
+                    if launches == failed_launch {
+                        if failed_launch > 1 {
+                            entered.wait();
+                        }
+                        return Err(std::io::Error::other("fixture worker startup failure"));
+                    }
+                    Ok(())
+                },
+                |_| {
+                    started.fetch_add(1, Ordering::Relaxed);
+                    entered.wait();
+                    finished.fetch_add(1, Ordering::Relaxed);
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(kidobo_app::AppError::SourceWorker {
+                    provider: "remote-feeds",
+                    source,
+                }) if source.to_string() == "fixture worker startup failure"
+            ));
+            assert_eq!(launches, failed_launch);
+            assert_eq!(started.load(Ordering::Relaxed), failed_launch - 1);
+            assert_eq!(finished.load(Ordering::Relaxed), failed_launch - 1);
+        }
     }
 
     #[test]

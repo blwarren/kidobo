@@ -47,6 +47,7 @@ pub(crate) fn classify_source_failure(
         || matches!(
             error,
             AppError::Interrupted
+                | AppError::SourceWorker { .. }
                 | AppError::SourceAggregateBudgetExceeded { .. }
                 | AppError::CacheStaging { .. }
                 | AppError::PreviewSourceBudget { .. }

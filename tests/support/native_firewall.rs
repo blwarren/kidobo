@@ -1,5 +1,6 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
 use std::process::Output;
 
 use kidobo_adapters::limited_io::read_to_string_with_limit;
@@ -53,6 +54,14 @@ impl Fixture {
         fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).expect("executable sudo");
         let fixture = Self { root };
         fs::create_dir(fixture.root.path().join("firewall")).expect("create firewall state");
+        for tool in [
+            "iptables-nft",
+            "ip6tables-nft",
+            "iptables-legacy",
+            "ip6tables-legacy",
+        ] {
+            fs::create_dir_all(fixture.iptables_path(tool, "")).expect("create filter state");
+        }
         for family in ["ip", "ip6"] {
             fs::write(
                 fixture.root.path().join(format!("firewall/host-{family}")),
@@ -65,15 +74,55 @@ impl Fixture {
     }
 
     pub(super) fn configure(&self, backend: &str, enable_ipv6: bool) {
+        self.configure_set(backend, enable_ipv6, "kidobo");
+    }
+
+    pub(super) fn configure_set(&self, backend: &str, enable_ipv6: bool, set: &str) {
         fs::write(
             self.root.path().join("config/config.toml"),
             format!(
-                "[ipset]\nset_name = 'kidobo'\nenable_ipv6 = {enable_ipv6}\n\
+                "[ipset]\nset_name = '{set}'\nenable_ipv6 = {enable_ipv6}\n\
                  [safe]\ninclude_github_meta = false\n\
                  [firewall]\nbackend = '{backend}'\n"
             ),
         )
         .expect("write firewall config");
+    }
+
+    pub(super) fn iptables_path(&self, tool: &str, chain: &str) -> PathBuf {
+        let (root, family) = if let Some(family) = tool.strip_suffix("-legacy") {
+            (self.root.path().join("firewall/xtables"), family)
+        } else {
+            (
+                self.root.path().to_path_buf(),
+                tool.strip_suffix("-nft").unwrap_or(tool),
+            )
+        };
+        root.join("cache")
+            .join(format!("test-{family}"))
+            .join(chain)
+    }
+
+    pub(super) fn use_legacy_aliases(&self) {
+        for (family, proc_file) in [("ip", "ip_tables_names"), ("ip6", "ip6_tables_names")] {
+            fs::write(
+                self.root.path().join(format!("firewall/alias-{family}")),
+                "legacy\n",
+            )
+            .expect("set iptables alias");
+            fs::write(self.root.path().join(proc_file), "filter\n")
+                .expect("activate legacy filter");
+        }
+    }
+
+    pub(super) fn use_nft_aliases(&self) {
+        for family in ["ip", "ip6"] {
+            fs::write(
+                self.root.path().join(format!("firewall/alias-{family}")),
+                "nft\n",
+            )
+            .expect("set iptables alias");
+        }
     }
 
     pub(super) fn run(&self, args: &[&str], fault: Option<&str>) -> Output {

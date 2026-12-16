@@ -1,7 +1,7 @@
 //! IRR prefix collection via the packaged bgpq4 executable.
 use super::AsnError;
 use crate::command_runner::{
-    CommandExecutor, CommandRequest, ProcessStatus, SystemCommandExecutor,
+    CommandExecutor, CommandRequest, CommandRunnerError, ProcessStatus, SystemCommandExecutor,
 };
 use kidobo_app::ports::Cancellation;
 use kidobo_core::AddressFamily;
@@ -34,7 +34,12 @@ impl<E: CommandExecutor> Bgpq4AsnPrefixResolver<E> {
         Self { executor, timeout }
     }
 
-    fn run_bgpq4(&self, asn: u32, family_flag: &str) -> Result<Vec<CanonicalCidr>, AsnError> {
+    fn run_bgpq4(
+        &self,
+        asn: u32,
+        family_flag: &str,
+        requests: &mut u64,
+    ) -> Result<Vec<CanonicalCidr>, AsnError> {
         let asn_token = format!("AS{asn}");
         let request = CommandRequest {
             program: "bgpq4".into(),
@@ -48,13 +53,14 @@ impl<E: CommandExecutor> Bgpq4AsnPrefixResolver<E> {
         };
 
         let command = crate::command_common::display_command(&request.program, &request.args);
-        let result = self
-            .executor
-            .execute(&request)
-            .map_err(|err| AsnError::ResolveFailed {
-                asn,
-                reason: err.to_string(),
-            })?;
+        let result = self.executor.execute(&request);
+        if !matches!(&result, Err(CommandRunnerError::Spawn { .. })) {
+            *requests += 1;
+        }
+        let result = result.map_err(|err| AsnError::ResolveFailed {
+            asn,
+            reason: err.to_string(),
+        })?;
 
         if result.status != ProcessStatus::Exited(0) {
             let stderr = result.stderr.trim();
@@ -99,13 +105,11 @@ impl<E: CommandExecutor> Bgpq4AsnPrefixResolver<E> {
         cancellation: &dyn Cancellation,
         requests: &mut u64,
     ) -> Result<Vec<CanonicalCidr>, AsnError> {
-        *requests += 1;
-        let mut prefixes = self.run_bgpq4(asn, "-4")?;
+        let mut prefixes = self.run_bgpq4(asn, "-4", requests)?;
         if cancellation.is_cancelled() {
             return Err(AsnError::Interrupted);
         }
-        *requests += 1;
-        prefixes.extend(self.run_bgpq4(asn, "-6")?);
+        prefixes.extend(self.run_bgpq4(asn, "-6", requests)?);
         prefixes.sort_unstable();
         prefixes.dedup();
         if prefixes.is_empty() {

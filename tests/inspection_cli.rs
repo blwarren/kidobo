@@ -349,6 +349,39 @@ fn native_check_uses_nft_and_reports_an_overlap_as_unknown() {
 }
 
 #[test]
+fn native_inspection_detects_legacy_rules_restored_after_a_completed_switch() {
+    let fixture = native_check_fixture();
+    let receipt_path = fixture.temp.path().join("kidobo-firewall-backend.json");
+    let receipt = r#"{"version":2,"native":true,"pending":false,"legacy":[]}"#;
+    fs::write(&receipt_path, receipt).expect("seed completed receipt");
+    fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600))
+        .expect("make receipt private");
+    fixture.write_tool(
+        "iptables-legacy",
+        r#"[ "$*" = "-S" ] || exit 95
+printf '%s\n' '-P INPUT ACCEPT' '-N kidobo-input' '-A INPUT -j kidobo-input'"#,
+    );
+    let check = || fixture.run(&["check", IPSET_MEMBERSHIP, "--format", "json"], &[]);
+    let before = check();
+    assert!(before.status.success(), "{before:?}");
+    assert_eq!(json_output(&before)["verdict"], "blocked");
+    assert!(!fixture.tool_log().contains("iptables-legacy"));
+
+    fs::write(fixture.temp.path().join("ip_tables_names"), "filter\n")
+        .expect("restore legacy filter");
+    let after = check();
+    assert_eq!(after.status.code(), Some(1), "{after:?}");
+    let report = json_output(&after);
+    assert_eq!(report["verdict"], "unknown");
+    assert_eq!(report["family"]["enforcement"], "unknown");
+    assert!(fixture.tool_log().contains("iptables-legacy -S"));
+    assert_eq!(
+        read_to_string_with_limit(&receipt_path, 1024).expect("receipt"),
+        receipt
+    );
+}
+
+#[test]
 fn native_check_waits_for_slow_membership_verdicts() {
     let fixture = native_check_fixture();
 

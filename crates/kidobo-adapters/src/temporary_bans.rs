@@ -1,6 +1,7 @@
 //! Bounded temporary-ban persistence and the production wall clock.
 
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,7 +9,10 @@ use kidobo_app::AppError;
 use kidobo_app::temporary_bans::{Clock, TemporaryBanReader, TemporaryBanRepository};
 use kidobo_core::temporary_bans::{TemporaryBans, parse_temporary_bans, serialize_temporary_bans};
 
-use crate::limited_io::{read_optional_string_with_limit, write_string_atomic_with_limit};
+use crate::limited_io::{
+    AtomicWriteError, parent_directory, read_optional_string_with_limit, sync_directory,
+    write_bytes_atomic_with_publication,
+};
 
 /// Maximum accepted temporary-ban state size, matching the local blocklist bound.
 pub const TEMPORARY_BANS_READ_LIMIT: usize = 16 * 1024 * 1024;
@@ -32,6 +36,13 @@ impl TemporaryBanRepository for FileTemporaryBanRepository {
     fn save(&self, path: &Path, state: &TemporaryBans) -> Result<(), AppError> {
         save_with_limit(path, state, TEMPORARY_BANS_READ_LIMIT)
     }
+
+    fn confirm_durable(&self, path: &Path) -> Result<(), AppError> {
+        match sync_directory(parent_directory(path)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result.map_err(|source| durability_error(path, source)),
+        }
+    }
 }
 
 fn save_with_limit(path: &Path, state: &TemporaryBans, limit: usize) -> Result<(), AppError> {
@@ -48,13 +59,23 @@ fn save_with_limit(path: &Path, state: &TemporaryBans, limit: usize) -> Result<(
     {
         fs::create_dir_all(parent).map_err(|error| state_error(path, error))?;
     }
-    write_string_atomic_with_limit(path, &contents, limit).map_err(|error| state_error(path, error))
+    write_bytes_atomic_with_publication(path, contents.as_bytes()).map_err(|error| match error {
+        AtomicWriteError::BeforePublication(source) => state_error(path, source),
+        AtomicWriteError::AfterPublication(source) => durability_error(path, source),
+    })
 }
 
 fn state_error(path: &Path, error: impl std::fmt::Display) -> AppError {
     AppError::TemporaryBans {
         path: path.to_path_buf(),
         reason: error.to_string(),
+    }
+}
+
+fn durability_error(path: &Path, source: io::Error) -> AppError {
+    AppError::TemporaryBanDurability {
+        path: path.to_path_buf(),
+        source,
     }
 }
 
@@ -94,6 +115,8 @@ mod tests {
             repository.load(&path).expect("missing"),
             TemporaryBans::default()
         );
+        repository.confirm_durable(&path).expect("missing parent");
+        assert!(!path.parent().expect("parent").exists());
         assert!(!path.exists());
         let mut state = TemporaryBans::default();
         state
@@ -108,6 +131,41 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn published_temporary_state_remains_visible_until_directory_sync_can_be_confirmed() {
+        let root = tempfile::tempdir().expect("root");
+        let path = root.path().join("temporary-bans.toml");
+        let repository = FileTemporaryBanRepository;
+        let mut state = TemporaryBans::default();
+        state.asns.insert(64496, 1234);
+        repository.save(&path, &state).expect("original state");
+        state.asns.clear();
+
+        let failure = || io::Error::from_raw_os_error(nix::libc::EIO);
+        let after_publication =
+            crate::limited_io::directory_sync_test::fail_once_at(root.path(), failure(), || {
+                repository.save(&path, &state)
+            });
+        assert!(matches!(
+            after_publication,
+            Err(AppError::TemporaryBanDurability { path: failed, source })
+                if failed == path && source.raw_os_error() == Some(nix::libc::EIO)
+        ));
+        assert_eq!(repository.load(&path).expect("visible state"), state);
+
+        let unconfirmed =
+            crate::limited_io::directory_sync_test::fail_once_at(root.path(), failure(), || {
+                repository.confirm_durable(&path)
+            });
+        assert!(matches!(
+            unconfirmed,
+            Err(AppError::TemporaryBanDurability { path: failed, source })
+                if failed == path && source.raw_os_error() == Some(nix::libc::EIO)
+        ));
+        repository.confirm_durable(&path).expect("confirmed retry");
+        assert_eq!(repository.load(&path).expect("durable state"), state);
     }
 
     #[test]

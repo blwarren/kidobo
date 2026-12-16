@@ -50,7 +50,7 @@ pub enum FirewallFamily {
 }
 
 impl FirewallFamily {
-    fn binary(self) -> &'static str {
+    pub(crate) fn binary(self) -> &'static str {
         match self {
             Self::Ipv4 => "iptables",
             Self::Ipv6 => "ip6tables",

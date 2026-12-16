@@ -299,6 +299,10 @@ pub fn execute_unban_asn(
         dependencies
             .temporary_bans
             .save(&temporary_path, &temporary)?;
+    } else {
+        dependencies
+            .temporary_bans
+            .confirm_durable(&temporary_path)?;
     }
     let update = if temporary_changed
         && !requested_asns
