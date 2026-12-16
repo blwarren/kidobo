@@ -95,6 +95,12 @@ pub fn load_blocklist_networks(path: &Path) -> Result<Vec<CanonicalCidr>, AppErr
         .map_err(|error| map_invalid_blocklist_line(path, error))
 }
 
+pub(crate) fn validate_blocklist_networks(path: &Path) -> Result<(), AppError> {
+    parsed_networks(&read_contents(path)?)
+        .try_for_each(|network| network.map(|_| ()))
+        .map_err(|error| map_invalid_blocklist_line(path, error))
+}
+
 pub(crate) fn validate_existing_blocklist(path: &Path) -> io::Result<bool> {
     let Some(contents) = read_optional_string_with_limit(path, BLOCKLIST_READ_LIMIT)? else {
         return Ok(false);

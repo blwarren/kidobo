@@ -40,6 +40,15 @@ pub struct SavedBanSources {
     pub temporary: TemporaryBans,
 }
 
+/// Required handling of the permanent local blocklist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalBanSelection {
+    /// Validate each record and retain it for the selected inventory.
+    Include,
+    /// Report the same file and line errors without collecting excluded records.
+    ValidateOnly,
+}
+
 /// Read-only capability that cannot fetch feeds, resolve ASNs, or write source state.
 pub trait SavedBanReader {
     /// Reads the local blocklist and temporary state using their existing validation rules.
@@ -48,7 +57,11 @@ pub trait SavedBanReader {
     ///
     /// Returns an error for unreadable, oversized, or invalid saved source state. Missing source
     /// files represent empty state and are not created.
-    fn read(&self, paths: &ResolvedPaths) -> Result<SavedBanSources, AppError>;
+    fn read(
+        &self,
+        paths: &ResolvedPaths,
+        local: LocalBanSelection,
+    ) -> Result<SavedBanSources, AppError>;
 }
 
 /// Selection and output bound for a saved-ban inventory.
@@ -112,14 +125,19 @@ pub fn execute(
     let mut config = dependencies.configs.load(&paths.config_file)?;
     dependencies.cancellation.check()?;
     let cutoff = dependencies.clock.now_unix_secs()?;
-    let mut sources = dependencies.reader.read(&paths)?;
+    let local = if request.asn_only || request.lifetime == BanLifetimeFilter::Temporary {
+        LocalBanSelection::ValidateOnly
+    } else {
+        LocalBanSelection::Include
+    };
+    let mut sources = dependencies.reader.read(&paths, local)?;
     dependencies.cancellation.check()?;
     let mut records = Vec::new();
     let limit = request.limit.unwrap_or(usize::MAX);
     let mut total = 0;
 
     if !request.asn_only {
-        if request.lifetime != BanLifetimeFilter::Temporary {
+        if local == LocalBanSelection::Include {
             sources.local.sort_unstable();
             sources.local.dedup();
             total += sources.local.len();
@@ -236,7 +254,11 @@ mod tests {
     struct Reader;
 
     impl SavedBanReader for Reader {
-        fn read(&self, paths: &ResolvedPaths) -> Result<SavedBanSources, AppError> {
+        fn read(
+            &self,
+            paths: &ResolvedPaths,
+            _: LocalBanSelection,
+        ) -> Result<SavedBanSources, AppError> {
             assert_eq!(
                 paths.blocklist_file,
                 Path::new("/fixture/data/blocklist.txt")
@@ -255,7 +277,11 @@ mod tests {
     struct UnreachableReader;
 
     impl SavedBanReader for UnreachableReader {
-        fn read(&self, _: &ResolvedPaths) -> Result<SavedBanSources, AppError> {
+        fn read(
+            &self,
+            _: &ResolvedPaths,
+            _: LocalBanSelection,
+        ) -> Result<SavedBanSources, AppError> {
             panic!("source reader must not be reached");
         }
     }
