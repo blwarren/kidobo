@@ -40,7 +40,12 @@ pub(crate) fn parse_remote_cidrs_bounded(
     limits: RemoteFeedLimits,
 ) -> Result<ParsedRemoteCidrs, RemoteParseError> {
     let text = String::from_utf8_lossy(raw);
-    let mut parsed = BTreeSet::new();
+    let mut networks = Vec::new();
+    let mut sorted = true;
+    // Only small maxelem settings can exhaust the unique budget before the line
+    // budget. In that case count distinct entries as they arrive to preserve
+    // which error wins when a later line also exceeds the line budget.
+    let mut distinct = (limits.unique_cidrs < limits.data_lines).then(BTreeSet::new);
     let mut data_lines = 0_usize;
     let mut invalid_lines = 0_usize;
 
@@ -65,22 +70,38 @@ pub(crate) fn parse_remote_cidrs_bounded(
             continue;
         };
         if let Some(cidr) = parse_ip_cidr_token(token) {
-            parsed.insert(cidr);
-            if parsed.len() > limits.unique_cidrs {
-                return Err(RemoteParseError::UniqueCidrs {
-                    observed: parsed.len(),
-                    limit: limits.unique_cidrs,
-                });
+            if let Some(seen) = &mut distinct {
+                seen.insert(cidr);
+                if seen.len() > limits.unique_cidrs {
+                    return Err(RemoteParseError::UniqueCidrs {
+                        observed: seen.len(),
+                        limit: limits.unique_cidrs,
+                    });
+                }
+            } else {
+                if let Some(&previous) = networks.last() {
+                    if previous == cidr {
+                        continue;
+                    }
+                    sorted &= previous < cidr;
+                }
+                networks.push(cidr);
             }
         } else {
             invalid_lines += 1;
         }
     }
-    if data_lines > 0 && parsed.is_empty() {
+    if let Some(seen) = distinct {
+        networks = seen.into_iter().collect();
+    } else if !sorted {
+        networks.sort_unstable();
+        networks.dedup();
+    }
+    if data_lines > 0 && networks.is_empty() {
         return Err(RemoteParseError::NoValidNetworks);
     }
     Ok(ParsedRemoteCidrs {
-        networks: parsed.into_iter().collect(),
+        networks,
         invalid_lines,
     })
 }
@@ -101,4 +122,55 @@ pub(crate) fn format_normalized_cidrs(cidrs: &[CanonicalCidr]) -> String {
         let _write_result = write!(normalized, "{cidr}");
     }
     normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_order_feeds_keep_canonical_order_and_invalid_counts() {
+        let body = b"2001:db8::1\n192.0.2.2\ninvalid\n192.0.2.2/32\n192.0.2.1\n2001:db8::1\n";
+        for maxelem in [100, 500_000] {
+            let parsed = parse_remote_cidrs_bounded(body, RemoteFeedLimits::from_maxelem(maxelem))
+                .expect("parse");
+            assert_eq!(parsed.invalid_lines, 1);
+            assert_eq!(
+                format_normalized_cidrs(&parsed.networks),
+                "192.0.2.1/32\n192.0.2.2/32\n2001:db8::1/128"
+            );
+        }
+    }
+
+    #[test]
+    fn first_budget_violation_counts_duplicate_and_invalid_lines() {
+        let body = b"192.0.2.1\n192.0.2.1\ninvalid\n192.0.2.2\n192.0.2.3";
+        for (unique_cidrs, error) in [
+            (
+                1,
+                RemoteParseError::UniqueCidrs {
+                    observed: 2,
+                    limit: 1,
+                },
+            ),
+            (
+                4,
+                RemoteParseError::DataLines {
+                    observed: 5,
+                    limit: 4,
+                },
+            ),
+        ] {
+            assert_eq!(
+                parse_remote_cidrs_bounded(
+                    body,
+                    RemoteFeedLimits {
+                        data_lines: 4,
+                        unique_cidrs
+                    }
+                ),
+                Err(error)
+            );
+        }
+    }
 }

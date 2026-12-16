@@ -19,7 +19,7 @@ use crate::builtin_sources::BuiltinSource;
 use crate::github_meta::read_github_meta_for_preview;
 use crate::http_cache::{ReadOnlyIplist, ReadOnlyIplistError, read_iplist_for_preview};
 use crate::http_client::{CancellableHttpClient, HttpClient, ReqwestHttpClient};
-use crate::sync_sources::{MAX_REMOTE_FETCH_WORKERS, remote_aggregate_limit};
+use crate::sync_sources::{MAX_REMOTE_FETCH_WORKERS, RemoteAggregate, remote_aggregate_limit};
 
 struct Provider {
     source: BuiltinSource,
@@ -114,7 +114,7 @@ fn remote(
     }
     let client = client(context, user_agent);
     let limit = remote_aggregate_limit(context.sync.config.ipset.maxelem.get());
-    let mut aggregate = BTreeSet::new();
+    let mut aggregate = RemoteAggregate::default();
     let mut observations = Vec::new();
     let mut notices = Vec::new();
     for chunk in urls.chunks(MAX_REMOTE_FETCH_WORKERS) {
@@ -150,20 +150,12 @@ fn remote(
                 provenance: loaded.provenance,
             });
             notices.extend(loaded.notices);
-            for network in loaded.networks {
-                aggregate.insert(network);
-                if aggregate.len() > limit {
-                    return Err(AppError::SourceAggregateBudgetExceeded {
-                        entries: aggregate.len(),
-                        limit,
-                    });
-                }
-            }
+            aggregate.add(loaded.networks, limit)?;
         }
     }
     Ok(PreviewSourceLoad {
         primary: SyncSourceBatch {
-            networks: aggregate.into_iter().collect(),
+            networks: aggregate.finish(),
             notices,
         },
         fallback: Vec::new(),

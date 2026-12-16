@@ -14,6 +14,7 @@ use kidobo_app::source::{
     SyncSourceContext, SyncSourceDescriptor, SyncSourceLoad, SyncSourceProvider,
     SyncSourceRegistry,
 };
+use kidobo_core::network::CanonicalCidr;
 
 use crate::asn::{AsnPrefixResolver, Providers, Session};
 use crate::blocklist_file::load_blocklist_networks;
@@ -346,7 +347,7 @@ where
         .map(AsRef::as_ref)
         .filter(|url| seen_urls.insert(*url))
         .collect::<Vec<_>>();
-    let mut aggregate = BTreeSet::new();
+    let mut aggregate = RemoteAggregate::default();
     let mut pending_promotions: Vec<Box<dyn PendingCachePromotion>> = Vec::new();
     let mut observations = Vec::new();
     if unique_urls.is_empty() {
@@ -383,15 +384,7 @@ where
                 label: label.to_owned(),
                 provenance: remote_provenance(prepared.loaded.source),
             });
-            for network in prepared.loaded.networks {
-                aggregate.insert(network);
-                if aggregate.len() > aggregate_limit {
-                    return Err(AppError::SourceAggregateBudgetExceeded {
-                        entries: aggregate.len(),
-                        limit: aggregate_limit,
-                    });
-                }
-            }
+            aggregate.add(prepared.loaded.networks, aggregate_limit)?;
             if let Some(promotion) = prepared.pending_promotion {
                 pending_promotions.push(Box::new(StagedCachePromotion(promotion)));
             }
@@ -400,7 +393,7 @@ where
 
     Ok(SyncSourceLoad {
         primary: SyncSourceBatch {
-            networks: aggregate.into_iter().collect(),
+            networks: aggregate.finish(),
             notices: Vec::new(),
         },
         fallback: Vec::new(),
@@ -452,6 +445,62 @@ fn collect_remote_chunk<'a, T: Send>(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     completed.sort_unstable_by_key(|(index, _, _)| *index);
     Ok(completed)
+}
+
+/// Keep the first sorted run and append disjoint feeds directly. Buffer only
+/// new, interleaved entries, so a series of tiny feeds never repeatedly copies
+/// the large run. Both input paths supply sorted, unique networks.
+#[derive(Default)]
+pub(crate) struct RemoteAggregate {
+    run: Vec<CanonicalCidr>,
+    extra: BTreeSet<CanonicalCidr>,
+}
+
+impl RemoteAggregate {
+    pub(crate) fn add(
+        &mut self,
+        networks: Vec<CanonicalCidr>,
+        limit: usize,
+    ) -> Result<(), AppError> {
+        let exceeded = || AppError::SourceAggregateBudgetExceeded {
+            entries: limit.saturating_add(1),
+            limit,
+        };
+        if networks.is_empty() || networks == self.run {
+            return Ok(());
+        }
+        if self.extra.is_empty() && self.run.last() < networks.first() {
+            if networks.len() > limit.saturating_sub(self.run.len()) {
+                return Err(exceeded());
+            }
+            if self.run.is_empty() {
+                self.run = networks;
+            } else {
+                self.run.extend(networks);
+            }
+        } else {
+            let mut remaining = self.run.as_slice();
+            for network in networks {
+                let offset = remaining.partition_point(|item| *item < network);
+                remaining = remaining.split_at(offset).1;
+                if remaining.first() != Some(&network) {
+                    self.extra.insert(network);
+                    if self.run.len() + self.extra.len() > limit {
+                        return Err(exceeded());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<CanonicalCidr> {
+        if !self.extra.is_empty() {
+            self.run.extend(self.extra);
+            self.run.sort_unstable();
+        }
+        self.run
+    }
 }
 
 pub(crate) fn remote_aggregate_limit(maxelem: u32) -> usize {
@@ -614,6 +663,39 @@ mod tests {
                 .expect("cidr"),
             ]))
         }
+    }
+
+    #[test]
+    fn aggregate_deduplicates_interleaved_feeds_before_enforcing_capacity() {
+        let feed = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| kidobo_core::network::parse_ip_cidr_strict(item).expect("fixture"))
+                .collect::<Vec<_>>()
+        };
+        let mut aggregate = super::RemoteAggregate::default();
+        aggregate
+            .add(feed(&["192.0.2.2", "192.0.2.4"]), 4)
+            .expect("first");
+        aggregate
+            .add(feed(&["192.0.2.1", "192.0.2.2", "192.0.2.3"]), 4)
+            .expect("interleaved");
+        aggregate
+            .add(feed(&["192.0.2.1", "192.0.2.4"]), 4)
+            .expect("repeated");
+        let combined = aggregate.finish();
+        assert_eq!(
+            combined,
+            feed(&["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"])
+        );
+        let mut aggregate = super::RemoteAggregate::default();
+        assert!(matches!(
+            aggregate.add(combined, 2),
+            Err(kidobo_app::AppError::SourceAggregateBudgetExceeded {
+                entries: 3,
+                limit: 2
+            })
+        ));
     }
 
     #[test]
