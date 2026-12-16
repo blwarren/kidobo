@@ -27,7 +27,7 @@ crypto-common v0.2.2 — MIT OR Apache-2.0 (using MIT)
 ctrlc v3.5.4 — MIT OR Apache-2.0 (using MIT)
 digest v0.11.3 — MIT OR Apache-2.0 (using MIT)
 env_filter v2.1.0 — MIT OR Apache-2.0 (using MIT)
-env_logger v0.11.12 — MIT OR Apache-2.0 (using MIT)
+env_logger v0.11.13 — MIT OR Apache-2.0 (using MIT)
 equivalent v1.0.3 — Apache-2.0 OR MIT (using MIT)
 form_urlencoded v1.2.3 — MIT OR Apache-2.0 (using MIT)
 futures-channel v0.3.34 — MIT OR Apache-2.0 (using MIT)
@@ -41,10 +41,10 @@ http v1.6.0 — MIT OR Apache-2.0 (using MIT)
 http-body v1.1.0 — MIT
 http-body-util v0.1.5 — MIT
 httparse v1.10.1 — MIT OR Apache-2.0 (using MIT)
-hybrid-array v0.4.15 — MIT OR Apache-2.0 (using MIT)
+hybrid-array v0.4.16 — MIT OR Apache-2.0 (using MIT)
 hyper v1.13.1 — MIT
 hyper-rustls v0.27.10 — Apache-2.0 OR ISC OR MIT (using MIT)
-hyper-util v0.1.21 — MIT
+hyper-util v0.1.22 — MIT
 icu_collections v2.4.0 — Unicode-3.0
 icu_locale_core v2.4.0 — Unicode-3.0
 icu_normalizer v2.4.0 — Unicode-3.0
@@ -59,7 +59,7 @@ ipnet v2.12.3 — MIT OR Apache-2.0 (using MIT)
 is_terminal_polyfill v1.70.2 — MIT OR Apache-2.0 (using MIT)
 itoa v1.0.19 — MIT OR Apache-2.0 (using MIT)
 jiff v1.0.3 — Unlicense OR MIT (using MIT)
-jiff-core v1.1.0 — Unlicense OR MIT (using MIT)
+jiff-core v1.1.1 — Unlicense OR MIT (using MIT)
 libc v0.2.191 — MIT OR Apache-2.0 (using MIT)
 linux-raw-sys v0.12.1 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (using MIT)
 litemap v0.8.3 — Unicode-3.0
@@ -82,8 +82,8 @@ rustls-native-certs v0.8.5 — Apache-2.0 OR ISC OR MIT (using MIT)
 rustls-pki-types v1.16.0 — MIT OR Apache-2.0 (using MIT)
 rustls-platform-verifier v0.7.1 — MIT OR Apache-2.0 (using MIT)
 rustls-webpki v0.103.17 — ISC
-serde v1.0.228 — MIT OR Apache-2.0 (using MIT)
-serde_core v1.0.228 — MIT OR Apache-2.0 (using MIT)
+serde v1.0.230 — MIT OR Apache-2.0 (using MIT)
+serde_core v1.0.230 — MIT OR Apache-2.0 (using MIT)
 serde_json v1.0.157 — MIT OR Apache-2.0 (using MIT)
 serde_spanned v1.1.3 — MIT OR Apache-2.0 (using MIT)
 sha2 v0.11.3 — MIT OR Apache-2.0 (using MIT)
@@ -302,7 +302,7 @@ License texts and attributions
 
 aho-corasick v1.1.5/COPYING
 jiff v1.0.3/COPYING
-jiff-core v1.1.0/COPYING
+jiff-core v1.1.1/COPYING
 memchr v2.8.4/COPYING
 
 This project is dual-licensed under the Unlicense and MIT licenses.
@@ -311,7 +311,7 @@ You may use this code under the terms of either license.
 
 aho-corasick v1.1.5/LICENSE-MIT
 jiff v1.0.3/LICENSE-MIT
-jiff-core v1.1.0/LICENSE-MIT
+jiff-core v1.1.1/LICENSE-MIT
 memchr v2.8.4/LICENSE-MIT
 
 The MIT License (MIT)
@@ -346,7 +346,7 @@ clap_complete v4.6.12/LICENSE-MIT
 clap_lex v1.1.2/LICENSE-MIT
 colorchoice v1.0.6/LICENSE-MIT
 env_filter v2.1.0/LICENSE-MIT
-env_logger v0.11.12/LICENSE-MIT
+env_logger v0.11.13/LICENSE-MIT
 is_terminal_polyfill v1.70.2/LICENSE-MIT
 serde_spanned v1.1.3/LICENSE-MIT
 toml_datetime v1.1.3+spec-1.1.0/LICENSE-MIT
@@ -381,8 +381,8 @@ linux-raw-sys v0.12.1/LICENSE-MIT
 once_cell v1.21.4/LICENSE-MIT
 pin-project-lite v0.2.19/LICENSE-MIT
 rustix v1.1.6/LICENSE-MIT
-serde v1.0.228/LICENSE-MIT
-serde_core v1.0.228/LICENSE-MIT
+serde v1.0.230/LICENSE-MIT
+serde_core v1.0.230/LICENSE-MIT
 serde_json v1.0.157/LICENSE-MIT
 thiserror v2.0.21/LICENSE-MIT
 zmij v1.0.23/LICENSE-MIT
@@ -1434,7 +1434,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-hybrid-array v0.4.15/LICENSE-MIT
+hybrid-array v0.4.16/LICENSE-MIT
 
 Copyright (c) 2022-2026 The RustCrypto Project Developers
 
@@ -1514,7 +1514,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-hyper-util v0.1.21/LICENSE
+hyper-util v0.1.22/LICENSE
 
 Copyright (c) 2023-2025 Sean McArthur
 
