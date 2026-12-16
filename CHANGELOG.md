@@ -4,6 +4,9 @@
 
 ### Changed
 
+- Large blocklists and feeds use less memory during sync, preview, single-target
+  lookups, ban edits and filtered ban listings. TSV lookups reuse source labels
+  when a target matches many entries.
 - ASN bans now try RIPE RIS over HTTPS before bgpq4, including on upgrades.
   Prefix coverage can change. Set `providers = ["bgpq4"]` under `[asn]` to
   retain IRR-only resolution. ASN results containing a default route are rejected.
