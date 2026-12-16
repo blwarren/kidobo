@@ -195,7 +195,9 @@ Authenticate GitHub CLI with `gh auth login` and run the publisher from a clean 
 The publisher reads the package version from local `main`, even when invoked from another
 branch. If GitHub already has published releases, the most recent one, including a prerelease,
 must match that version. The publisher switches to local `main` and requires it to include
-the current `origin/main` before preparing the candidate.
+the current `origin/main` before preparing the candidate. If local `main` is ahead,
+you can push that exact commit during validation. The publisher cancels if
+`origin/main` moves to any other commit, including an intermediate one.
 
 | Command | Result from `0.17.2` |
 | --- | --- |

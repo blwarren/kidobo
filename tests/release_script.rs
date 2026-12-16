@@ -704,6 +704,50 @@ fn publisher_rolls_back_the_tag_when_original_worktree_changes() {
 }
 
 #[test]
+fn publisher_accepts_origin_staying_behind_or_reaching_the_release_base() {
+    for push_base in [false, true] {
+        let fixture = ReleaseFixture::new();
+        fixture.git_success(
+            &["commit", "--allow-empty", "-m", "Local release base"],
+            "advance local main",
+        );
+        let base = fixture.head();
+
+        let output = fixture.run_after_validation(|| {
+            if push_base {
+                fixture.git_success(&["push", "origin", "main"], "push release base");
+            }
+        });
+
+        assert_success(&output, "publish from local main");
+        assert!(fixture.remote_tag_exists(RELEASE_TAG));
+        assert_eq!(fixture.object_id("origin/main^"), base);
+    }
+}
+
+#[test]
+fn publisher_rejects_origin_advancing_only_partway_to_the_release_base() {
+    let fixture = ReleaseFixture::new();
+    for message in ["Intermediate commit", "Release base"] {
+        fixture.git_success(
+            &["commit", "--allow-empty", "-m", message],
+            "advance local main",
+        );
+    }
+    let base = fixture.head();
+
+    let output = fixture.run_after_validation(|| {
+        fixture.git_success(&["push", "origin", "HEAD^:refs/heads/main"], "push parent");
+    });
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("origin/main changed"));
+    assert_eq!(fixture.head(), base);
+    assert!(!fixture.tag_exists());
+    assert!(!fixture.remote_tag_exists(RELEASE_TAG));
+}
+
+#[test]
 fn publisher_rolls_back_the_tag_when_origin_changes_during_validation() {
     let fixture = ReleaseFixture::new();
     let original_head = fixture.head();

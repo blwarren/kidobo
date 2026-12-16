@@ -454,11 +454,12 @@ if [[ "${current_branch}" != "main" || "${current_head}" != "${base_commit}" || 
     exit 1
 fi
 
-echo "[release] confirming origin/main has not changed"
+echo "[release] rechecking origin/main before push"
 git fetch --quiet origin main
 current_remote_main="$(git rev-parse refs/remotes/origin/main)"
-if [[ "${current_remote_main}" != "${remote_main}" ]]; then
-    echo "origin/main changed during release validation; publication cancelled" >&2
+if [[ "${current_remote_main}" != "${remote_main}" && "${current_remote_main}" != "${base_commit}" ]]; then
+    printf 'origin/main changed from %.12s to %.12s during validation (release base %.12s). Publication cancelled.\n' \
+        "${remote_main}" "${current_remote_main}" "${base_commit}" >&2
     exit 1
 fi
 
