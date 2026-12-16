@@ -20,7 +20,7 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `scripts/package-release.sh`: shared static archive packaging for candidates and publication.
 - `scripts/check-release-compat.sh`: static ELF and Debian/Alpine release compatibility gate.
 - `scripts/changelog/*`: release-notes normalization and changelog generation.
-- `scripts/perf/*`: benchmark and lookup RSS regression tooling.
+- `scripts/perf/*`: paired CLI, disposable VM, Criterion, and lookup RSS benchmarks.
 - `.cargo/mutants.toml`: cargo-mutants mutation-testing configuration.
 
 ## Common Commands
@@ -67,8 +67,99 @@ workflow and exception handling.
 
 ## Performance checks
 
-Run these scripts from the checkout root. Save a Criterion baseline before changing the code,
-then compare the changed checkout against it:
+### Compare release binaries
+
+Start on a quiet Linux machine with Python 3.11+, GNU `/usr/bin/time`, and support for
+`pidfd_open`. From the checkout root, save the baseline **before** changing the code.
+Choose a new run directory and run [benchmark-app.py](perf/benchmark-app.py) as an
+**unprivileged user**. Comparing the baseline with itself first helps estimate timing noise.
+
+```bash
+run=target/perf/comparison
+binary="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/kidobo"
+mkdir -p target/perf && mkdir "$run" &&
+  just build-release && cp "$binary" "$run/baseline" &&
+  python3 scripts/perf/benchmark-app.py \
+    --baseline "$run/baseline" --candidate "$run/baseline" --output "$run/noise"
+```
+
+In the same shell, build the candidate with the same toolchain, target, lockfile, and
+flags. Record the source revisions, any local changes, build settings, and lockfile
+hash alongside the results.
+
+```bash
+just build-release && cp "$binary" "$run/candidate" &&
+  python3 scripts/perf/benchmark-app.py \
+    --baseline "$run/baseline" --candidate "$run/candidate" --output "$run/local"
+```
+
+The default local suite covers lookup, sync previews, ban edits and listings, and both
+firewall backends. Use `--cases miss dual iptables nftables` for a focused comparison or
+`--help` to list cases. Each build gets a temporary `KIDOBO_ROOT`. Full syncs use the
+repository's fake firewall commands and need loopback HTTP access. They warm the cache
+with HTTP 200 and measure HTTP 304 refreshes. Use the [VM run](#compare-live-firewall-refreshes)
+to measure kernel updates.
+
+Both Python runners accept `--frozen PATH` to add the same fixed inputs to their default
+workloads. The local `frozen` case runs `sync --dry-run`. Prepare a credential-free directory
+containing only these files and keep it unchanged across runs.
+
+- `config.toml` or `config/config.toml` with only the `[safe]` table and its `ips` array.
+- `data/blocklist.txt` and one or more `cache/remote/*.iplist` files with validated IP
+  addresses or CIDRs, one per line. Omit private comments, URLs, and cache metadata.
+
+### Compare live firewall refreshes
+
+Run [benchmark-firewall.py](perf/benchmark-firewall.py) as root **inside a dedicated
+disposable Ubuntu 26.04 KVM guest**. Configure one vCPU, 2 GiB RAM, and no swap. The runner
+checks the exact hostname, virtualization type, guest-visible resources, OS, and nftables
+1.1.6. The guest also needs iptables, ipset, iproute2, sudo, Python 3.11+, and GNU
+`/usr/bin/time`. Copy the script and [measure.py](perf/measure.py) into the same directory
+in the guest, along with the two release binaries and optional frozen directory.
+
+```bash
+cd /opt/kidobo-perf
+python3 benchmark-firewall.py --guest kidobo-perf-vm \
+  --baseline ./baseline --candidate ./candidate --frozen ./frozen --output ./results
+```
+
+Omit `--frozen` for just the small and large synthetic datasets. Use `--datasets` to
+select a subset. For a targeted rerun, add e.g. `--datasets frozen --phases repeat changed --rounds 30`.
+Each rerun starts with empty state and includes warm-ups. The `fresh` phase requires `--datasets frozen`.
+Missing requested frozen inputs fail the run. Each build and backend
+gets private storage and a separate network namespace. First population starts empty
+for every pair. Refreshes measure unchanged and alternating local inputs. Frozen feeds
+are served over guest loopback with verified HTTP 200 on first population, 304 during
+refreshes, and 200 in a separate repeat-download phase using identical payloads.
+
+The runner checks kernel coverage against independently merged inputs for the first and
+last round of each phase. A separate diagnostic times the two native `nft --file`
+submissions, IPv6 then IPv4. Keep the per-sync logs and diagnostic timings with the
+results. Copy the output back to `target/perf/comparison/vm` before deleting the guest.
+
+### Interpret paired results
+
+Use a new `--output` directory for every run. Each runner alternates build order for
+10 pairs per case, excluding warm-ups and setup. Compare matching workloads on the
+same backend. Incomplete pairs or different result signatures fail the comparison.
+
+`report.md` lists median elapsed time, CPU time, peak RSS, and full-sync stage timings.
+Linux command peak RSS includes the largest waited child. It cannot isolate Kidobo's
+heap or show simultaneous memory use across processes. Keep `samples.jsonl`,
+`environment.json`, and `*-inputs.json` for the raw measurements and hashes.
+
+The slowdown limit is **3% for full syncs** and **5% for other commands**, including
+`sync --dry-run`. The report uses a 95% bootstrap interval for the median of paired
+elapsed-time changes. A case passes when the upper bound is within the limit. If the
+lower bound exceeds it, hold the change and investigate. Otherwise the result is
+inconclusive. Both outcomes return a nonzero status. Repeat inconclusive cases with
+`--rounds 30` and a new output directory before drawing conclusions.
+
+### Criterion and lookup RSS
+
+Save a Criterion baseline before changing the code, then compare the changed checkout.
+Keep `KIDOBO_BENCH_FETCH_REMOTE` unset and use the same `KIDOBO_BENCH_ROOT` for both runs
+(default `.local-scenarios/real`) to keep any local feed inputs fixed.
 
 ```bash
 scripts/perf/run-benchmarks.sh main
@@ -76,56 +167,27 @@ scripts/perf/run-benchmarks.sh main
 scripts/perf/check-regressions.sh --baseline main --max-slowdown-pct 8
 ```
 
-The regression checker also runs the lookup RSS/time probe. To run that probe independently,
-or apply explicit limits during a comparison:
+The regression checker also runs the lookup RSS/time probe. Run the probe independently
+or apply explicit limits during a comparison.
 
 ```bash
 scripts/perf/measure-lookup-rss.sh
 scripts/perf/check-regressions.sh --baseline main --max-rss-kib 20000 --max-elapsed-s 0.10
 ```
 
-Choose limits for the workload and host; the numbers above are examples. The lookup probe
+Choose limits for the workload and host. The numbers above are examples. The lookup probe
 builds the release binary unless `KIDOBO_PERF_BINARY` selects an existing executable. It uses
 a temporary runtime root, performs offline human/TSV lookup, and reports elapsed seconds and
 maximum RSS in KiB for each format. `KIDOBO_PERF_BLOCKS` and `KIDOBO_PERF_TARGETS` select dataset
-sizes; optional `KIDOBO_PERF_CPU_CORE` pins the probe to a CPU, and `KIDOBO_PERF_MEM_LIMIT_KIB`
-sets its virtual-memory limit. The probe requires `/usr/bin/time`; CPU pinning also needs `taskset`.
+sizes. Optional `KIDOBO_PERF_CPU_CORE` pins the probe to a CPU, and `KIDOBO_PERF_MEM_LIMIT_KIB`
+sets its virtual-memory limit. The probe requires `/usr/bin/time`. CPU pinning also needs `taskset`.
 
-Performance comparisons require Python 3 (standard library only). The scripts respect
-`CARGO_TARGET_DIR`; the regression checker removes previous `new` estimates and requires fresh,
+Criterion comparisons require Python 3 (standard library only). The scripts respect
+`CARGO_TARGET_DIR`. The regression checker removes previous `new` estimates and requires fresh,
 parseable results for every saved baseline case. Regenerate baselines in a fresh target directory
 when benchmark case names change. Thresholds compare mean point estimates and do not establish
 statistical significance. Keep datasets and machine load comparable. Use
 `scripts/perf/check-regressions.sh --help` for available thresholds and `--skip-rss-probe`.
-
-### Compare live firewall refreshes
-
-Run the sync comparison as root **inside a dedicated disposable Ubuntu 26.04 KVM guest**
-with nftables 1.1.6, iptables, ipset, iproute2, sudo, and Python 3.11 or newer installed. Copy
-[`scripts/perf/benchmark-firewall.py`](perf/benchmark-firewall.py) and two release binaries
-built with the same toolchain, target, and lockfile into the guest. Supply a new output
-directory and the guest's exact hostname.
-
-```bash
-python3 benchmark-firewall.py --guest kidobo-perf-vm \
-  --baseline /opt/kidobo-perf/baseline --candidate /opt/kidobo-perf/candidate \
-  --frozen /opt/kidobo-perf/frozen --output /opt/kidobo-perf/results
-```
-
-Each binary runs both backends in separate guest network namespaces with private storage
-roots. Small and production-size synthetic workloads use the same dual-stack inputs for
-all four combinations. The optional frozen directory supplies `data/blocklist.txt`,
-`cache/remote/*.iplist`, and the `[safe].ips` entries from `config.toml` or
-`config/config.toml`. Copy only validated feed payloads and the required configuration.
-The runner serves these payloads over guest loopback and verifies an HTTP 304 for every
-warm fetch. It records a reason when frozen inputs are unavailable or invalid.
-
-For each workload and lane, the runner measures first population, then six identical
-and six changed refreshes with a separate warm-up before each group. It rotates the four
-lanes, verifies kernel address coverage outside the timed interval, and records each native `nft --file`
-invocation in a separate diagnostic run. Copy the output back to `target/perf/<run-id>/` before
-deleting the guest. `report.md` summarizes successful runs; `samples.jsonl`, per-sync logs,
-input hashes, and `environment.json` provide the underlying measurements.
 
 ## Publication
 

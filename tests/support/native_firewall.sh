@@ -43,7 +43,11 @@ nft() {
         '--version') printf 'nftables fixture\n'; return ;;
         '--file '*)
             batch=${!#}
-            family=$(sed -nE 's/^(add|flush) set (ip6?) kidobo blocked_sources( \{.*)?$/\2/p' "$batch" | sort -u)
+            # Match only the declaration prefix. The element list can span many MiB.
+            family=$(sed -nE \
+                -e '/^(add|flush) set ip kidobo blocked_sources( \{|$)/c ip' \
+                -e '/^(add|flush) set ip6 kidobo blocked_sources( \{|$)/c ip6' \
+                "$batch" | sort -u)
             [[ "$family" == ip || "$family" == ip6 ]] || unexpected "$@"
             live="$state/native-$family"
             read -r guard < "$batch"

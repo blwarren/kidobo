@@ -163,7 +163,9 @@ target or linker. These cover the Rust sysroot, musl, LLVM libunwind and
 File discovery and hashes cannot detect every condition embedded in source code.
 
 Run `pytest -q scripts/test_licenses.py` when changing this policy or the notice generator.
-Only these tests require pytest. Normal checks use the Python standard library.
+For [performance tooling](../scripts/README.md#performance-checks), run
+`pytest -q scripts/perf/test_measure.py` to verify the comparison rules.
+Only these two test modules require pytest. Normal checks use the Python standard library.
 
 ## Safety-critical regressions
 

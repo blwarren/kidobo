@@ -13,7 +13,6 @@ import re
 import shutil
 import signal
 import socket
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -22,11 +21,11 @@ import tomllib
 from collections.abc import Generator, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TextIO
+
+from measure import compare, measure, stages
 
 Range = tuple[int, int, int]  # IP version and inclusive bounds
 FEED_PORT = 18975
-ROUNDS = 6
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
@@ -139,7 +138,7 @@ def make_dataset(name: str, work: Path, frozen: Path | None) -> Dataset:
         for variant in (0, 1):
             shutil.copyfile(local, data.blocklist(variant))
             with data.blocklist(variant).open("a") as body:
-                # Change only the local contribution so all measured remote fetches use 304.
+                # Vary only local coverage. A separate phase refreshes the same feed bytes.
                 print(
                     f"\n198.18.253.{1 + variant * 4}\n2001:db8:ffff::{1 + variant * 4}",
                     file=body,
@@ -265,7 +264,7 @@ def setup_lane(lane: Lane, data: Dataset) -> Generator[None, None, None]:
 
 
 def diagnostic_sudo(directory: Path) -> Path:
-    """Wrap sudo only for the separate diagnostic sample to measure the four nft invocations."""
+    """Time the two family submissions separately from the ordinary samples."""
     directory.mkdir()
     sudo = directory / "sudo"
     sudo.write_text("""#!/usr/bin/python3
@@ -293,10 +292,10 @@ def sync(
     phase: str,
     index: int,
     output: Path,
-    samples: TextIO,
     wrapper: Path,
     verify: bool,
-) -> tuple[str, str, str, float]:
+) -> dict[str, object]:
+    """Measure a sync, then validate its logs, HTTP behavior and selected kernel reads."""
     label = f"{data.directory.name}-{lane.name}-{phase}-{index}"
     shutil.copyfile(data.blocklist(variant), lane.root / "data/blocklist.txt")
     env = {
@@ -312,20 +311,14 @@ def sync(
         env["KIDOBO_PERF_DIAGNOSTIC"] = str(output / f"{label}-commands.jsonl")
     http_log = lane.root / "http.log"
     http_offset = http_log.stat().st_size if data.feeds else 0
-    started = time.monotonic_ns()
-    result = subprocess.run(
+    stdout, stderr = output / f"{label}.out", output / f"{label}.log"
+    metrics = measure(
         lane.command(str(lane.binary), "sync", "--timer"),
-        check=False,
-        capture_output=True,
-        env=env,
-        text=True,
-        timeout=240,
+        env,
+        stdout,
+        stderr,
     )
-    seconds = (time.monotonic_ns() - started) / 1e9
-    log = result.stdout + result.stderr
-    (output / f"{label}.log").write_text(log)
-    if result.returncode:
-        raise RuntimeError(f"{label} exited {result.returncode}: {log[-4000:]}")
+    log = stdout.read_text() + stderr.read_text()
     counts = re.search(r"sync completed: ipv4_entries=(\d+) ipv6_entries=(\d+)", log)
     if not counts:
         raise RuntimeError(f"{label} missing sync summary")
@@ -334,10 +327,20 @@ def sync(
         raise RuntimeError(
             f"{label} expected {data.counts} submitted counts, got {pair}"
         )
+    sources = re.search(r"sync source counts: [^\n]+", log)
+    if (
+        not sources
+        or f"sync final {'ipset' if lane.backend == 'iptables' else 'nftables'} counts:"
+        not in log
+    ):
+        raise RuntimeError(f"{label} missing source or backend evidence")
+    status = None
     if data.feeds:
         with http_log.open("rb") as stream:
             stream.seek(http_offset)
-            status = 200 if phase == "first" else 304
+            status = (
+                200 if phase in ("warm-first", "first", "warm-fresh", "fresh") else 304
+            )
             responses = sorted(
                 re.findall(rb'"GET /([^ ]+) HTTP/[0-9.]+" (\d+)', stream.read())
             )
@@ -357,58 +360,115 @@ def sync(
             for line in Path(env["KIDOBO_PERF_DIAGNOSTIC"]).read_text().splitlines()
         ]
         if [(c["phase"], c["family"], c["exit"]) for c in commands] != [
-            (stage, family, 0)
-            for stage in ("check", "apply")
-            for family in ("ip6", "ip")
+            ("apply", family, 0) for family in ("ip6", "ip")
         ]:
             raise RuntimeError(
                 f"incomplete native command timings for {label}: {commands}"
             )
-    row = {
+    print(f"{label} {metrics['elapsed_s']:.3f}s", flush=True)
+    return {
+        **metrics,
+        "case": f"{data.directory.name}-{lane.backend}-{phase}",
+        "build": lane.name.split("-")[0],
+        "sync": True,
+        "signature": json.dumps([variant, pair, sources.group(), digest, status]),
+        "stages_ms": stages(log),
         "dataset": data.directory.name,
         "lane": lane.name,
         "phase": phase,
         "round": index,
         "variant": variant,
-        "elapsed_s": seconds,
+        "http_status": status,
         "submitted": pair,
         "verified_coverage_sha256": digest,
     }
-    print(json.dumps(row), file=samples, flush=True)
-    print(f"{label} {seconds:.3f}s", flush=True)
-    return data.directory.name, lane.name, phase, seconds
 
 
-def report(rows: list[tuple[str, str, str, float]], output: Path) -> None:
-    groups: dict[tuple[str, str, str], list[float]] = {}
-    for name, lane, phase, seconds in rows:
-        if phase in ("first", "repeat", "changed"):
-            groups.setdefault((name, phase, lane), []).append(seconds)
-    stats = {key: statistics.median(values) for key, values in groups.items()}
-    lines = [
-        "# Firewall sync timings",
-        "",
-        "Wall-clock seconds for successful full syncs. Ratios above one favor the denominator.",
-        "",
-        "| Data | Workload | Binary/backend | Runs | Median s | Min–max s |",
-        "|---|---|---|---:|---:|---:|",
-    ]
-    for (name, phase, lane), values in groups.items():
-        lines.append(
-            f"| {name} | {phase} | {lane} | {len(values)} | {statistics.median(values):.3f} | {min(values):.3f}–{max(values):.3f} |"
+def phases(rounds: int, selected: list[str]) -> Iterator[tuple[str, int, int]]:
+    """Yield each workload with a separate warm-up and matched input variants."""
+    for phase in ("repeat", "changed", "fresh"):
+        if phase not in selected:
+            continue
+        yield f"warm-{phase}", 0, int(phase == "changed")
+        for index in range(1, rounds + 1):
+            yield phase, index, (index - 1) % 2 if phase == "changed" else 0
+    yield "diagnostic", 0, 1
+
+
+def benchmark_dataset(
+    data: Dataset,
+    builds: dict[str, Path],
+    rounds: int,
+    output: Path,
+    wrapper: Path,
+    selected: list[str],
+) -> Iterator[dict[str, object]]:
+    """Start each first population with empty namespaces and private cache roots."""
+    # All lanes share immutable feed payloads. Advance mtime by whole seconds in
+    # the fresh phase so even fast requests get an HTTP 200 with a new validator.
+    mtime = int(time.time()) - rounds - 60
+    for feed in data.feeds:
+        os.utime(feed, (mtime, mtime))
+
+    initial_rounds = rounds if "first" in selected else 0
+    for first in range(initial_rounds + 1):
+        with contextlib.ExitStack() as stack:
+            root = Path(
+                stack.enter_context(tempfile.TemporaryDirectory(dir=data.directory))
+            )
+            lanes = []
+            for backend in ("iptables", "nftables"):
+                for build, binary in builds.items():
+                    name = f"{build}-{backend}"
+                    lane = Lane(
+                        name,
+                        binary,
+                        backend,
+                        f"kdb-{os.getpid()}-{len(lanes)}",
+                        root / name,
+                    )
+                    stack.enter_context(setup_lane(lane, data))
+                    lanes.append(lane)
+
+            # Retain the final populated lanes for refresh measurements.
+            steps = [("first" if first else "warm-first", first, 0)]
+            if first == initial_rounds:
+                steps.extend(phases(rounds, selected))
+            for phase, index, variant in steps:
+                if phase in ("warm-fresh", "fresh"):
+                    mtime += 1
+                    for feed in data.feeds:
+                        os.utime(feed, (mtime, mtime))
+                # Reverse each pair's build order and alternate which backend runs first.
+                for lane in lanes if index % 2 else reversed(lanes):
+                    if phase == "diagnostic" and lane.backend != "nftables":
+                        continue
+                    verify = index in (1, rounds) or phase == "warm-changed"
+                    row = sync(
+                        lane, data, variant, phase, index, output, wrapper, verify
+                    )
+                    if index:
+                        yield row
+
+
+def verify_resources() -> dict[str, int]:
+    """Check guest-visible resources, allowing for kernel-reserved memory."""
+    cpus = os.sysconf("SC_NPROCESSORS_ONLN")
+    memory = dict(
+        re.findall(
+            r"^(MemTotal|SwapTotal):\s+(\d+) kB$",
+            Path("/proc/meminfo").read_text(),
+            re.MULTILINE,
         )
-    lines += [
-        "",
-        "| Data | Workload | Baseline nft / branch nft | Baseline nft / ipset | Branch nft / ipset |",
-        "|---|---|---:|---:|---:|",
-    ]
-    for name, phase in dict.fromkeys((name, phase) for name, phase, _ in groups):
-        base = stats[name, phase, "baseline-nftables"]
-        branch = stats[name, phase, "candidate-nftables"]
-        lines.append(
-            f"| {name} | {phase} | {base / branch:.3f} | {base / stats[name, phase, 'baseline-iptables']:.3f} | {branch / stats[name, phase, 'candidate-iptables']:.3f} |"
+    )
+    if "MemTotal" not in memory or "SwapTotal" not in memory:
+        raise ValueError("could not read guest memory and swap totals")
+    ram, swap = int(memory["MemTotal"]), int(memory["SwapTotal"])
+    if cpus != 1 or not 1792 * 1024 <= ram <= 2048 * 1024 or swap:
+        raise ValueError(
+            f"expected one CPU, 2 GiB RAM and no swap, observed {cpus} CPUs and {memory} KiB"
         )
-    (output / "report.md").write_text("\n".join(lines) + "\n")
+    return {"cpus": cpus, "mem_total_kib": ram, "swap_total_kib": swap}
 
 
 def benchmark(args: argparse.Namespace) -> None:
@@ -424,6 +484,7 @@ def benchmark(args: argparse.Namespace) -> None:
         raise ValueError("requires Ubuntu 26.04")
     if not re.search(r"\bv1\.1\.6\b", run("nft", "--version")):
         raise ValueError("requires nftables 1.1.6")
+    resources = verify_resources()
     os.umask(0o077)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -440,8 +501,11 @@ def benchmark(args: argparse.Namespace) -> None:
         {
             "guest": args.guest,
             "kernel": platform.release(),
-            "cpus": os.cpu_count(),
-            "mem_total": Path("/proc/meminfo").read_text().splitlines()[0],
+            **resources,
+            "rounds": args.rounds,
+            "datasets": args.datasets,
+            "phases": args.phases,
+            "measure_sha256": sha(Path(__file__).with_name("measure.py")),
             "os": os_release["PRETTY_NAME"],
             "tools": tools,
             "runner_sha256": sha(Path(__file__)),
@@ -459,14 +523,7 @@ def benchmark(args: argparse.Namespace) -> None:
         work = Path(scratch)
         wrapper = diagnostic_sudo(work / "diag-bin")
         for name in args.datasets:
-            try:
-                data = make_dataset(name, work, args.frozen)
-            except (OSError, ValueError) as error:
-                if name != "frozen":
-                    raise
-                write_json(output / "frozen-skipped.json", {"reason": str(error)})
-                print(f"Skipping frozen: {error}", flush=True)
-                continue
+            data = make_dataset(name, work, args.frozen)
             write_json(
                 output / f"{name}-inputs.json",
                 {
@@ -478,53 +535,16 @@ def benchmark(args: argparse.Namespace) -> None:
                     "expected_coverage_sha256": data.expected,
                 },
             )
-            with contextlib.ExitStack() as stack:
-                lanes = []
-                for build, binary in builds.items():
-                    for backend in ("iptables", "nftables"):
-                        lane_name = f"{build}-{backend}"
-                        lane = Lane(
-                            lane_name,
-                            binary,
-                            backend,
-                            f"kdb-{os.getpid()}-{len(lanes)}",
-                            data.directory / lane_name,
-                        )
-                        stack.enter_context(setup_lane(lane, data))
-                        lanes.append(lane)
-                phases = [
-                    ("first", 0),
-                    ("warm-repeat", 0),
-                    *[("repeat", 0)] * ROUNDS,
-                    ("warm-changed", 1),
-                    *(("changed", i % 2) for i in range(ROUNDS)),
-                    ("diagnostic", 1),
-                ]
-                for step, (phase, variant) in enumerate(phases):
-                    first = step % len(lanes)
-                    for lane in lanes[first:] + lanes[:first]:
-                        if phase == "diagnostic" and lane.backend != "nftables":
-                            continue
-                        # Read all kernel members for both policies and the end of each measured phase.
-                        verify = (
-                            phase in ("first", "warm-changed")
-                            or step == 1 + ROUNDS
-                            or step == 2 + ROUNDS * 2
-                        )
-                        rows.append(
-                            sync(
-                                lane,
-                                data,
-                                variant,
-                                phase,
-                                step,
-                                output,
-                                samples,
-                                wrapper,
-                                verify,
-                            )
-                        )
-    report(rows, output)
+            selected = args.phases or ["first", "repeat", "changed"] + (
+                ["fresh"] if data.feeds else []
+            )
+            for row in benchmark_dataset(
+                data, builds, args.rounds, output, wrapper, selected
+            ):
+                print(json.dumps(row), file=samples, flush=True)
+                rows.append(row)
+    if not compare(rows, output):
+        raise RuntimeError(f"review performance comparison in {output / 'report.md'}")
 
 
 if __name__ == "__main__":
@@ -548,9 +568,24 @@ if __name__ == "__main__":
             "--datasets",
             nargs="+",
             choices=("small", "large", "frozen"),
-            default=["small", "large", "frozen"],
         )
+        parser.add_argument(
+            "--phases", nargs="+", choices=("first", "repeat", "changed", "fresh")
+        )
+        parser.add_argument("--rounds", type=int, choices=(10, 30), default=10)
         options = parser.parse_args()
+        if options.datasets is None:
+            options.datasets = ["small", "large"]
+            if options.frozen:
+                options.datasets.append("frozen")
+        if (
+            options.phases
+            and "fresh" in options.phases
+            and options.datasets != ["frozen"]
+        ):
+            parser.error("fresh downloads require --datasets frozen")
+        if "frozen" in options.datasets and options.frozen is None:
+            parser.error("the frozen dataset requires --frozen PATH")
 
         def interrupt(_signum: int, _frame: object) -> None:
             raise KeyboardInterrupt
