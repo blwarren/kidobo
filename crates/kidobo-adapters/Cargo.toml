@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 kidobo-app.workspace = true
 kidobo-core.workspace = true
+jiff.workspace = true
 log.workspace = true
 nix.workspace = true
 reqwest.workspace = true

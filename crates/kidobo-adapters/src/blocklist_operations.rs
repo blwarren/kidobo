@@ -1,34 +1,49 @@
 //! Production ASN operations used by blocklist application use cases.
 
+use kidobo_app::source::Notice;
+use kidobo_core::network::CanonicalCidr;
 use std::path::Path;
-use std::time::Duration;
 
 use kidobo_app::AppError;
 use kidobo_app::blocklist::{
-    AsnCacheRemover, AsnConfigEditor, AsnConfigUpdate, AsnPrefixBatch, AsnPrefixLoader,
+    AsnCacheRemover, AsnConfigEditor, AsnConfigUpdate, AsnPrefixLoader, AsnPrefixRequest,
 };
 
-use crate::asn::{Bgpq4AsnPrefixResolver, delete_asn_cache_file, load_asn_prefixes_with_cache};
+use crate::asn::{Providers, Session, delete_asn_cache_file};
 use crate::config_edit::update_asn_bans;
 
-/// Production ASN operations backed by `bgpq4`, cache files, and atomic config edits.
+/// File operations shared by ban and unban.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemAsnOperations;
 
-impl AsnPrefixLoader for SystemAsnOperations {
+/// Online resolver for a locked ban request.
+pub struct BanAsnResolver(pub &'static str);
+
+impl AsnPrefixLoader for BanAsnResolver {
     fn load_prefixes(
         &self,
-        asn: u32,
-        cache_dir: &Path,
-        stale_after: Duration,
-    ) -> Result<AsnPrefixBatch, AppError> {
-        let resolver = Bgpq4AsnPrefixResolver::with_default_timeout();
-        let loaded = load_asn_prefixes_with_cache(asn, cache_dir, stale_after, &resolver)
-            .map_err(map_asn_error)?;
-        Ok(AsnPrefixBatch {
-            prefixes: loaded.prefixes,
-            stale: loaded.stale,
-        })
+        request: &AsnPrefixRequest<'_>,
+        accept: &mut dyn FnMut(Vec<CanonicalCidr>),
+    ) -> Result<Vec<Notice>, AppError> {
+        let resolver = Providers::new(request.config, request.env, self.0);
+        let mut notices = Vec::new();
+        Session::new(
+            request.cache_dir,
+            request.config,
+            request.cancellation,
+            Some(&resolver),
+            true,
+        )
+        .run(request.asns.iter().copied(), |asn, loaded| {
+            notices.extend(loaded.notices);
+            if let Some(reason) = loaded.stale_reason {
+                notices.push(Notice::warning(format!(
+                    "ASN cache stale fallback used for AS{asn} ({reason})"
+                )));
+            }
+            accept(loaded.prefixes);
+        })?;
+        Ok(notices)
     }
 }
 

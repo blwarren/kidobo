@@ -92,6 +92,9 @@ urls = ["http://127.0.0.1:$SOURCE_PORT/feed.txt"]
 [asn]
 banned = []
 EOF
+  if [[ "$mode" == candidate ]]; then
+    printf 'providers = ["bgpq4"]\n' >> "$CONFIG"
+  fi
   if [[ ${firewall_backend:-iptables} == nftables ]]; then
     printf '\n[firewall]\nbackend = "nftables"\n' >> "$CONFIG"
   fi

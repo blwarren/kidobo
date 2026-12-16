@@ -2,7 +2,7 @@
 
 use std::num::NonZeroU32;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use toml_edit::de::from_str as parse_toml_str;
 
@@ -256,11 +256,32 @@ pub struct RemoteConfig {
     pub timeout_secs: RemoteTimeoutSecs,
 }
 
+/// Source of prefixes for one autonomous system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AsnProvider {
+    /// Originating prefixes observed by RIPE RIS.
+    Ripe,
+    /// Registered prefixes returned by bgpq4.
+    Bgpq4,
+}
+
+impl std::fmt::Display for AsnProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Ripe => "ripe",
+            Self::Bgpq4 => "bgpq4",
+        })
+    }
+}
+
 /// Autonomous-system blocklist configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsnConfig {
     /// Sorted, unique autonomous-system numbers to block.
     pub banned: Vec<u32>,
+    /// Nonempty list of distinct prefix sources in priority order.
+    pub providers: Vec<AsnProvider>,
     /// Age after which cached ASN prefixes should be refreshed.
     pub cache_stale_after_secs: AsnCacheStaleAfterSecs,
 }
@@ -356,6 +377,7 @@ struct RawRemoteConfig {
 #[serde(deny_unknown_fields)]
 struct RawAsnConfig {
     banned: Option<Vec<i64>>,
+    providers: Option<Vec<AsnProvider>>,
     cache_stale_after_secs: Option<i64>,
 }
 
@@ -570,6 +592,24 @@ fn parse_asn(raw: RawAsnConfig) -> Result<AsnConfig, ConfigError> {
     banned.sort_unstable();
     banned.dedup();
 
+    let providers = raw
+        .providers
+        .unwrap_or_else(|| vec![AsnProvider::Ripe, AsnProvider::Bgpq4]);
+    if providers.is_empty() {
+        return Err(ConfigError::InvalidField {
+            field: "asn.providers",
+            reason: "must contain at least one provider".to_string(),
+        });
+    }
+    for (index, provider) in providers.iter().enumerate() {
+        if providers.iter().take(index).any(|seen| seen == provider) {
+            return Err(ConfigError::InvalidField {
+                field: "asn.providers",
+                reason: format!("duplicate provider `{provider}`"),
+            });
+        }
+    }
+
     let cache_stale_after_secs = bounded_newtype(
         raw.cache_stale_after_secs
             .unwrap_or(i64::from(DEFAULT_ASN_CACHE_STALE_AFTER_SECS)),
@@ -582,6 +622,7 @@ fn parse_asn(raw: RawAsnConfig) -> Result<AsnConfig, ConfigError> {
 
     Ok(AsnConfig {
         banned,
+        providers,
         cache_stale_after_secs,
     })
 }
@@ -591,7 +632,7 @@ mod tests {
     use crate::network::{CanonicalCidr, Ipv4Cidr};
 
     use super::{
-        AsnCacheStaleAfterSecs, Config, ConfigError, FirewallAction, FirewallBackend,
+        AsnCacheStaleAfterSecs, AsnProvider, Config, ConfigError, FirewallAction, FirewallBackend,
         GithubMetaCategoryMode, HashsizePow2, MaxElem, RemoteTimeoutSecs,
     };
     use crate::config_validation::validate_ipset_set_name;
@@ -640,6 +681,10 @@ mod tests {
         assert_eq!(config.remote.urls, Vec::<String>::new());
         assert_eq!(config.remote.timeout_secs.get(), 30);
         assert_eq!(config.asn.banned.len(), 0);
+        assert_eq!(
+            config.asn.providers,
+            [AsnProvider::Ripe, AsnProvider::Bgpq4]
+        );
         assert_eq!(config.asn.cache_stale_after_secs.get(), 86_400);
     }
 
@@ -958,6 +1003,37 @@ mod tests {
                 reason: format!("must be between {} and {}", 1, u32::MAX),
             }
         );
+    }
+
+    #[test]
+    fn asn_providers_preserve_priority_and_validate_each_entry() {
+        let parse = |providers: &str| {
+            Config::from_toml_str(&format!(
+                "[ipset]\nset_name='kidobo'\n[asn]\nproviders={providers}\n"
+            ))
+        };
+        for (input, expected) in [
+            (
+                "['bgpq4', 'ripe']",
+                vec![AsnProvider::Bgpq4, AsnProvider::Ripe],
+            ),
+            ("['ripe']", vec![AsnProvider::Ripe]),
+            ("['bgpq4']", vec![AsnProvider::Bgpq4]),
+        ] {
+            assert_eq!(
+                parse(input).expect("valid providers").asn.providers,
+                expected
+            );
+        }
+        for input in [
+            "[]",
+            "['ripe', 'ripe']",
+            "['bgpq4', 'ripe', 'bgpq4']",
+            "['unknown']",
+            "'ripe'",
+        ] {
+            assert!(parse(input).is_err(), "providers={input}");
+        }
     }
 
     #[test]

@@ -699,6 +699,17 @@ fn effective_settings(config: &Config, document: &ConfigurationDocument) -> Vec<
             SettingValue::Numbers(config.asn.banned.clone()),
         ),
         (
+            "asn.providers",
+            SettingValue::Strings(
+                config
+                    .asn
+                    .providers
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            ),
+        ),
+        (
             "asn.cache_stale_after_secs",
             SettingValue::Number(u64::from(config.asn.cache_stale_after_secs.get())),
         ),

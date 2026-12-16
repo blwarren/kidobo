@@ -1,10 +1,12 @@
 //! Read-only host probes used by the doctor application use case.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use kidobo_app::doctor::{CacheReadiness, DoctorProbe, ProbeFailure};
+use kidobo_app::doctor::{CacheReadiness, DoctorProbe, ProbeFailure, ResolverUsage};
+use kidobo_core::config::AsnProvider;
 
 use crate::command_common::find_executable_in_path;
 use crate::command_runner::{CommandExecutor, SudoCommandRunner, SystemCommandExecutor};
@@ -40,6 +42,10 @@ impl<E: CommandExecutor> DoctorProbe for SystemDoctorProbe<SudoCommandRunner<E>>
 
     fn validate_existing_blocklist(&self, path: &Path) -> std::io::Result<bool> {
         crate::blocklist_file::validate_existing_blocklist(path)
+    }
+
+    fn asn_usage(&self, cache_dir: &Path) -> std::io::Result<BTreeMap<AsnProvider, ResolverUsage>> {
+        crate::asn::usage::summary(cache_dir)
     }
 
     fn cache_readiness(

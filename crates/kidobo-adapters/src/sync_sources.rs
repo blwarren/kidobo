@@ -15,7 +15,7 @@ use kidobo_app::source::{
     SyncSourceRegistry,
 };
 
-use crate::asn::{AsnPrefixResolver, Bgpq4AsnPrefixResolver, load_asn_prefixes_with_cache};
+use crate::asn::{AsnPrefixResolver, Providers, Session};
 use crate::blocklist_file::load_blocklist_networks;
 use crate::builtin_sources::BuiltinSource;
 use crate::cache_generation::StagedGeneration;
@@ -213,8 +213,10 @@ impl SyncSourceProvider for GithubMetadataSyncProvider {
 }
 
 /// Required synchronization provider for configured ASN prefix caches and refreshes.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct AsnBansSyncProvider;
+#[derive(Debug)]
+struct AsnBansSyncProvider {
+    user_agent: String,
+}
 
 impl SyncSourceProvider for AsnBansSyncProvider {
     fn descriptor(&self) -> SyncSourceDescriptor {
@@ -222,7 +224,7 @@ impl SyncSourceProvider for AsnBansSyncProvider {
     }
 
     fn load(&self, context: &SyncSourceContext<'_>) -> Result<SyncSourceLoad, AppError> {
-        let resolver = Bgpq4AsnPrefixResolver::with_default_timeout();
+        let resolver = Providers::new(context.config, context.env, &self.user_agent);
         load_asn_bans(context, &resolver)
     }
 }
@@ -231,8 +233,6 @@ fn load_asn_bans(
     context: &SyncSourceContext<'_>,
     resolver: &dyn AsnPrefixResolver,
 ) -> Result<SyncSourceLoad, AppError> {
-    let stale_after =
-        Duration::from_secs(u64::from(context.config.asn.cache_stale_after_secs.get()));
     let cache_dir = context.paths.cache_dir.join("asn");
     let asns = context
         .config
@@ -251,16 +251,18 @@ fn load_asn_bans(
             provenance: SourceProvenance::Disabled,
         });
     }
-    for asn in asns {
-        context.cancellation.check()?;
-        let loaded = load_asn_prefixes_with_cache(asn, &cache_dir, stale_after, resolver).map_err(
-            |error| AppError::Asn {
-                source: Box::new(error),
-            },
-        )?;
-        if loaded.stale {
+    Session::new(
+        &cache_dir,
+        context.config,
+        context.cancellation,
+        Some(resolver),
+        true,
+    )
+    .run(asns, |asn, loaded| {
+        notices.extend(loaded.notices);
+        if let Some(reason) = loaded.stale_reason {
             notices.push(Notice::warning(format!(
-                "ASN cache refresh failed; using stale prefixes for AS{asn}"
+                "ASN cache refresh failed; using stale prefixes for AS{asn} ({reason})"
             )));
         }
         observations.push(SourceObservation {
@@ -268,7 +270,7 @@ fn load_asn_bans(
             provenance: loaded.source,
         });
         networks.extend(loaded.prefixes);
-    }
+    })?;
     networks.sort_unstable();
     networks.dedup();
     Ok(SyncSourceLoad {
@@ -312,7 +314,9 @@ pub fn build_sync_source_registry(product_version: &str) -> Result<SyncSourceReg
             BuiltinSource::Github => {
                 registry.register(GithubMetadataSyncProvider::new(&user_agent))
             }
-            BuiltinSource::Asn => registry.register(AsnBansSyncProvider),
+            BuiltinSource::Asn => registry.register(AsnBansSyncProvider {
+                user_agent: user_agent.clone(),
+            }),
         }?;
     }
     Ok(registry)
@@ -565,24 +569,26 @@ mod tests {
     }
 
     impl crate::asn::AsnPrefixResolver for RecordingAsnResolver {
-        fn resolve_prefixes(
+        fn resolve(
             &self,
+            _: kidobo_core::config::AsnProvider,
             asn: u32,
-        ) -> Result<Vec<kidobo_core::network::CanonicalCidr>, crate::asn::AsnError> {
+            _: &dyn kidobo_app::ports::Cancellation,
+            _: &mut u64,
+        ) -> Result<crate::asn::Answer, crate::asn::FetchError> {
             self.calls.lock().expect("calls").push(asn);
             if self.fail {
-                return Err(crate::asn::AsnError::ResolveFailed {
-                    asn,
-                    reason: "injected unavailable resolver".into(),
-                });
+                return Err(crate::asn::FetchError::Other(
+                    "injected unavailable resolver".into(),
+                ));
             }
-            Ok(vec![
+            Ok(crate::asn::Answer::bgpq4(vec![
                 kidobo_core::network::parse_ip_cidr_token(&format!(
                     "198.51.100.{}/32",
                     asn - 64511
                 ))
                 .expect("cidr"),
-            ])
+            ]))
         }
     }
 
@@ -622,7 +628,7 @@ mod tests {
         let temp = TempDir::new().expect("temporary root");
         let paths = source_paths(temp.path());
         let config = kidobo_core::config::Config::from_toml_str(
-            "[ipset]\nset_name = 'kidobo'\n[asn]\nbanned = [64512, 64513]\n",
+            "[ipset]\nset_name = 'kidobo'\n[asn]\nproviders=['bgpq4']\nbanned = [64512, 64513]\n",
         )
         .expect("config");
         let temporary = kidobo_core::temporary_bans::TemporaryBans {
@@ -663,7 +669,7 @@ mod tests {
         let temp = TempDir::new().expect("temporary root");
         let paths = source_paths(temp.path());
         let config = kidobo_core::config::Config::from_toml_str(
-            "[ipset]\nset_name = 'kidobo'\n[asn]\ncache_stale_after_secs = 1\n",
+            "[ipset]\nset_name = 'kidobo'\n[asn]\nproviders=['bgpq4']\ncache_stale_after_secs = 1\n",
         )
         .expect("config");
         let temporary = kidobo_core::temporary_bans::TemporaryBans {
@@ -715,7 +721,7 @@ mod tests {
         assert_eq!(
             loaded.primary.notices,
             [kidobo_app::source::Notice::warning(
-                "ASN cache refresh failed; using stale prefixes for AS64512"
+                "ASN cache refresh failed; using stale prefixes for AS64512 (bgpq4: injected unavailable resolver)"
             )]
         );
         assert_eq!(*resolver.calls.lock().expect("calls"), [64512, 64512]);

@@ -147,6 +147,25 @@ fn has_same_http_origin(initial_url: &Url, redirect_url: &Url) -> bool {
 
 impl HttpClient for ReqwestHttpClient {
     fn fetch(&self, request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
+        self.execute(&request, None)
+    }
+}
+
+impl ReqwestHttpClient {
+    /// Count individual dispatches, including redirects, and retain small API error envelopes.
+    pub(crate) fn fetch_api(
+        &self,
+        request: &HttpRequest,
+        requests: &mut u64,
+    ) -> Result<HttpResponse, HttpClientError> {
+        self.execute(request, Some(requests))
+    }
+
+    fn execute(
+        &self,
+        request: &HttpRequest,
+        mut api_requests: Option<&mut u64>,
+    ) -> Result<HttpResponse, HttpClientError> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
         let start = Instant::now();
         let initial = client
@@ -186,6 +205,9 @@ impl HttpClient for ReqwestHttpClient {
                 }
             }
 
+            if let Some(count) = api_requests.as_deref_mut() {
+                *count += 1;
+            }
             let mut response = client
                 .execute(outgoing)
                 .map_err(|error| request_error(error.without_url().to_string()))?;
@@ -217,6 +239,10 @@ impl HttpClient for ReqwestHttpClient {
                     )));
                 }
                 read_response_body_capped(&mut response, request.max_body_bytes)?
+            } else if api_requests.is_some() && status.is_server_error() {
+                // Preserve the HTTP status if the optional error envelope cannot be read.
+                read_response_body_capped(&mut response, request.max_body_bytes.min(4096))
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -723,16 +749,21 @@ mod tests {
         });
 
         let client = ReqwestHttpClient::default();
+        let mut requests = 0;
         let response = client
-            .fetch(HttpRequest {
-                validator_scope: None,
-                url: format!("http://{addr}/start"),
-                if_none_match: None,
-                if_modified_since: None,
-                max_body_bytes: 1024,
-            })
+            .fetch_api(
+                &HttpRequest {
+                    validator_scope: None,
+                    url: format!("http://{addr}/start"),
+                    if_none_match: None,
+                    if_modified_since: None,
+                    max_body_bytes: 1024,
+                },
+                &mut requests,
+            )
             .expect("same-origin redirect should succeed");
 
+        assert_eq!(requests, 2);
         assert_eq!(response.status, StatusCode::OK);
         assert_eq!(response.body, b"198.51.100.7");
         server.join().expect("server thread");

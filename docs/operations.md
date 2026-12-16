@@ -433,6 +433,52 @@ starting a requested sync. This also applies when `ban --asn` saves the ASN
 and removes exact duplicates from the local blocklist. The ASN can already
 be saved even if confirming the blocklist change fails.
 
+### ASN resolution
+
+Kidobo sends the requested ASN to [RIPEstat RIS Prefixes](https://stat.ripe.net/docs/data-api/api-endpoints/ris-prefixes)
+over HTTPS by default. It requests observed origin routes for both families,
+excluding transit routes, private space, host routes and default routes.
+The backup, `bgpq4`, queries its configured Internet Routing Registry for
+registered prefixes. Coverage can differ. Neither provider accepts a default
+route for an ASN ban. A broader prefix can still block a more-specific route
+originated by another ASN.
+
+To keep all ASN requests on bgpq4, add `providers = ["bgpq4"]` to the existing
+`[asn]` table. See [provider settings](configuration.md#safelist-and-sources)
+for other choices. Review the [RIPEstat terms](https://www.ripe.net/about-us/legal/ripestat-service-terms-and-conditions/)
+when enabling RIPE.
+
+Kidobo uses the first valid, nonempty result. Either family can be empty.
+An invalid response or two empty families trigger the next provider. HTTP
+429 or an API maintenance notice skips RIPE for the rest of the batch.
+If all providers fail, Kidobo warns and can reuse cached prefixes from an
+enabled provider. Without usable prefixes, the ban or sync fails.
+
+The default refresh interval is 24 hours from successful retrieval, including
+backup results. RIS snapshots are scheduled at 00:00, 08:00 and 16:00 UTC.
+Publication can lag. With a shorter interval, Kidobo avoids repeating a RIPE
+request before the next possible snapshot. It warns on snapshots over 24 hours
+old and rejects a regression. The API's JSON `expiry` does not control refresh.
+Changing the provider list forces an online refresh. Offline inspection can
+still show a disabled provider's cached prefixes with a warning.
+
+Inspect `/var/cache/kidobo/asn/as213412.iplist` for the selected provider,
+fetch time and snapshot metadata. Fetch and snapshot times are Unix seconds.
+Each cache is limited to 8 MiB. RIPE responses use the [HTTP body limit](#when-a-command-fails).
+
+Run `sudo kidobo doctor --format human` for today's and the last 30 UTC days'
+request counts, failures, successful fallbacks and average time per attempt.
+One RIPE lookup normally makes one HTTP request. A bgpq4 lookup normally
+starts two processes. Kidobo counts those invocations independently of any
+registry queries made inside bgpq4. The owner-only `asn/usage.json` under
+the cache root stores daily aggregates without ASNs or prefixes. Missing or
+damaged history does not block sync. Move damaged history aside to start over.
+
+Scheduled runs log per-provider totals to the journal. Use `--log-level debug`
+for individual lookups. Network previews log activity without saving counters.
+Counts are local to this storage root. Kidobo warns at 1,000 recorded RIPE
+requests in a UTC day. RIPE [asks regular high-volume users to register](https://stat.ripe.net/docs/data-api/ripestat-data-api).
+
 ### Temporary bans
 
 Add an expiring local ban with `sudo kidobo ban 203.0.113.7 --for 12h`,
@@ -612,8 +658,8 @@ asks for confirmation and preserves live enforcement.
   counts as a staging failure. Fix the source or cache problem and rerun `sync`.
 - **ASN refresh warning:** A stale cached prefix list can be used when refresh
   fails. Without usable cached prefixes, a failed ASN refresh stops sync
-  before either set is replaced. Check `bgpq4` and source connectivity, then
-  rerun `sync`.
+  before either set is replaced. Check [provider priority](#asn-resolution),
+  connectivity and the availability of `bgpq4` if enabled, then rerun `sync`.
 - **Temporary-ban failure:** Check the temporary state with `sudo kidobo doctor`.
   A missing file means no temporary bans; unreadable or malformed state stops
   sync before set replacement. If an unban reports a partially completed

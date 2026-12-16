@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use kidobo_core::config::FirewallBackend;
+use kidobo_core::config::{AsnProvider, FirewallBackend};
 use serde::Serialize;
 
 use crate::AppError;
@@ -56,6 +56,43 @@ pub struct DoctorReport {
     pub checks: Vec<DoctorCheck>,
 }
 
+/// One provider's activity over a UTC reporting interval.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ResolverTotals {
+    /// Logical attempts to resolve an ASN.
+    pub attempts: u64,
+    /// HTTP requests or subprocess invocations, depending on the provider.
+    pub requests: u64,
+    /// Attempts without a usable result.
+    pub failures: u64,
+    /// Successful resolutions after an earlier provider failed.
+    pub fallbacks: u64,
+    /// Combined duration of all attempts, in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+impl ResolverTotals {
+    fn describe(self, unit: &str) -> String {
+        let average = self
+            .elapsed_ms
+            .checked_div(self.attempts)
+            .map_or_else(|| "unavailable".to_string(), |ms| format!("{ms} ms"));
+        format!(
+            "{unit} {}, attempts {}, failures {}, fallbacks {}, mean latency {average}",
+            self.requests, self.attempts, self.failures, self.fallbacks
+        )
+    }
+}
+
+/// Persisted ASN resolver activity, excluding read-only previews.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ResolverUsage {
+    /// Activity since midnight UTC.
+    pub today: ResolverTotals,
+    /// Activity over today and the preceding 29 UTC calendar days.
+    pub last_30_days: ResolverTotals,
+}
+
 /// Readiness of the configured cache location without creating it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheReadiness {
@@ -103,6 +140,13 @@ pub trait DoctorProbe {
     ///
     /// Returns an error for unreadable, oversized, or malformed blocklists.
     fn validate_existing_blocklist(&self, path: &Path) -> std::io::Result<bool>;
+
+    /// Reads local usage history without creating or refreshing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unreadable or malformed statistics.
+    fn asn_usage(&self, cache_dir: &Path) -> std::io::Result<BTreeMap<AsnProvider, ResolverUsage>>;
 
     /// Inspects whether a cache directory exists or could plausibly be created.
     ///
@@ -159,7 +203,7 @@ pub fn execute(
     let paths_result = dependencies
         .paths
         .resolve(request, ConfigRequirement::Required);
-    let (backend, ipv6_mode) = match &paths_result {
+    let (backend, ipv6_mode, providers) = match &paths_result {
         Ok(paths) => match dependencies.configs.load(&paths.config_file) {
             Ok(config) => {
                 checks.push(ok_check(
@@ -171,19 +215,19 @@ pub fn execute(
                 } else {
                     Ipv6Mode::Disabled
                 };
-                (config.firewall.backend, ipv6_mode)
+                (config.firewall.backend, ipv6_mode, config.asn.providers)
             }
             Err(error) => {
                 checks.push(fail_check(
                     "config_parse",
                     format!("failed to parse {}: {error}", paths.config_file.display()),
                 ));
-                (FirewallBackend::Iptables, Ipv6Mode::Unknown)
+                (FirewallBackend::Iptables, Ipv6Mode::Unknown, Vec::new())
             }
         },
         Err(error) => {
             checks.push(fail_check("config_parse", error.to_string()));
-            (FirewallBackend::Iptables, Ipv6Mode::Unknown)
+            (FirewallBackend::Iptables, Ipv6Mode::Unknown, Vec::new())
         }
     };
 
@@ -192,10 +236,14 @@ pub fn execute(
         FirewallBackend::Iptables => &[("binary_ipset", "ipset"), ("binary_iptables", "iptables")],
         FirewallBackend::Nftables => &[("binary_nft", "nft")],
     };
-    for (check_name, binary) in [("binary_sudo", "sudo"), ("binary_bgpq4", "bgpq4")]
-        .into_iter()
-        .chain(firewall_binaries.iter().copied())
-    {
+    dependencies.cancellation.check()?;
+    available.insert(
+        "sudo",
+        push_binary_check(&mut checks, dependencies.probes, "binary_sudo", "sudo"),
+    );
+    dependencies.cancellation.check()?;
+    checks.push(bgpq4_check(dependencies.probes, &providers));
+    for &(check_name, binary) in firewall_binaries {
         dependencies.cancellation.check()?;
         available.insert(
             binary,
@@ -223,6 +271,14 @@ pub fn execute(
         dependencies.probes,
         dependencies.temporary_bans,
     );
+    if let Ok(paths) = &paths_result {
+        dependencies.cancellation.check()?;
+        push_usage_checks(
+            &mut checks,
+            dependencies.probes,
+            &paths.cache_dir.join("asn"),
+        );
+    }
     dependencies.cancellation.check()?;
     match backend {
         FirewallBackend::Iptables => push_iptables_sudo_checks(
@@ -242,6 +298,58 @@ pub fn execute(
     }
     dependencies.cancellation.check()?;
     Ok(DoctorReport::from_checks(checks))
+}
+
+fn bgpq4_check(probe: &dyn DoctorProbe, providers: &[AsnProvider]) -> DoctorCheck {
+    let name = "binary_bgpq4";
+    if providers.is_empty() {
+        return skip_check(name, "configuration unavailable");
+    }
+    if !providers.contains(&AsnProvider::Bgpq4) {
+        return skip_check(name, "bgpq4 is disabled in asn.providers");
+    }
+    if let Some(path) = probe.find_binary("bgpq4") {
+        ok_check(name, format!("found on PATH: {}", path.display()))
+    } else if providers.contains(&AsnProvider::Ripe) {
+        skip_check(name, "bgpq4 is missing from PATH. RIPE is also configured.")
+    } else {
+        fail_check(
+            name,
+            "bgpq4 is missing from PATH and is the only configured ASN provider".to_string(),
+        )
+    }
+}
+
+fn push_usage_checks(checks: &mut Vec<DoctorCheck>, probe: &dyn DoctorProbe, cache_dir: &Path) {
+    match probe.asn_usage(cache_dir) {
+        Ok(usage) if usage.is_empty() => checks.push(skip_check(
+            "asn_usage_history",
+            "No resolver activity recorded in the last 30 days",
+        )),
+        Ok(usage) => {
+            for (provider, history) in usage {
+                let (name, unit) = match provider {
+                    AsnProvider::Ripe => ("asn_usage_ripe", "HTTP requests"),
+                    AsnProvider::Bgpq4 => ("asn_usage_bgpq4", "subprocesses"),
+                };
+                checks.push(ok_check(
+                    name,
+                    format!(
+                        "Today (UTC) {}. Last 30 days {}.",
+                        history.today.describe(unit),
+                        history.last_30_days.describe(unit),
+                    ),
+                ));
+            }
+        }
+        Err(error) => checks.push(skip_check(
+            "asn_usage_history",
+            format!(
+                "Cannot read {}: {error}",
+                cache_dir.join("usage.json").display()
+            ),
+        )),
+    }
 }
 
 impl DoctorReport {
@@ -536,6 +644,14 @@ mod tests {
 
         fn validate_existing_blocklist(&self, _path: &Path) -> std::io::Result<bool> {
             Ok(true)
+        }
+
+        fn asn_usage(
+            &self,
+            _cache_dir: &Path,
+        ) -> std::io::Result<std::collections::BTreeMap<super::AsnProvider, super::ResolverUsage>>
+        {
+            Ok(std::collections::BTreeMap::new())
         }
 
         fn cache_readiness(

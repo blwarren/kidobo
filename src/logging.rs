@@ -24,6 +24,9 @@ pub fn init(level: LevelFilter) -> Result<(), KidoboError> {
         stderr_is_terminal,
         running_under_systemd(),
     );
+    if format == LogFormat::Human && level == LevelFilter::Info {
+        builder.filter_module("kidobo::asn_usage", LevelFilter::Warn);
+    }
     let color_mode = select_log_color_mode(env::var_os("KIDOBO_LOG_COLOR").as_deref());
     builder.write_style(match format {
         LogFormat::Human => write_style_for_color_mode(color_mode),

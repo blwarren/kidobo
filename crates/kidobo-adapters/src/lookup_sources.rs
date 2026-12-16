@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::asn::{AsnError, load_cached_asn_prefixes};
+use crate::asn::{AsnError, inspect_cache};
 use crate::blocklist_file::{BLOCKLIST_READ_LIMIT, map_invalid_blocklist_line};
 use crate::cached_sources::visit_remote_sources;
 use crate::github_meta::load_cached_github_meta_safelist;
@@ -100,7 +100,7 @@ impl OfflineLookupProvider for TemporaryBanLookupProvider {
         let cache_dir = context.paths.cache_dir.join("asn");
         for asn in context.temporary_bans.active_asns(context.cutoff) {
             context.cancellation.check()?;
-            let prefixes = load_cached_asn_prefixes(asn, &cache_dir)
+            let prefixes = inspect_cache(asn, &cache_dir, context.config, notices)
                 .map_err(|error| map_lookup_error(LookupSourceLoadError::from(error)))?;
             if let Some(prefixes) = prefixes {
                 append_canonical_entries(entries, &format!("temporary:asn:AS{asn}"), prefixes);
@@ -216,7 +216,7 @@ impl OfflineLookupProvider for AsnCacheLookupProvider {
         };
         let cache_dir = context.paths.cache_dir.join("asn");
         for asn in &config.asn.banned {
-            let prefixes = load_cached_asn_prefixes(*asn, &cache_dir)
+            let prefixes = inspect_cache(*asn, &cache_dir, context.config, notices)
                 .map_err(|error| map_lookup_error(LookupSourceLoadError::from(error)))?;
             if let Some(prefixes) = prefixes {
                 append_canonical_entries(entries, &format!("asn:AS{asn}"), prefixes);

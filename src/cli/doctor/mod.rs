@@ -78,13 +78,15 @@ pub fn run_doctor_command(
 fn render_human(report: &DoctorReport, io: &mut CliIo<'_>) -> Result<(), KidoboError> {
     let view = io.presentation();
     view.heading(io.stdout, "Kidobo doctor")?;
-    for (heading, prefix) in [
+    let groups = [
         ("Configuration", "config_"),
         ("Required tools", "binary_"),
         ("Local files and cache", "file_"),
         ("Cache access", "cache_"),
+        ("ASN resolver usage", "asn_usage_"),
         ("Firewall permissions", "sudo_"),
-    ] {
+    ];
+    for (heading, prefix) in groups {
         let checks = report
             .checks
             .iter()
@@ -99,9 +101,9 @@ fn render_human(report: &DoctorReport, io: &mut CliIo<'_>) -> Result<(), KidoboE
         }
     }
     for check in &report.checks {
-        if !["config_", "binary_", "file_", "cache_", "sudo_"]
+        if !groups
             .iter()
-            .any(|prefix| check.name.starts_with(prefix))
+            .any(|(_, prefix)| check.name.starts_with(prefix))
         {
             render_check(&view, check, io.stdout)?;
         }
@@ -152,7 +154,13 @@ fn render_check(
         DoctorCheckStatus::Fail => Status::Fail,
         DoctorCheckStatus::Skip => Status::Skip,
     };
-    view.status(out, status, &check.name.replace('_', " "), &check.detail)?;
+    let label = match check.name.as_str() {
+        "asn_usage_ripe" => "RIPE RIS".to_string(),
+        "asn_usage_bgpq4" => "bgpq4".to_string(),
+        "asn_usage_history" => "History".to_string(),
+        name => name.replace('_', " "),
+    };
+    view.status(out, status, &label, &check.detail)?;
     Ok(())
 }
 

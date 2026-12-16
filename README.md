@@ -20,8 +20,8 @@ with the systemd timer.
   The opt-in native backend uses `nft` for both families. Checking for existing
   rules can also require iptables tools, even on a first native sync. See
   [Switch firewall backends](docs/operations.md#switch-firewall-backends).
-- ASN prefix refreshes require `bgpq4`. Guided setup runs `doctor`, which
-  checks for `bgpq4` even when you have no ASN bans.
+- ASN bans use RIPE RIS over HTTPS by default. Install `bgpq4` for the
+  default backup or [choose a single provider](docs/operations.md#asn-resolution).
 - Host `init` and timer activation require a running systemd manager.
 
 ## Install

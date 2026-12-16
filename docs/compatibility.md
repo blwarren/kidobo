@@ -183,6 +183,18 @@ For URL-derived source labels, Kidobo redacts user information, query values,
 and fragments before field encoding. This also applies to labels from legacy
 cache metadata. Public URLs and other printable text retain their spelling.
 
+## ASN provider upgrades
+
+Existing configurations that omit `asn.providers` use RIPE first on upgrade.
+Set `providers = ["bgpq4"]` under `[asn]` before the first online resolution
+with the new version to keep using only IRR data. Old caches are treated as
+bgpq4-only results. The first successful refresh writes a metadata comment
+above the CIDRs in the same file.
+
+Older versions reject the new configuration key. Before downgrading, remove
+it and move aside any RIPE-derived ASN caches if you need bgpq4-only data.
+Older readers ignore the metadata and can reuse those prefixes until refresh.
+
 ## Published artifact
 
 The release archive `kidobo-vX.Y.Z-linux-x86_64.tar.gz` contains a static
@@ -195,5 +207,8 @@ to test firewall enforcement, systemd, upgrades, and uninstall.
 The installer requires Bash and its documented command-line tools. The default
 firewall backend requires `ipset` and `iptables`/`ip6tables`. The native
 nftables backend requires `nft`, with the previous backend's tools needed until
-a switch completes. ASN refresh requires `bgpq4`, and the supplied timer
-requires systemd.
+a switch completes. The supplied timer requires systemd. Guided setup and
+`doctor` require `bgpq4` only when it is the sole configured ASN provider.
+The `binary_bgpq4` check reports `SKIP` when disabled or missing with RIPE enabled.
+Resolver usage appears in the existing `checks` array. See
+[ASN resolution](operations.md#asn-resolution).

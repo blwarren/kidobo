@@ -1,10 +1,11 @@
 //! ASN workflow regressions using in-memory sources and a controlled clock.
 
+use crate::source::Notice;
+use kidobo_core::network::CanonicalCidr;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
 
 use kidobo_core::blocklist::BlocklistDocument;
 use kidobo_core::config::Config;
@@ -14,7 +15,7 @@ use kidobo_core::temporary_bans::TemporaryBans;
 use crate::AppError;
 use crate::blocklist::{
     AsnBanDependencies, AsnBanRequest, AsnCacheRemover, AsnConfigEditor, AsnConfigUpdate,
-    AsnPrefixBatch, AsnPrefixLoader, AsnUnbanDependencies, AsnUnbanRequest, BanChange,
+    AsnPrefixLoader, AsnPrefixRequest, AsnUnbanDependencies, AsnUnbanRequest, BanChange,
     BlocklistRepository, execute_ban_asn, execute_unban_asn,
 };
 use crate::paths::{ConfigRequirement, PathResolutionInput, ResolvedPaths};
@@ -173,19 +174,25 @@ impl TemporaryBanRepository for Harness {
 }
 
 impl AsnPrefixLoader for Harness {
-    fn load_prefixes(&self, asn: u32, _: &Path, _: Duration) -> Result<AsnPrefixBatch, AppError> {
-        self.record(Event::Resolve(asn));
-        self.now.set(self.now.get() + 60);
-        if self.fail_resolve.get() == Some(asn) {
-            return Err(AppError::Asn {
-                source: Box::new(std::io::Error::other("injected prefix failure")),
-            });
+    fn load_prefixes(
+        &self,
+        request: &AsnPrefixRequest<'_>,
+        accept: &mut dyn FnMut(Vec<CanonicalCidr>),
+    ) -> Result<Vec<Notice>, AppError> {
+        for &asn in request.asns {
+            self.record(Event::Resolve(asn));
+            self.now.set(self.now.get() + 60);
+            if self.fail_resolve.get() == Some(asn) {
+                return Err(AppError::Asn {
+                    source: Box::new(std::io::Error::other("injected prefix failure")),
+                });
+            }
+            self.caches.borrow_mut().insert(asn);
+            accept(vec![
+                parse_ip_cidr_strict("203.0.113.0/24").expect("prefix"),
+            ]);
         }
-        self.caches.borrow_mut().insert(asn);
-        Ok(AsnPrefixBatch {
-            prefixes: vec![parse_ip_cidr_strict("203.0.113.0/24").expect("prefix")],
-            stale: false,
-        })
+        Ok(Vec::new())
     }
 }
 

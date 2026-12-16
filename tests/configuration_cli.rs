@@ -423,6 +423,8 @@ fn config_show_redacts_sensitive_url_parts_and_reports_origins_and_unused_legacy
             .contains("Manual file editing remains supported")
     );
     assert!(output.stdout.contains("remote.cache_stale_after_secs"));
+    assert!(output.stdout.contains("asn.providers"));
+    assert!(output.stdout.contains(r#"["ripe","bgpq4"]"#));
     assert!(
         output
             .stdout

@@ -1006,6 +1006,7 @@ dependencies = [
 name = "kidobo-adapters"
 version = "0.0.0"
 dependencies = [
+ "jiff",
  "kidobo-app",
  "kidobo-core",
  "log",

@@ -86,10 +86,16 @@ Atomic replacement applies per set.
 | `safe.github_meta_url` | `https://api.github.com/meta` | HTTP or HTTPS URL with a host. |
 | `safe.github_meta_categories` | Omitted | Omitted: `api`, `git`, `hooks`, and `packages`; `[]`: all categories; nonempty array: only the named categories. |
 | `remote.urls` | `[]` | Array of HTTP or HTTPS blocklist URLs with hosts. |
-| `remote.timeout_secs` | `30` | Integer seconds from `1` through `3600` for each remote feed or GitHub metadata fetch, including redirects. |
+| `remote.timeout_secs` | `30` | Integer seconds from `1` through `3600` for each remote feed, GitHub metadata or RIPE request, including redirects. |
 | `remote.cache_stale_after_secs` | No active default | Legacy integer from `1` through `604800`, accepted and validated for existing configurations but no longer used to decide refresh behavior. |
 | `asn.banned` | `[]` | Array of integer ASN values from `1` through `4294967295`; duplicates are removed. |
+| `asn.providers` | `["ripe", "bgpq4"]` | Ordered array of one or both lowercase provider names. Empty lists, duplicates and unknown names are errors. |
 | `asn.cache_stale_after_secs` | `86400` | Integer from `1` through `604800`; age after which a cached ASN prefix list is eligible for refresh. |
+
+Set `providers = ["bgpq4"]` under `[asn]` to use only IRR registrations, or
+`providers = ["ripe"]` to use only RIS observations. Change the priority with
+`providers = ["bgpq4", "ripe"]`. A change takes effect on the next online
+resolution. See [ASN resolution](operations.md#asn-resolution) for refresh and fallback.
 
 `safe.ips` is the operator-controlled exemption list. GitHub metadata is an
 additional safelist source when enabled; its selected categories must be

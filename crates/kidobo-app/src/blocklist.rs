@@ -6,7 +6,7 @@ mod unban;
 
 pub use asn::{
     AsnBanDependencies, AsnBanOutcome, AsnBanRequest, AsnCacheRemover, AsnConfigEditor,
-    AsnConfigUpdate, AsnPrefixBatch, AsnPrefixLoader, AsnUnbanDependencies, AsnUnbanOutcome,
+    AsnConfigUpdate, AsnPrefixLoader, AsnPrefixRequest, AsnUnbanDependencies, AsnUnbanOutcome,
     AsnUnbanRequest, execute_ban_asn, execute_unban_asn,
 };
 pub use ban::{BanDependencies, BanOutcome, BanRequest, execute_ban};

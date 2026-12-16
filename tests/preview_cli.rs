@@ -192,7 +192,7 @@ fn fixture_config(url: Option<&str>, asns: &[u32], include_github: bool) -> Stri
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "[ipset]\nset_name = 'kidobo'\nmaxelem = 100\n[safe]\ninclude_github_meta = {include_github}\ngithub_meta_categories = ['api']\n[remote]\n{feeds}timeout_secs = 2\n[asn]\nbanned = [{asns}]\ncache_stale_after_secs = 86400\n"
+        "[ipset]\nset_name = 'kidobo'\nmaxelem = 100\n[safe]\ninclude_github_meta = {include_github}\ngithub_meta_categories = ['api']\n[remote]\n{feeds}timeout_secs = 2\n[asn]\nproviders = ['bgpq4']\nbanned = [{asns}]\ncache_stale_after_secs = 86400\n"
     )
 }
 

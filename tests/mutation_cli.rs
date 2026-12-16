@@ -24,7 +24,10 @@ fn fail_fake_sync(fixture: &Fixture) {
 }
 
 fn asn_fixture(banned: &[u32], blocklist: &str) -> Fixture {
-    let fixture = Fixture::new(&format!("{CONFIG}[asn]\nbanned={banned:?}\n"), blocklist);
+    let fixture = Fixture::new(
+        &format!("{CONFIG}[asn]\nproviders=['bgpq4']\nbanned={banned:?}\n"),
+        blocklist,
+    );
     let cache = fixture.root().join("cache/asn");
     fs::create_dir_all(&cache).expect("ASN cache directory");
     for asn in [398_324, 398_705] {

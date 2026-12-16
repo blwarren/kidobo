@@ -275,7 +275,7 @@ fn asn_cleanup_requires_durable_blocklist_before_apply_and_on_retry() {
             .append(true)
             .open(root.join("config/config.toml"))
             .expect("open config"),
-        "[asn]\nbanned = [64512]"
+        "[asn]\nproviders = ['bgpq4']\nbanned = [64512]"
     )
     .expect("save permanent ASN");
     let data = root.join("data");

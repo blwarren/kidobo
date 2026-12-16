@@ -1701,7 +1701,7 @@ fn explicit_apply_reaches_the_fake_backend_even_when_stdout_is_closed() {
     ] {
         let root = create_root(
             &format!(
-                "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[safe]\ninclude_github_meta=false\n[asn]\nbanned={banned}\n"
+                "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[safe]\ninclude_github_meta=false\n[asn]\nproviders=['bgpq4']\nbanned={banned}\n"
             ),
             blocklist,
         );
@@ -2865,7 +2865,10 @@ fn ban_fails_when_lock_is_held() {
 
 #[test]
 fn ban_asn_lock_failure_does_not_resolve_prefixes() {
-    let root = create_root("[ipset]\nset_name='kidobo'\n", "");
+    let root = create_root(
+        "[ipset]\nset_name='kidobo'\n[asn]\nproviders=['bgpq4']\n",
+        "",
+    );
     let _held_lock = hold_lock(&root.path().join("cache/sync.lock"));
     let fake_bgpq4 = write_fake_bgpq4_script(&root);
     let touched = root.path().join("bgpq4-touched");
@@ -2893,7 +2896,7 @@ fn ban_asn_lock_failure_does_not_resolve_prefixes() {
 #[test]
 fn inline_asn_ban_and_unban_preserve_configuration() {
     let root = create_root(
-        "asn = { banned = [64512], cache_stale_after_secs = 123 }\n# keep\n[ipset]\nset_name='kidobo'\n",
+        "asn = { banned = [64512], providers = ['bgpq4'], cache_stale_after_secs = 123 }\n# keep\n[ipset]\nset_name='kidobo'\n",
         "",
     );
     let fake_bgpq4 = write_fake_bgpq4_script(&root);
@@ -2916,6 +2919,7 @@ fn inline_asn_ban_and_unban_preserve_configuration() {
         let rendered = read_to_string_with_limit(&root.path().join("config/config.toml"), 65536)
             .expect("config");
         assert!(rendered.starts_with("asn = {"));
+        assert!(rendered.contains("providers = ['bgpq4']"));
         assert!(rendered.contains("# keep\n[ipset]\nset_name='kidobo'"));
         let config = kidobo_core::config::Config::from_toml_str(&rendered).expect("valid config");
         assert_eq!(config.asn.banned, expected);
@@ -2924,7 +2928,7 @@ fn inline_asn_ban_and_unban_preserve_configuration() {
 
 #[test]
 fn ban_asn_empty_resolution_leaves_configuration_unchanged() {
-    let initial_config = "[ipset]\nset_name='kidobo'\n[asn]\nbanned=[]\n";
+    let initial_config = "[ipset]\nset_name='kidobo'\n[asn]\nproviders=['bgpq4']\nbanned=[]\n";
     let root = create_root(initial_config, "");
     let bin_dir = root.path().join("bin");
     fs::create_dir_all(&bin_dir).expect("create fake bin dir");
@@ -2963,7 +2967,7 @@ fn ban_asn_empty_resolution_leaves_configuration_unchanged() {
 fn ban_asn_oversized_resolution_preserves_configuration() {
     use std::fmt::Write as _;
 
-    let initial_config = "[ipset]\nset_name='kidobo'\n[asn]\nbanned=[]\n";
+    let initial_config = "[ipset]\nset_name='kidobo'\n[asn]\nproviders=['bgpq4']\nbanned=[]\n";
     let blocklist = "203.0.113.0/24\n";
     let root = create_root(initial_config, blocklist);
     let mut response = String::new();
@@ -3015,7 +3019,10 @@ fn ban_asn_oversized_resolution_preserves_configuration() {
 
 #[test]
 fn ban_asn_cleanup_failure_warns_without_reverting_config_update() {
-    let root = create_root("[ipset]\nset_name='kidobo'\n", "");
+    let root = create_root(
+        "[ipset]\nset_name='kidobo'\n[asn]\nproviders=['bgpq4']\n",
+        "",
+    );
     let fake_bgpq4 = write_fake_bgpq4_script(&root);
     let blocklist = root.path().join("data/blocklist.txt");
     fs::remove_file(&blocklist).expect("remove blocklist file");
@@ -3462,7 +3469,7 @@ fn temporary_file_ban_uses_one_deadline_and_invalid_batch_writes_nothing() {
 fn temporary_asn_ban_uses_stale_cache_without_downgrading_permanent_asn() {
     let local_blocklist = "# keep\n203.0.113.0/24\n2001:db8::/48";
     let root = create_root(
-        "[ipset]\nset_name='kidobo'\n[safe]\ninclude_github_meta=false\n[asn]\nbanned=[64496]\ncache_stale_after_secs=1\n",
+        "[ipset]\nset_name='kidobo'\n[safe]\ninclude_github_meta=false\n[asn]\nproviders=['bgpq4']\nbanned=[64496]\ncache_stale_after_secs=1\n",
         local_blocklist,
     );
     let fake_bgpq4 = write_fake_bgpq4_script(&root);

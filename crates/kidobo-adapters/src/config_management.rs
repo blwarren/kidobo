@@ -968,7 +968,7 @@ mod tests {
     fn effective_view_attributes_explicit_defaults_derived_names_and_ignored_legacy_values() {
         let temp = TempDir::new().expect("tempdir");
         fs::create_dir(temp.path().join("config")).expect("config dir");
-        fs::write(temp.path().join("config/config.toml"), "[ipset]\nset_name='custom'\n[safe]\ngithub_meta_categories=[]\n[remote]\ncache_stale_after_secs=7200\n").expect("config");
+        fs::write(temp.path().join("config/config.toml"), "[ipset]\nset_name='custom'\n[safe]\ngithub_meta_categories=[]\n[remote]\ncache_stale_after_secs=7200\n[asn]\nproviders=['bgpq4', 'ripe']\n").expect("config");
         let view = kidobo_app::configuration::read(
             &request(temp.path()),
             false,
@@ -986,6 +986,12 @@ mod tests {
                 .expect("setting")
         };
         assert_eq!(setting("ipset.set_name").origin, SettingOrigin::Explicit);
+        let providers = setting("asn.providers");
+        assert_eq!(providers.origin, SettingOrigin::Explicit);
+        assert_eq!(
+            providers.value,
+            SettingValue::Strings(vec!["bgpq4".to_owned(), "ripe".to_owned()])
+        );
         assert_eq!(setting("ipset.set_name_v6").origin, SettingOrigin::Derived);
         assert_eq!(
             setting("ipset.set_name_v6").value,

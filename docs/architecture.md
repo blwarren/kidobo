@@ -76,6 +76,23 @@ permanent state second, retaining explicit partial-update diagnostics. ASN cache
 source updates while the lock remains held. Workflow-specific interfaces preserve these ordering and
 cancellation boundaries; they do not introduce a shared transaction or global runtime abstraction.
 
+## ASN resolution
+
+The core configuration preserves provider order. The application selects
+one complete result per ASN and decides when cached data is eligible.
+The adapter shares one resolution session across a batch, lazily constructs
+the HTTPS client and counts provider attempts. RIPE JSON and bgpq4 output
+have separate parsers. An interruption stops selection before another
+attempt or cache publication.
+
+Version 2 stores JSON in a comment above the CIDRs. The header binds the ASN,
+provider order, selected provider, fetch time and family counts to the list.
+RIPE results retain snapshot times and response diagnostics. A bgpq4 refresh
+retains the previous RIS timestamp to detect regressions when RIPE recovers.
+Preview validates the same serialized size without publishing. The separate
+usage file is updated once per mutating batch under the storage lock, even
+on a handled failure. Accounting errors never affect admission.
+
 ## Source registries
 
 Sync and offline lookup use separate registries so lookup cannot acquire an HTTP client or command runner.

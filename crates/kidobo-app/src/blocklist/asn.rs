@@ -6,16 +6,17 @@ use super::{
 };
 use crate::AppError;
 use crate::paths::{ConfigRequirement, PathResolutionInput};
+use crate::ports::Cancellation;
 use crate::ports::{ConfigRepository, LockManager, PathResolver};
 use crate::source::Notice;
 use crate::temporary_bans::TemporaryBanRepository;
 use crate::temporary_bans::{Clock, kernel_timeout_notice};
 use kidobo_core::asn::normalize_asn_tokens;
 use kidobo_core::blocklist::exact_match_indexes;
+use kidobo_core::config::Config;
 use kidobo_core::network::CanonicalCidr;
 use std::collections::HashSet;
 use std::path::Path;
-use std::time::Duration;
 
 /// Request to add autonomous-system numbers to configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,13 +55,18 @@ pub struct AsnUnbanOutcome {
     pub notices: Vec<Notice>,
 }
 
-/// Usable ASN prefix resolution plus its freshness state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AsnPrefixBatch {
-    /// Non-empty canonical prefix set for the ASN.
-    pub prefixes: Vec<CanonicalCidr>,
-    /// Whether stale cache was used after refresh failure.
-    pub stale: bool,
+/// Inputs for one locked batch of ASN resolutions.
+pub struct AsnPrefixRequest<'a> {
+    /// Deduplicated ASN targets.
+    pub asns: &'a [u32],
+    /// Per-ASN cache directory.
+    pub cache_dir: &'a Path,
+    /// Configuration loaded under the storage lock.
+    pub config: &'a Config,
+    /// Captured environment for transport limits.
+    pub env: &'a std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    /// Cooperative command interruption.
+    pub cancellation: &'a dyn Cancellation,
 }
 
 /// Exact effect of an atomic ASN configuration mutation.
@@ -83,17 +89,16 @@ pub struct AsnUnbanRequest {
 
 /// Prefix resolution for ASN ban workflows.
 pub trait AsnPrefixLoader {
-    /// Loads prefixes for one ASN, using bounded cache fallback where available.
+    /// Streams one validated batch per ASN, without retaining temporary ban prefixes.
     ///
     /// # Errors
     ///
-    /// Returns an error when neither a fresh resolution nor a usable cache is available.
+    /// Returns an error on cancellation, cache I/O failure or unresolved ASNs.
     fn load_prefixes(
         &self,
-        asn: u32,
-        cache_dir: &Path,
-        stale_after: Duration,
-    ) -> Result<AsnPrefixBatch, AppError>;
+        request: &AsnPrefixRequest<'_>,
+        accept: &mut dyn FnMut(Vec<CanonicalCidr>),
+    ) -> Result<Vec<Notice>, AppError>;
 }
 
 /// Atomic ASN configuration editing.
@@ -181,7 +186,6 @@ pub fn execute_ban_asn(
     })?;
     let _lock = dependencies.locks.acquire(&paths.lock_file)?;
     let config = dependencies.configs.load(&paths.config_file)?;
-    let stale_after = Duration::from_secs(u64::from(config.asn.cache_stale_after_secs.get()));
     let temporary_path = paths.temporary_bans_file();
     let mut temporary = request
         .duration
@@ -189,21 +193,20 @@ pub fn execute_ban_asn(
         .transpose()?;
     let cache_dir = paths.cache_dir.join("asn");
     let mut duplicate_targets = HashSet::new();
-    let mut notices = Vec::new();
-    for asn in &requested_asns {
-        dependencies.cancellation.check()?;
-        let loaded = dependencies
-            .prefix_loader
-            .load_prefixes(*asn, &cache_dir, stale_after)?;
-        if loaded.stale {
-            notices.push(Notice::warning(format!(
-                "ASN cache stale fallback used for AS{asn}"
-            )));
-        }
-        if request.duration.is_none() {
-            duplicate_targets.extend(loaded.prefixes);
-        }
-    }
+    let mut notices = dependencies.prefix_loader.load_prefixes(
+        &AsnPrefixRequest {
+            asns: &requested_asns,
+            cache_dir: &cache_dir,
+            config: &config,
+            env: &request.paths.env,
+            cancellation: dependencies.cancellation,
+        },
+        &mut |prefixes| {
+            if request.duration.is_none() {
+                duplicate_targets.extend(prefixes);
+            }
+        },
+    )?;
     dependencies.cancellation.check()?;
     if let Some(duration) = request.duration
         && let Some(temporary) = temporary.as_mut()

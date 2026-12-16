@@ -8,7 +8,7 @@ use crate::cli::mutation::SourceChange;
 use crate::cli::presentation::format_utc;
 use crate::error::KidoboError;
 use kidobo_adapters::blocklist_file::FileBlocklistRepository;
-use kidobo_adapters::blocklist_operations::SystemAsnOperations;
+use kidobo_adapters::blocklist_operations::{BanAsnResolver, SystemAsnOperations};
 use kidobo_adapters::config::FileConfigRepository;
 use kidobo_adapters::lock::FileLockManager;
 use kidobo_adapters::path::{SystemPathResolver, path_resolution_input_from_process};
@@ -320,7 +320,7 @@ fn asn_ban_dependencies() -> AsnBanDependencies<'static> {
         repository: &FileBlocklistRepository,
         temporary_bans: &FileTemporaryBanRepository,
         clock: &SystemClock,
-        prefix_loader: &SystemAsnOperations,
+        prefix_loader: &BanAsnResolver(concat!("kidobo/", env!("CARGO_PKG_VERSION"))),
         config_editor: &SystemAsnOperations,
     }
 }

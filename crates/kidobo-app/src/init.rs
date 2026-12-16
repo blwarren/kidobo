@@ -37,6 +37,7 @@ urls = []
 
 [asn]
 banned = []
+providers = ["ripe", "bgpq4"]
 cache_stale_after_secs = 86400
 "#;
 

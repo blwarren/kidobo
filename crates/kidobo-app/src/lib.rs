@@ -26,6 +26,7 @@
 
 //! Application use cases and ports for Kidobo.
 
+pub mod asn;
 pub mod bans;
 pub mod blocklist;
 pub mod configuration;
