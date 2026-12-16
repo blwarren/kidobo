@@ -161,8 +161,8 @@ The application sync use case explicitly preserves this order:
    length `n` to `/(16+n)` under `2002::/16`. Mapped exemptions override explicit
    IPv6 bans. Apply the same policy to external safelists, then combine and collapse
    the IPv6 results for capacity checks and enforcement.
-6. Expand each `/0` to two `/1` entries on both backends and validate each
-   enabled family's capacity before replacing either set. On nftables,
+6. Check each enabled family's capacity, counting a `/0` as two entries.
+   Expand each `/0` to two `/1` entries before replacing either set. On nftables,
    inspect table ownership, prepare each family's sealed batch and verify the tools
    needed to clean up discovered iptables wiring. When switching to
    iptables, create missing destination sets exclusively, record each new
@@ -256,10 +256,11 @@ by descendants after their parent exits; output limits apply independently to st
 ## Sync preview
 
 `sync --dry-run` uses the same bounded source loading, temporary-ban cutoff,
-family computation, external safelist admission, and capacity checks as sync,
-but it has no firewall mutation or cache-promotion/cleanup capability. It
-requires the existing sync lock file and acquires it nonblocking without
-creating it, so preview cannot overlap a sync that holds the same lock.
+family computation, external safelist admission, and capacity checks as sync.
+It reports expanded counts without building kernel entry lists. It cannot
+mutate the firewall, promote caches or clean them up. It acquires the existing
+sync lock nonblocking without creating it, so preview cannot overlap a sync
+that holds the same lock.
 
 The default preview selects local and temporary entries and validated cached
 remote-feed, ASN, and GitHub metadata. `--allow-network` is available only with

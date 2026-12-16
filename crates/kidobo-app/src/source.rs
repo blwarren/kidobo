@@ -115,6 +115,16 @@ pub struct SyncSourceBatch {
     pub notices: Vec<Notice>,
 }
 
+impl SyncSourceBatch {
+    pub(crate) fn append_to(self, destination: &mut Vec<CanonicalCidr>) {
+        if destination.is_empty() {
+            *destination = self.networks;
+        } else {
+            destination.extend(self.networks);
+        }
+    }
+}
+
 /// Evidence describing where one source's usable networks came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceProvenance {

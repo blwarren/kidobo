@@ -89,12 +89,19 @@ pub fn parse_ip_cidr_token(token: &str) -> Option<CanonicalCidr> {
 ///
 /// Relative order within each family is preserved.
 pub fn split_by_family(cidrs: &[CanonicalCidr]) -> FamilyCidrs {
-    let mut separated = FamilyCidrs::default();
+    split_enabled_families(cidrs.iter().copied(), true)
+}
 
+pub(crate) fn split_enabled_families(
+    cidrs: impl IntoIterator<Item = CanonicalCidr>,
+    ipv6: bool,
+) -> FamilyCidrs {
+    let mut separated = FamilyCidrs::default();
     for cidr in cidrs {
         match cidr {
-            CanonicalCidr::V4(v4) => separated.ipv4.push(*v4),
-            CanonicalCidr::V6(v6) => separated.ipv6.push(*v6),
+            CanonicalCidr::V4(v4) => separated.ipv4.push(v4),
+            CanonicalCidr::V6(v6) if ipv6 => separated.ipv6.push(v6),
+            CanonicalCidr::V6(_) => {}
         }
     }
 
@@ -213,7 +220,7 @@ const RADIX_SORT_MIN_LEN: usize = 16_384;
 const RADIX_BUCKETS_U16: usize = 1 << 16;
 
 fn intervals_to_ipv4_cidrs_from_merged(intervals: &[IntervalU32]) -> Vec<Ipv4Cidr> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(intervals.len());
 
     for interval in intervals {
         let mut start = interval.start;
@@ -257,7 +264,7 @@ fn intervals_to_ipv4_cidrs_from_merged(intervals: &[IntervalU32]) -> Vec<Ipv4Cid
 }
 
 fn intervals_to_ipv6_cidrs_from_merged(intervals: &[IntervalU128]) -> Vec<Ipv6Cidr> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(intervals.len());
 
     for interval in intervals {
         let mut start = interval.start;
@@ -300,29 +307,39 @@ fn intervals_to_ipv6_cidrs_from_merged(intervals: &[IntervalU128]) -> Vec<Ipv6Ci
     out
 }
 
+// Keep a run in a local value until it is complete. Writing back the end
+// on every overlapping input is expensive for long runs of adjacent hosts.
+fn compact_sorted<T: Copy>(
+    mut intervals: Vec<T>,
+    mut merge: impl FnMut(&mut T, T) -> bool,
+) -> Vec<T> {
+    let Some(mut current) = intervals.first().copied() else {
+        return intervals;
+    };
+    intervals.retain_mut(|next| {
+        if merge(&mut current, *next) {
+            return false;
+        }
+        std::mem::swap(next, &mut current);
+        true
+    });
+    intervals.push(current);
+    intervals
+}
+
 pub(crate) fn merge_intervals_u32_owned(mut intervals: Vec<IntervalU32>) -> Vec<IntervalU32> {
     sort_intervals_u32_for_merge(&mut intervals);
-    let mut iter = intervals.into_iter();
-    let Some(mut current) = iter.next() else {
-        return Vec::new();
-    };
-    let mut merged = Vec::new();
-
-    for interval in iter {
-        if interval.start <= current.end.saturating_add(1) {
-            current.end = current.end.max(interval.end);
-        } else {
-            merged.push(current);
-            current = interval;
+    compact_sorted(intervals, |current, next| {
+        if next.start > current.end.saturating_add(1) {
+            return false;
         }
-    }
-
-    merged.push(current);
-    merged
+        current.end = current.end.max(next.end);
+        true
+    })
 }
 
 fn sort_intervals_u32_for_merge(intervals: &mut [IntervalU32]) {
-    if intervals.is_sorted() {
+    if intervals.is_sorted_by_key(|interval| interval.start) {
         return;
     }
 
@@ -392,23 +409,13 @@ fn radix_sort_intervals_u32_by_start(intervals: &mut [IntervalU32]) -> bool {
 
 pub(crate) fn merge_intervals_u128_owned(mut intervals: Vec<IntervalU128>) -> Vec<IntervalU128> {
     intervals.sort_unstable();
-    let mut iter = intervals.into_iter();
-    let Some(mut current) = iter.next() else {
-        return Vec::new();
-    };
-    let mut merged = Vec::new();
-
-    for interval in iter {
-        if interval.start <= current.end.saturating_add(1) {
-            current.end = current.end.max(interval.end);
-        } else {
-            merged.push(current);
-            current = interval;
+    compact_sorted(intervals, |current, next| {
+        if next.start > current.end.saturating_add(1) {
+            return false;
         }
-    }
-
-    merged.push(current);
-    merged
+        current.end = current.end.max(next.end);
+        true
+    })
 }
 
 fn subtract_intervals_u32_merged(

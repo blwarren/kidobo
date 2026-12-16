@@ -74,7 +74,7 @@ fn render(
             vec![
                 "IPv4".into(),
                 outcome.entries.ipv4_networks.to_string(),
-                outcome.entries.ipv4.len().to_string(),
+                outcome.entries.ipv4_kernel_entries.to_string(),
             ],
             vec![
                 if outcome.enable_ipv6 {
@@ -84,7 +84,7 @@ fn render(
                 }
                 .into(),
                 outcome.entries.ipv6_networks.to_string(),
-                outcome.entries.ipv6.len().to_string(),
+                outcome.entries.ipv6_kernel_entries.to_string(),
             ],
         ],
     )?;

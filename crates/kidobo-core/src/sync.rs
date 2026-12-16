@@ -3,7 +3,7 @@
 use crate::config::Ipv6Policy;
 use crate::network::{
     CanonicalCidr, Ipv4Cidr, Ipv6Cidr, collapse_ipv6, six_to_four_prefix, split_by_family,
-    subtract_safelist_ipv4, subtract_safelist_ipv6,
+    split_enabled_families, subtract_safelist_ipv4, subtract_safelist_ipv6,
 };
 
 /// Minimal effective CIDRs remaining after family separation and safelist carving.
@@ -43,9 +43,22 @@ impl BlocklistPolicy {
         safelist: &[CanonicalCidr],
         policy: Ipv6Policy,
     ) -> Self {
-        let candidates = split_by_family(candidates);
-        let mut safe = split_by_family(safelist);
+        Self::from_networks(candidates.iter().copied(), safelist.iter().copied(), policy)
+    }
+
+    /// Consume owned batches before interval processing. The interval merge already
+    /// handles unordered, overlapping and repeated networks within each family.
+    #[must_use]
+    pub fn from_networks(
+        candidates: impl IntoIterator<Item = CanonicalCidr>,
+        safelist: impl IntoIterator<Item = CanonicalCidr>,
+        policy: Ipv6Policy,
+    ) -> Self {
+        let ipv6 = policy != Ipv6Policy::Disabled;
+        let candidates = split_enabled_families(candidates, ipv6);
+        let mut safe = split_enabled_families(safelist, ipv6);
         let ipv4 = subtract_safelist_ipv4(&candidates.ipv4, &safe.ipv4);
+        drop(candidates.ipv4);
         let mut direct_ipv6 = Vec::new();
         let mut six_to_four = Vec::new();
         let map_6to4 = policy == Ipv6Policy::Map6to4;
@@ -56,7 +69,7 @@ impl BlocklistPolicy {
                 six_to_four = subtract_safelist_ipv6(&six_to_four, &safe.ipv6);
             }
         }
-        if policy != Ipv6Policy::Disabled && !candidates.ipv6.is_empty() {
+        if !candidates.ipv6.is_empty() {
             if map_6to4 {
                 safe.ipv6
                     .extend(safe.ipv4.into_iter().map(six_to_four_prefix));

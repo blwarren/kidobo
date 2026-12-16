@@ -14,8 +14,8 @@ use crate::source::{
     SyncSourceBatch, SyncSourceContext, SyncSourceDescriptor, classify_source_failure,
 };
 use crate::sync::{
-    EnforcementPlan, PreparedSyncEntries, SourceSummary, compute_operator_baseline,
-    prepare_sync_entries, select_external_safelist,
+    EnforcementPlan, SourceSummary, SyncEntryCounts, compute_operator_baseline,
+    select_external_safelist, validate_capacity,
 };
 use crate::temporary_bans::{Clock, TemporaryBanReader, kernel_timeout_notice};
 
@@ -143,8 +143,8 @@ pub struct PreviewDependencies<'a> {
 /// Validated proposed network data; it does not guarantee a subsequent sync or cache write succeeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewOutcome {
-    /// Family-separated kernel representation and minimal network counts.
-    pub entries: PreparedSyncEntries,
+    /// Family-separated kernel entry and minimal network counts.
+    pub entries: SyncEntryCounts,
     /// Whether IPv6 was enabled in the configuration read under the shared lock.
     pub enable_ipv6: bool,
     /// Source load and admission summaries in registry order.
@@ -180,6 +180,13 @@ pub fn execute(
     request: &PreviewRequest,
     dependencies: &PreviewDependencies<'_>,
 ) -> Result<PreviewOutcome, AppError> {
+    compute(request, dependencies).map(|(outcome, _)| outcome)
+}
+
+pub(crate) fn compute(
+    request: &PreviewRequest,
+    dependencies: &PreviewDependencies<'_>,
+) -> Result<(PreviewOutcome, EffectiveBlocklists), AppError> {
     dependencies.cancellation.check()?;
     let paths = dependencies
         .paths
@@ -223,15 +230,18 @@ pub fn execute(
         dependencies.cancellation,
     )?;
     let plan = EnforcementPlan::from_config(&config);
-    let entries = prepare_sync_entries(effective, &plan)?;
+    let entries = validate_capacity(&effective, &plan)?;
     dependencies.cancellation.check()?;
-    Ok(PreviewOutcome {
-        entries,
-        enable_ipv6: config.ipset.enable_ipv6,
-        sources: summaries,
-        notices,
-        allow_network: request.allow_network,
-    })
+    Ok((
+        PreviewOutcome {
+            entries,
+            enable_ipv6: config.ipset.enable_ipv6,
+            sources: summaries,
+            notices,
+            allow_network: request.allow_network,
+        },
+        effective,
+    ))
 }
 
 fn load_sources(
@@ -264,8 +274,8 @@ fn load_sources(
                 loaded.notices.append(&mut primary.notices);
                 let entries = primary.networks.len();
                 match descriptor.role {
-                    SourceRole::Candidate => loaded.candidates.extend(primary.networks),
-                    SourceRole::Safelist => loaded.safelist.extend(primary.networks),
+                    SourceRole::Candidate => primary.append_to(&mut loaded.candidates),
+                    SourceRole::Safelist => primary.append_to(&mut loaded.safelist),
                     SourceRole::ExternalSafelist => {
                         loaded.external_safelists.push(ExternalSafelist {
                             provider: descriptor.id,
@@ -482,8 +492,8 @@ mod tests {
             &self,
             sources: &PreviewSourceRegistry,
             allow_network: bool,
-        ) -> Result<PreviewOutcome, AppError> {
-            execute(
+        ) -> Result<(PreviewOutcome, EffectiveBlocklists), AppError> {
+            compute(
                 &PreviewRequest {
                     paths: PathResolutionInput {
                         explicit_config_path: None,
@@ -656,16 +666,21 @@ mod tests {
                 &[],
             ))
             .expect("safe");
-        let outcome = fixture.execute(&registry, false).expect("preview");
+        let (outcome, effective) = fixture.execute(&registry, false).expect("preview");
+        let (ipv4, ipv6) = crate::sync::enforcement_entries(effective);
+        assert_eq!(
+            (ipv4.len(), ipv6.len()),
+            (
+                outcome.entries.ipv4_kernel_entries,
+                outcome.entries.ipv6_kernel_entries
+            )
+        );
         assert_eq!(
             (outcome.entries.ipv4_networks, outcome.entries.ipv6_networks),
             (1, 1)
         );
-        assert_eq!(
-            outcome.entries.ipv4,
-            [cidr("0.0.0.0/1"), cidr("128.0.0.0/1")]
-        );
-        assert_eq!(outcome.entries.ipv6, [cidr("::/1"), cidr("8000::/1")]);
+        assert_eq!(ipv4, [cidr("0.0.0.0/1"), cidr("128.0.0.0/1")]);
+        assert_eq!(ipv6, [cidr("::/1"), cidr("8000::/1")]);
         assert_eq!(
             *fixture.events.lock().expect("events"),
             [
@@ -705,8 +720,10 @@ mod tests {
                     matches!(result, Err(AppError::IpsetCapacityExceeded { family, entries: 2, .. }) if family == expected)
                 );
             } else {
-                let outcome = result.expect("disabled family ignored");
-                assert_eq!(outcome.entries.ipv6, Vec::<CanonicalCidr>::new());
+                let (outcome, effective) = result.expect("disabled family ignored");
+                assert_eq!(outcome.entries.ipv6_kernel_entries, 0);
+                let (_, ipv6) = crate::sync::enforcement_entries(effective);
+                assert_eq!(ipv6, Vec::<CanonicalCidr>::new());
             }
             assert_eq!(
                 fixture
@@ -783,8 +800,16 @@ mod tests {
                 .map(|networks| networks.iter().map(|network| cidr(network)).collect())
                 .collect();
             registry.register(external).expect("external");
-            let outcome = fixture.execute(&registry, false).expect("preview");
-            assert_eq!(outcome.entries.ipv4, [cidr(expected)]);
+            let (outcome, effective) = fixture.execute(&registry, false).expect("preview");
+            let (ipv4, ipv6) = crate::sync::enforcement_entries(effective);
+            assert_eq!(
+                (ipv4.len(), ipv6.len()),
+                (
+                    outcome.entries.ipv4_kernel_entries,
+                    outcome.entries.ipv6_kernel_entries
+                )
+            );
+            assert_eq!(ipv4, [cidr(expected)]);
             let observation = outcome
                 .sources
                 .iter()
@@ -829,7 +854,7 @@ mod tests {
             failing.failure = failure;
             registry.register(failing).expect("source");
             match fixture.execute(&registry, false) {
-                Ok(outcome) => {
+                Ok((outcome, _)) => {
                     assert!(succeeds);
                     assert!(!outcome.sources.first().expect("source summary").loaded);
                     assert!(
@@ -885,8 +910,16 @@ mod tests {
                 &[],
             ))
             .expect("later");
-        let outcome = fixture.execute(&registry, false).expect("preview");
-        assert_eq!(outcome.entries.ipv4, [cidr("203.0.113.7")]);
+        let (outcome, effective) = fixture.execute(&registry, false).expect("preview");
+        let (ipv4, ipv6) = crate::sync::enforcement_entries(effective);
+        assert_eq!(
+            (ipv4.len(), ipv6.len()),
+            (
+                outcome.entries.ipv4_kernel_entries,
+                outcome.entries.ipv6_kernel_entries
+            )
+        );
+        assert_eq!(ipv4, [cidr("203.0.113.7")]);
         assert_eq!(fixture.clock.calls.load(Ordering::SeqCst), 1);
     }
 
@@ -965,6 +998,7 @@ mod tests {
             fixture
                 .execute(&registry, true)
                 .expect("online preview")
+                .0
                 .allow_network
         );
     }

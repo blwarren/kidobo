@@ -263,16 +263,16 @@ pub struct SyncOutcome {
     pub sources: Vec<SourceSummary>,
 }
 
-/// Data-only kernel representation and network counts after shared capacity preflight.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreparedSyncEntries {
-    /// IPv4 kernel entries; a minimal /0 is represented by two /1 entries.
-    pub ipv4: Vec<CanonicalCidr>,
-    /// IPv6 kernel entries, empty when IPv6 is disabled.
-    pub ipv6: Vec<CanonicalCidr>,
-    /// Minimal effective IPv4 network count before kernel-specific expansion.
+/// Minimal network and expanded kernel counts after shared capacity preflight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncEntryCounts {
+    /// IPv4 kernel entries, including any default-route expansion.
+    pub ipv4_kernel_entries: usize,
+    /// IPv6 kernel entries, zero when IPv6 is disabled.
+    pub ipv6_kernel_entries: usize,
+    /// Minimal effective IPv4 network count.
     pub ipv4_networks: usize,
-    /// Minimal effective IPv6 network count before kernel-specific expansion.
+    /// Minimal effective IPv6 network count.
     pub ipv6_networks: usize,
 }
 
@@ -415,12 +415,15 @@ pub fn execute(
     )?;
     complete_stage(dependencies.observer, SyncStage::ComputeBlocklists);
 
-    let entries = prepare_sync_entries(effective, &enforcement_plan)?;
+    let counts = validate_capacity(&effective, &enforcement_plan)?;
+    let (ipv4, ipv6) = enforcement_entries(effective);
+    debug_assert_eq!(counts.ipv4_kernel_entries, ipv4.len());
+    debug_assert_eq!(counts.ipv6_kernel_entries, ipv6.len());
 
     dependencies.cancellation.check()?;
     dependencies
         .enforcement
-        .preflight(&enforcement_plan, &entries.ipv4, &entries.ipv6)?;
+        .preflight(&enforcement_plan, &ipv4, &ipv6)?;
     dependencies.cancellation.check()?;
     promote_pending_caches(
         pending_promotions,
@@ -429,22 +432,17 @@ pub fn execute(
     )?;
     dependencies.cancellation.check()?;
 
-    apply_enforcement(
-        &enforcement_plan,
-        &entries.ipv4,
-        &entries.ipv6,
-        dependencies,
-    )?;
+    apply_enforcement(&enforcement_plan, &ipv4, &ipv6, dependencies)?;
     drop(firewall_lock);
 
     prune_expired_bans(&mut temporary_bans, cutoff, &temporary_path, dependencies);
 
     Ok(SyncOutcome {
         backend: enforcement_plan.backend,
-        ipv4_entries: entries.ipv4_networks,
-        ipv6_entries: entries.ipv6_networks,
-        ipv4_kernel_entries: entries.ipv4.len(),
-        ipv6_kernel_entries: entries.ipv6.len(),
+        ipv4_entries: counts.ipv4_networks,
+        ipv6_entries: counts.ipv6_networks,
+        ipv4_kernel_entries: ipv4.len(),
+        ipv6_kernel_entries: ipv6.len(),
         sources: summaries,
     })
 }
@@ -464,55 +462,75 @@ fn prune_expired_bans(
     }
 }
 
-pub(crate) fn prepare_sync_entries(
-    effective: EffectiveBlocklists,
+// Each family is minimal, so a /0 can only appear as its sole entry.
+// hash:net requires two /1 entries for that network.
+pub(crate) fn validate_capacity(
+    effective: &EffectiveBlocklists,
     plan: &EnforcementPlan,
-) -> Result<PreparedSyncEntries, AppError> {
+) -> Result<SyncEntryCounts, AppError> {
     let ipv4_networks = effective.ipv4.len();
     let ipv6_networks = effective.ipv6.len();
-    let ipv4 = prepare_enforcement_entries(effective.ipv4.into_iter().map(CanonicalCidr::V4));
-    let ipv6 = prepare_enforcement_entries(effective.ipv6.into_iter().map(CanonicalCidr::V6));
+    let ipv4_kernel_entries = ipv4_networks
+        + usize::from(
+            effective
+                .ipv4
+                .first()
+                .is_some_and(|cidr| cidr.prefix() == 0),
+        );
+    let ipv6_kernel_entries = ipv6_networks
+        + usize::from(
+            effective
+                .ipv6
+                .first()
+                .is_some_and(|cidr| cidr.prefix() == 0),
+        );
     if plan.enable_ipv6 {
-        ensure_within_capacity(&plan.ipv6, ipv6.len())?;
+        ensure_within_capacity(&plan.ipv6, ipv6_kernel_entries)?;
     }
-    ensure_within_capacity(&plan.ipv4, ipv4.len())?;
-    Ok(PreparedSyncEntries {
-        ipv4,
-        ipv6,
+    ensure_within_capacity(&plan.ipv4, ipv4_kernel_entries)?;
+    Ok(SyncEntryCounts {
+        ipv4_kernel_entries,
+        ipv6_kernel_entries,
         ipv4_networks,
         ipv6_networks,
     })
 }
 
-// hash:net cannot represent /0. Keep the core result minimal and use the same
-// expanded entries for capacity preflight and replacement.
+pub(crate) fn enforcement_entries(
+    effective: EffectiveBlocklists,
+) -> (Vec<CanonicalCidr>, Vec<CanonicalCidr>) {
+    (
+        prepare_enforcement_entries(effective.ipv4.into_iter().map(CanonicalCidr::V4)),
+        prepare_enforcement_entries(effective.ipv6.into_iter().map(CanonicalCidr::V6)),
+    )
+}
+
 #[expect(clippy::expect_used, reason = "constant /1 prefixes are always valid")]
 fn prepare_enforcement_entries(
     entries: impl IntoIterator<Item = CanonicalCidr>,
 ) -> Vec<CanonicalCidr> {
-    entries
-        .into_iter()
-        .flat_map(|entry| match entry {
-            CanonicalCidr::V4(cidr) if cidr.prefix() == 0 => [
-                Some(CanonicalCidr::V4(
-                    Ipv4Cidr::new(0_u32.into(), 1).expect("valid /1"),
-                )),
-                Some(CanonicalCidr::V4(
-                    Ipv4Cidr::new((1_u32 << 31).into(), 1).expect("valid /1"),
-                )),
-            ],
-            CanonicalCidr::V6(cidr) if cidr.prefix() == 0 => [
-                Some(CanonicalCidr::V6(
-                    Ipv6Cidr::new(0_u128.into(), 1).expect("valid /1"),
-                )),
-                Some(CanonicalCidr::V6(
-                    Ipv6Cidr::new((1_u128 << 127).into(), 1).expect("valid /1"),
-                )),
-            ],
-            _ => [Some(entry), None],
-        })
-        .flatten()
-        .collect()
+    let entries = entries.into_iter();
+    let mut result = Vec::with_capacity(entries.size_hint().0);
+    for entry in entries {
+        match entry {
+            CanonicalCidr::V4(cidr) if cidr.prefix() == 0 => {
+                for addr in [0_u32, 1 << 31] {
+                    result.push(CanonicalCidr::V4(
+                        Ipv4Cidr::new(addr.into(), 1).expect("valid /1"),
+                    ));
+                }
+            }
+            CanonicalCidr::V6(cidr) if cidr.prefix() == 0 => {
+                for addr in [0_u128, 1 << 127] {
+                    result.push(CanonicalCidr::V6(
+                        Ipv6Cidr::new(addr.into(), 1).expect("valid /1"),
+                    ));
+                }
+            }
+            _ => result.push(entry),
+        }
+    }
+    result
 }
 
 // Defer cancellation through replacement, wiring, and cleanup. A failed replacement or
@@ -603,7 +621,7 @@ fn load_sources(
                 }
                 match descriptor.role {
                     SourceRole::Candidate => {
-                        candidates.extend(primary.networks);
+                        primary.append_to(&mut candidates);
                         pending_promotions.extend(loaded_promotions.into_iter().map(|promotion| {
                             PendingPromotion {
                                 provider: descriptor.id,
@@ -612,7 +630,7 @@ fn load_sources(
                         }));
                     }
                     SourceRole::Safelist => {
-                        safelist.extend(primary.networks);
+                        primary.append_to(&mut safelist);
                         pending_promotions.extend(loaded_promotions.into_iter().map(|promotion| {
                             PendingPromotion {
                                 provider: descriptor.id,
@@ -779,15 +797,11 @@ impl ExternalSafelistSelection<'_> {
 }
 
 pub(crate) fn compute_operator_baseline(
-    mut candidates: Vec<CanonicalCidr>,
-    mut safelist: Vec<CanonicalCidr>,
+    candidates: Vec<CanonicalCidr>,
+    safelist: Vec<CanonicalCidr>,
     policy: Ipv6Policy,
 ) -> BlocklistPolicy {
-    candidates.sort_unstable();
-    candidates.dedup();
-    safelist.sort_unstable();
-    safelist.dedup();
-    BlocklistPolicy::new(&candidates, &safelist, policy)
+    BlocklistPolicy::from_networks(candidates, safelist, policy)
 }
 
 pub(crate) fn select_external_safelist<'a>(
@@ -2981,7 +2995,7 @@ mod tests {
                 .expect("normal sync");
                 ledger.lock().expect("ledger").clear();
                 let temporary = TemporaryState::default();
-                let preview = crate::preview::execute(
+                let (preview, effective) = crate::preview::compute(
                     &crate::preview::PreviewRequest {
                         paths: request(),
                         allow_network: false,
@@ -3020,11 +3034,14 @@ mod tests {
                     *observer.notices.lock().expect("normal notices"),
                     expected_notices
                 );
+                let (ipv4, ipv6) = super::enforcement_entries(effective);
+                assert_eq!(preview.entries.ipv4_kernel_entries, ipv4.len());
+                assert_eq!(preview.entries.ipv6_kernel_entries, ipv6.len());
                 let mut expected = Vec::new();
                 if enable_ipv6 {
-                    expected.push((AddressFamily::Ipv6, preview.entries.ipv6));
+                    expected.push((AddressFamily::Ipv6, ipv6));
                 }
-                expected.push((AddressFamily::Ipv4, preview.entries.ipv4));
+                expected.push((AddressFamily::Ipv4, ipv4));
                 assert_eq!(
                     *enforcement
                         .replacements
