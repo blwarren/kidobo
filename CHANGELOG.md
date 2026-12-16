@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [0.18.0] - 2026-12-16
+
 ### Changed
 
 - Large blocklists and feeds use less memory during sync, preview, single-target
