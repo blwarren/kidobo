@@ -20,6 +20,8 @@ pub(crate) enum RipeError {
     Http(StatusCode),
     #[error("RIPE reported maintenance")]
     Maintenance,
+    #[error("no originating prefixes")]
+    NoOrigins,
     #[error("invalid RIPE response: {0}")]
     Invalid(&'static str),
 }
@@ -232,7 +234,7 @@ fn parse(body: &[u8], asn: u32, now: u64) -> Result<(Vec<CanonicalCidr>, RipeMet
         }
     }
     if prefixes.is_empty() {
-        return Err(RipeError::Invalid("no originating prefixes"));
+        return Err(RipeError::NoOrigins);
     }
     prefixes.sort_unstable();
     prefixes.dedup();
@@ -365,7 +367,10 @@ mod tests {
         assert_eq!(v6[0].to_string(), "2001:db8::/32");
         response["data"]["counts"]["v6"]["originating"] = json!(0);
         response["data"]["prefixes"]["v6"]["originating"] = json!([]);
-        parse(response.to_string().as_bytes(), 213_412, NOW).expect_err("empty result");
+        let empty = parse(response.to_string().as_bytes(), 213_412, NOW).expect_err("empty result");
+        assert!(matches!(empty, super::RipeError::NoOrigins));
+        assert!(!empty.suspend());
+        assert_eq!(empty.to_string(), "no originating prefixes");
     }
 
     #[test]

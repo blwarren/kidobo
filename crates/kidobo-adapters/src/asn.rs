@@ -1,5 +1,6 @@
 //! ASN resolver composition and per-operation accounting.
 
+mod batch;
 mod bgpq4;
 mod cache;
 mod ripe;
@@ -7,17 +8,16 @@ mod ripe;
 mod tests;
 pub(crate) mod usage;
 
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::http_client::{ReqwestHttpClient, max_http_body_bytes};
 use bgpq4::Bgpq4AsnPrefixResolver;
 use cache::{CacheEntry, asn_cache_file};
-use kidobo_app::AppError;
 use kidobo_app::asn::{Selection, select};
 use kidobo_app::ports::Cancellation;
 use kidobo_app::source::{Notice, SourceProvenance};
@@ -154,7 +154,7 @@ pub(crate) enum FetchError {
     Other(String),
 }
 
-pub(crate) trait AsnPrefixResolver {
+pub(crate) trait AsnPrefixResolver: Sync {
     fn resolve(
         &self,
         provider: AsnProvider,
@@ -165,7 +165,7 @@ pub(crate) trait AsnPrefixResolver {
 }
 
 pub(crate) struct Providers<'a> {
-    client: OnceCell<ReqwestHttpClient>,
+    client: OnceLock<ReqwestHttpClient>,
     user_agent: &'a str,
     timeout: Duration,
     max_body_bytes: usize,
@@ -178,7 +178,7 @@ impl<'a> Providers<'a> {
         user_agent: &'a str,
     ) -> Self {
         Self {
-            client: OnceCell::new(),
+            client: OnceLock::new(),
             user_agent,
             timeout: Duration::from_secs(u64::from(config.remote.timeout_secs.get())),
             max_body_bytes: max_http_body_bytes(env),
@@ -231,7 +231,13 @@ pub(crate) struct CachedAsnPrefixes {
     pub notices: Vec<Notice>,
 }
 
-/// One sequential ASN batch. Offline callers supply no provider capability.
+enum RipeState {
+    Initial,
+    Active,
+    Suspended(String),
+}
+
+/// One ordered ASN batch. Offline callers supply no provider capability.
 pub(crate) struct Session<'a> {
     dir: &'a Path,
     providers: &'a [AsnProvider],
@@ -241,7 +247,7 @@ pub(crate) struct Session<'a> {
     persist: bool,
     clock: fn() -> u64,
     usage: Usage,
-    suspended: Option<String>,
+    ripe: RipeState,
 }
 
 impl<'a> Session<'a> {
@@ -261,49 +267,70 @@ impl<'a> Session<'a> {
             persist,
             clock: now,
             usage: Usage::default(),
-            suspended: None,
+            ripe: RipeState::Initial,
         }
     }
 
-    pub(crate) fn run(
-        mut self,
-        asns: impl IntoIterator<Item = u32>,
-        mut accept: impl FnMut(u32, CachedAsnPrefixes),
-    ) -> Result<(), AppError> {
-        let result = asns.into_iter().try_for_each(|asn| {
-            self.cancellation.check()?;
-            let loaded = self.load(asn).map_err(|e| match e {
-                AsnError::Interrupted => AppError::Interrupted,
-                other => AppError::Asn {
-                    source: Box::new(other),
-                },
-            })?;
-            accept(asn, loaded);
-            Ok(())
-        });
-        if self.resolver.is_some() {
-            self.usage.finish(self.dir, self.persist);
+    fn record(&mut self, provider: AsnProvider, asn: u32, backup: bool, attempt: &Attempt) {
+        let Attempt {
+            result,
+            requests,
+            elapsed,
+            day,
+        } = attempt;
+        if provider == AsnProvider::Ripe && matches!(self.ripe, RipeState::Initial) {
+            self.ripe = RipeState::Active;
         }
-        result
+        let outcome = match result {
+            Ok(_) if backup => Outcome::Fallback,
+            Ok(_) => Outcome::Success,
+            Err(FetchError::Ripe(e)) if e.suspend() => {
+                if !matches!(self.ripe, RipeState::Suspended(_)) {
+                    self.ripe = RipeState::Suspended(e.to_string());
+                }
+                if e.rate_limited() {
+                    Outcome::RateLimited
+                } else {
+                    Outcome::Failure
+                }
+            }
+            Err(_) => Outcome::Failure,
+        };
+        self.usage
+            .attempt(*day, provider, *elapsed, outcome, *requests);
+        log::debug!(
+            "AS{asn} provider={provider} requests={requests} elapsed_ms={} result={}",
+            elapsed.as_millis(),
+            result
+                .as_ref()
+                .map_or_else(ToString::to_string, |(answer, _)| format!(
+                    "{} prefixes",
+                    answer.prefixes.len()
+                ))
+        );
     }
+}
 
-    fn attempt(
-        &mut self,
+struct Attempt {
+    result: Result<(Answer, u64), FetchError>,
+    requests: u64,
+    elapsed: Duration,
+    day: jiff::civil::Date,
+}
+
+impl Attempt {
+    fn fetch(
         resolver: &dyn AsnPrefixResolver,
         provider: AsnProvider,
         asn: u32,
-        backup: bool,
+        cancellation: &dyn Cancellation,
         previous: Option<u64>,
-    ) -> Result<Answer, String> {
-        if provider == AsnProvider::Ripe
-            && let Some(reason) = &self.suspended
-        {
-            return Err(format!("skipped after {reason}"));
-        }
+        clock: fn() -> u64,
+    ) -> Self {
         let start = Instant::now();
         let mut requests = 0;
         let result = resolver
-            .resolve(provider, asn, self.cancellation, &mut requests)
+            .resolve(provider, asn, cancellation, &mut requests)
             .and_then(|answer| {
                 if answer.prefixes.is_empty() {
                     return Err(FetchError::Other(
@@ -318,55 +345,89 @@ impl<'a> Session<'a> {
                         meta.query_time
                     )));
                 }
-                Ok(answer)
+                Ok((answer, clock()))
             });
-        let outcome = match &result {
-            Ok(_) if backup => Outcome::Fallback,
-            Ok(_) => Outcome::Success,
-            Err(FetchError::Ripe(e)) if e.suspend() => {
-                self.suspended = Some(e.to_string());
-                if e.rate_limited() {
-                    Outcome::RateLimited
-                } else {
-                    Outcome::Failure
-                }
-            }
-            Err(_) => Outcome::Failure,
-        };
-        let elapsed = start.elapsed();
-        self.usage.attempt(provider, elapsed, outcome, requests);
-        log::debug!(
-            "AS{asn} provider={provider} requests={requests} elapsed_ms={} result={}",
-            elapsed.as_millis(),
-            result
-                .as_ref()
-                .map_or_else(ToString::to_string, |a| format!(
-                    "{} prefixes",
-                    a.prefixes.len()
-                ))
-        );
-        result.map_err(|e| {
+        Self {
+            result,
+            requests,
+            elapsed: start.elapsed(),
+            day: usage::today(),
+        }
+    }
+
+    fn into_result(self) -> Result<(Answer, u64), String> {
+        self.result.map_err(|e| {
             let mut reason = e.to_string();
             // A subprocess can return a long diagnostic for every ASN in a batch.
             reason.truncate(reason.floor_char_boundary(512));
             reason
         })
     }
+}
 
-    fn load(&mut self, asn: u32) -> Result<CachedAsnPrefixes, AsnError> {
-        let path = asn_cache_file(self.dir, asn);
-        let cached = CacheEntry::read(&path, asn)?;
+struct Lookup {
+    asn: u32,
+    cached: Option<CacheEntry>,
+    at: u64,
+    previous: Option<u64>,
+    ripe: Option<Attempt>,
+}
+
+impl Session<'_> {
+    fn prepare(&self, asn: u32) -> Result<Lookup, AsnError> {
+        let cached = CacheEntry::read(&asn_cache_file(self.dir, asn), asn)?;
         let at = (self.clock)();
         let previous = cached
             .as_ref()
             .and_then(CacheEntry::last_snapshot)
             .filter(|snapshot| *snapshot <= at);
+        Ok(Lookup {
+            asn,
+            cached,
+            at,
+            previous,
+            ripe: None,
+        })
+    }
+
+    fn load(&mut self, asn: u32) -> Result<CachedAsnPrefixes, AsnError> {
+        let lookup = self.prepare(asn)?;
+        self.complete(lookup)
+    }
+
+    fn complete(&mut self, lookup: Lookup) -> Result<CachedAsnPrefixes, AsnError> {
+        let Lookup {
+            asn,
+            cached,
+            at,
+            previous,
+            mut ripe,
+        } = lookup;
         let source = cached.as_ref().map(CacheEntry::source);
         let (providers, interval, cancellation) =
             (self.providers, self.interval, self.cancellation);
         let fetch = self.resolver.map(|resolver| {
             let session = &mut *self;
-            move |provider, backup| session.attempt(resolver, provider, asn, backup, previous)
+            move |provider, backup| {
+                if provider == AsnProvider::Ripe {
+                    if let Some(attempt) = ripe.take() {
+                        return attempt.into_result();
+                    }
+                    if let RipeState::Suspended(reason) = &session.ripe {
+                        return Err(format!("skipped after {reason}"));
+                    }
+                }
+                let attempt = Attempt::fetch(
+                    resolver,
+                    provider,
+                    asn,
+                    cancellation,
+                    previous,
+                    session.clock,
+                );
+                session.record(provider, asn, backup, &attempt);
+                attempt.into_result()
+            }
         });
         let selected = select(
             providers,
@@ -399,7 +460,7 @@ impl<'a> Session<'a> {
             }
             Selection::Resolved {
                 provider,
-                answer,
+                answer: (answer, fetched),
                 failures,
             } => {
                 if !failures.is_empty() {
@@ -408,9 +469,11 @@ impl<'a> Session<'a> {
                         failures.join("; ")
                     )));
                 }
-                let fetched = (self.clock)();
                 let entry = CacheEntry::new(asn, provider, providers, fetched, answer, previous);
-                entry.publish(&path, self.persist)?;
+                if cancellation.is_cancelled() {
+                    return Err(AsnError::Interrupted);
+                }
+                entry.publish(&asn_cache_file(self.dir, asn), self.persist)?;
                 (entry, SourceProvenance::Network, None)
             }
         };

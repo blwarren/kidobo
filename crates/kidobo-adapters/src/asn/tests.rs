@@ -1,3 +1,5 @@
+mod batch;
+
 use std::collections::VecDeque;
 use std::fs;
 use std::sync::Mutex;
@@ -36,7 +38,7 @@ fn one<'a>(
         persist,
         clock: super::now,
         usage: super::Usage::default(),
-        suspended: None,
+        ripe: super::RipeState::Initial,
     }
 }
 fn load_asn_prefixes_with_cache(
@@ -833,7 +835,7 @@ fn preview_asn_fresh_resolution_does_not_create_a_cache_and_unreadable_cache_sto
     assert_eq!(snapshot(temp.path()), before);
 }
 
-struct Script(std::cell::RefCell<VecDeque<(AsnProvider, Result<Answer, FetchError>)>>);
+struct Script(Mutex<VecDeque<(AsnProvider, Result<Answer, FetchError>)>>);
 
 impl<const N: usize> From<[(AsnProvider, Result<Answer, FetchError>); N]> for Script {
     fn from(value: [(AsnProvider, Result<Answer, FetchError>); N]) -> Self {
@@ -851,7 +853,8 @@ impl AsnPrefixResolver for Script {
     ) -> Result<Answer, FetchError> {
         let (expected, answer) = self
             .0
-            .borrow_mut()
+            .lock()
+            .expect("script")
             .pop_front()
             .expect("unexpected provider request");
         assert_eq!(expected, provider);
@@ -918,7 +921,7 @@ fn priority_cache_and_snapshot_schedule_are_shared_with_preview() {
         read_to_string_with_limit(&path, 4096).expect("preview"),
         second
     );
-    assert_eq!(providers.0.borrow().len(), 0);
+    assert_eq!(providers.0.lock().expect("script").len(), 0);
 }
 
 #[test]

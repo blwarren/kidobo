@@ -82,10 +82,14 @@ cancellation boundaries; they do not introduce a shared transaction or global ru
 
 The core configuration preserves provider order. The application selects
 one complete result per ASN and decides when cached data is eligible.
-The adapter shares one resolution session across a batch, lazily constructs
-the HTTPS client and counts provider attempts. RIPE JSON and bgpq4 output
-have separate parsers. An interruption stops selection before another
-attempt or cache publication.
+The adapter shares a lazy HTTPS client across a batch. With RIPE first,
+the first required request runs alone to detect throttling or maintenance.
+After that, scoped workers fetch and validate RIPE responses for groups of
+up to four ASNs, skipping reusable caches. A suspension stops new RIPE
+requests. The coordinator joins workers and counts every attempt, including
+those whose answers cannot be used. It handles bgpq4, provider selection
+and cache publication in ASN order. Cancellation or worker startup failure
+discards the unfinished group's answers before publication.
 
 Version 2 stores JSON in a comment above the CIDRs. The header binds the ASN,
 provider order, selected provider, fetch time and family counts to the list.

@@ -15,10 +15,17 @@ use crate::error::KidoboError;
 /// Returns [`KidoboError::LoggerInit`] if a logger has already been initialized or the logger
 /// otherwise cannot be installed.
 pub fn init(level: LevelFilter) -> Result<(), KidoboError> {
+    init_with_timer(level, false)
+}
+
+pub(crate) fn init_with_timer(level: LevelFilter, timer: bool) -> Result<(), KidoboError> {
     let stderr_is_terminal = std::io::stderr().is_terminal();
     let no_color_set = env::var_os("NO_COLOR").is_some();
     let mut builder = env_logger::Builder::new();
     builder.filter_level(level);
+    if !timer {
+        builder.filter_module("kidobo::asn_timer", LevelFilter::Off);
+    }
     let format = select_log_format(
         env::var_os("KIDOBO_LOG_FORMAT").as_deref(),
         stderr_is_terminal,

@@ -1431,6 +1431,94 @@ fn sigint_cancels_idle_and_partial_unban_prompts_without_mutating() {
 }
 
 #[test]
+fn sync_timer_reports_asn_provider_activity_and_cache_hits() {
+    let root = create_sync_root(
+        "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[safe]\ninclude_github_meta=false\n[asn]\nproviders=['bgpq4']\nbanned=[64496]\n",
+    );
+    let fake_bin = write_fake_sudo_script(&root);
+    write_fake_bgpq4_script(&root);
+    let marker = root.path().join("bgpq4-touched");
+    let run_sync = |args: &[&str]| {
+        let output = kidobo_with_root_command(root.path(), args)
+            .env(
+                "PATH",
+                path_with_bin_prefix(fake_bin.parent().expect("bin")),
+            )
+            .env("KIDOBO_TEST_BGPQ4_TOUCHED", &marker)
+            .output()
+            .expect("run sync");
+        let stderr = String::from_utf8(output.stderr).expect("UTF-8 stderr");
+        assert!(output.status.success(), "{stderr}");
+        stderr
+    };
+
+    for (bgpq4_attempts, cache_hits) in [(1, 0), (0, 1)] {
+        let stderr = run_sync(&["sync", "--timer"]);
+        let mut summaries = stderr
+            .lines()
+            .filter_map(|line| line.split_once("ASN resolution ").map(|(_, fields)| fields));
+        let fields = summaries
+            .next()
+            .unwrap_or_else(|| panic!("missing ASN resolution timer summary: {stderr}"));
+        assert!(summaries.next().is_none(), "{stderr}");
+        let expected = [
+            ("wall_ms", None),
+            ("ripe_attempts", Some(0)),
+            ("ripe_elapsed_ms", Some(0)),
+            ("bgpq4_attempts", Some(bgpq4_attempts)),
+            ("bgpq4_elapsed_ms", (cache_hits == 1).then_some(0)),
+            ("cache_hits", Some(cache_hits)),
+            ("stale_hits", Some(0)),
+            ("fallbacks", Some(0)),
+        ];
+        let fields: Vec<_> = fields.split_whitespace().collect();
+        assert_eq!(fields.len(), expected.len(), "{stderr}");
+        for (field, (expected_key, expected_value)) in fields.into_iter().zip(expected) {
+            let (key, value) = field.split_once('=').expect("timer key and value");
+            assert_eq!(key, expected_key, "{stderr}");
+            let value = value.parse::<u128>().expect("numeric timer value");
+            if let Some(expected_value) = expected_value {
+                assert_eq!(value, expected_value, "{field}: {stderr}");
+            }
+        }
+        let stages: Vec<_> = stderr
+            .lines()
+            .filter_map(|line| line.split_once("sync timer: stage="))
+            .map(|(_, fields)| fields.split_whitespace().next().expect("stage name"))
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                "resolve_paths",
+                "load_config",
+                "acquire_lock",
+                "ensure_ipset_artifacts",
+                "load_sources",
+                "compute_effective_blocklists",
+                "promote_source_caches",
+                "apply_ipv4_ipset",
+                "ensure_firewall_wiring",
+                "sync_pipeline_complete",
+            ]
+        );
+        if cache_hits == 0 {
+            fs::remove_file(&marker).expect("bgpq4 ran for the cold sync");
+        } else {
+            assert!(!marker.exists(), "cached sync invoked bgpq4");
+        }
+    }
+
+    for args in [
+        &["sync"][..],
+        &["sync", "--timer", "--log-level", "warn"][..],
+    ] {
+        let stderr = run_sync(args);
+        assert!(!stderr.contains("ASN resolution "), "{stderr}");
+        assert!(!stderr.contains("sync timer: stage="), "{stderr}");
+    }
+}
+
+#[test]
 fn sync_full_families_emit_supported_restore_entries() {
     let root = create_root(
         "[ipset]\nset_name='kidobo'\nenable_ipv6=true\nmaxelem=2\n[safe]\ninclude_github_meta=false\n",

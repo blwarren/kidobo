@@ -83,13 +83,14 @@ impl Default for Usage {
     }
 }
 
-fn today() -> Date {
+pub(super) fn today() -> Date {
     Timestamp::now().to_zoned_datetime(TimeZone::UTC).date()
 }
 
 impl Usage {
     pub(crate) fn attempt(
         &mut self,
+        day: Date,
         provider: AsnProvider,
         elapsed: Duration,
         outcome: Outcome,
@@ -114,7 +115,7 @@ impl Usage {
                 count.rate_limits = u64::from(matches!(outcome, Outcome::RateLimited));
             }
         }
-        self.record(today(), provider, count);
+        self.record(day, provider, count);
     }
 
     pub(crate) fn hit(&mut self, provider: AsnProvider, stale: bool) {
@@ -148,11 +149,18 @@ impl Usage {
         totals
     }
 
-    pub(crate) fn finish(self, cache_dir: &Path, persist: bool) {
+    pub(crate) fn finish(self, cache_dir: &Path, persist: bool, wall: Duration) {
         if self.days.is_empty() {
             return;
         }
-        for (provider, count) in self.totals() {
+        let totals = self.totals();
+        let ripe = totals.get(&AsnProvider::Ripe).copied().unwrap_or_default();
+        let bgpq4 = totals.get(&AsnProvider::Bgpq4).copied().unwrap_or_default();
+        info!(target: "kidobo::asn_timer",
+            "ASN resolution wall_ms={} ripe_attempts={} ripe_elapsed_ms={} bgpq4_attempts={} bgpq4_elapsed_ms={} cache_hits={} stale_hits={} fallbacks={}",
+            wall.as_millis(), ripe.attempts, ripe.elapsed_ms, bgpq4.attempts, bgpq4.elapsed_ms,
+            ripe.cache_hits + bgpq4.cache_hits, ripe.stale_hits + bgpq4.stale_hits, ripe.fallbacks + bgpq4.fallbacks);
+        for (provider, count) in totals {
             if count.attempts == 0 {
                 debug!(
                     "ASN provider={provider} cache_hits={} stale_hits={}",
@@ -285,20 +293,44 @@ mod tests {
         let root = TempDir::new().expect("root");
         let cache = root.path().join("asn");
         let mut preview = Usage::default();
-        preview.attempt(Ripe, Duration::from_millis(75), Outcome::Success, 1);
-        preview.finish(&cache, false);
+        preview.attempt(
+            today(),
+            Ripe,
+            Duration::from_millis(75),
+            Outcome::Success,
+            1,
+        );
+        preview.finish(&cache, false, Duration::ZERO);
         assert!(summary(&cache).expect("absent history").is_empty());
         assert!(!cache.exists());
 
         let mut first = Usage::default();
-        first.attempt(Ripe, Duration::from_millis(100), Outcome::RateLimited, 1);
-        first.attempt(Bgpq4, Duration::from_millis(200), Outcome::Fallback, 2);
-        first.finish(&cache, true);
+        first.attempt(
+            today(),
+            Ripe,
+            Duration::from_millis(100),
+            Outcome::RateLimited,
+            1,
+        );
+        first.attempt(
+            today(),
+            Bgpq4,
+            Duration::from_millis(200),
+            Outcome::Fallback,
+            2,
+        );
+        first.finish(&cache, true, Duration::ZERO);
         let mut second = Usage::default();
-        second.attempt(Bgpq4, Duration::from_millis(10), Outcome::Failure, 1);
+        second.attempt(
+            today(),
+            Bgpq4,
+            Duration::from_millis(10),
+            Outcome::Failure,
+            1,
+        );
         second.hit(Bgpq4, false);
         second.hit(Bgpq4, true);
-        second.finish(&cache, true);
+        second.finish(&cache, true, Duration::ZERO);
         let path = cache.join("usage.json");
         #[cfg(unix)]
         {
@@ -380,7 +412,7 @@ mod tests {
             fs::write(&path, contents).expect("fixture");
             let mut usage = Usage::default();
             usage.hit(Ripe, true);
-            usage.finish(root.path(), true);
+            usage.finish(root.path(), true, Duration::ZERO);
             assert_eq!(
                 summary(root.path()).expect_err("invalid history").kind(),
                 std::io::ErrorKind::InvalidData

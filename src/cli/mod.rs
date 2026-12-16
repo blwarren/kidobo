@@ -94,7 +94,8 @@ pub fn run() -> ExitCode {
         }
     };
 
-    if let Err(err) = crate::logging::init(cli.log_level.into()) {
+    let timer = matches!(cli.command, Some(args::Command::Sync { timer: true, .. }));
+    if let Err(err) = crate::logging::init_with_timer(cli.log_level.into(), timer) {
         report_error(&mut stderr, &err);
         return ExitCode::from(err.exit_code());
     }

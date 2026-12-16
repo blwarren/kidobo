@@ -15,6 +15,28 @@ pub struct CachedSource<'a> {
     pub snapshot: Option<u64>,
 }
 
+impl CachedSource<'_> {
+    fn wait_for_dump(&self, providers: &[AsnProvider], now: u64) -> bool {
+        self.order == providers
+            && self.fetched_at <= now
+            && self
+                .snapshot
+                .is_some_and(|snapshot| now < snapshot.saturating_add(8 * 3600))
+    }
+
+    /// Whether selection will reuse this entry without contacting any provider.
+    #[must_use]
+    pub fn reusable(&self, providers: &[AsnProvider], now: u64, interval: u64) -> bool {
+        let fresh = self.order == providers
+            && now
+                .checked_sub(self.fetched_at)
+                .is_some_and(|age| age < interval);
+        // A newer RIS dump cannot exist before the next eight-hour boundary.
+        fresh
+            || (providers.first() == Some(&AsnProvider::Ripe) && self.wait_for_dump(providers, now))
+    }
+}
+
 /// Source selected for one ASN. The caller owns provider-specific data and persistence.
 pub enum Selection<T> {
     /// Reuse the cache, indicating whether it needs refresh.
@@ -50,14 +72,7 @@ pub fn select<T>(
     if cancellation.is_cancelled() {
         return Selection::Interrupted;
     }
-    let same_order = cached.filter(|c| c.order == providers && c.fetched_at <= now);
-    let fresh = same_order.is_some_and(|c| now - c.fetched_at < interval);
-    // A newer RIS dump cannot exist before the next eight-hour boundary. If RIPE
-    // is the backup, still give the preferred provider its normal refresh attempt.
-    let wait_for_dump = same_order
-        .and_then(|c| c.snapshot)
-        .is_some_and(|snapshot| now < snapshot.saturating_add(8 * 3600));
-    if fresh || (wait_for_dump && providers.first() == Some(&AsnProvider::Ripe)) {
+    if cached.is_some_and(|c| c.reusable(providers, now, interval)) {
         return Selection::Cached { stale_reason: None };
     }
     let Some(ref mut fetch) = fetch else {
@@ -74,7 +89,9 @@ pub fn select<T>(
         if cancellation.is_cancelled() {
             return Selection::Interrupted;
         }
-        if provider == AsnProvider::Ripe && wait_for_dump {
+        // With RIPE as backup, still give the preferred provider its usual attempt.
+        if provider == AsnProvider::Ripe && cached.is_some_and(|c| c.wait_for_dump(providers, now))
+        {
             break;
         }
         let result = fetch(provider, !failures.is_empty());

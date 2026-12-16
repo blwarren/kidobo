@@ -291,6 +291,14 @@ log formatting; `auto` uses human logs on an interactive terminal and journal
 fields for redirected or systemd output. `KIDOBO_LOG_COLOR=auto|always|never`
 controls log colors, and `NO_COLOR` disables automatic color.
 
+For ASN bans, `sync --timer` also reports `ASN resolution` within the
+`load_sources` stage. Use `wall_ms` to see how much of that stage went to
+ASN resolution, including cache reads and writes. Each provider's
+`elapsed_ms` total sums its attempts and can exceed wall time when requests
+overlap. A fully cached run shows zero attempts. `cache_hits` counts fresh
+entries, `stale_hits` counts stale entries and `fallbacks` counts successful
+backup lookups.
+
 ### Human-readable output and pipes
 
 The sync summary counts a source that supplied fallback cache data as both
@@ -452,10 +460,17 @@ for other choices. Review the [RIPEstat terms](https://www.ripe.net/about-us/leg
 when enabling RIPE.
 
 Kidobo uses the first valid, nonempty result. Either family can be empty.
-An invalid response or two empty families trigger the next provider. HTTP
-429 or an API maintenance notice skips RIPE for the rest of the batch.
+If RIPE reports `no originating prefixes`, its snapshot contains no matching
+routes in either family. Kidobo tries the next provider, as it does for an
+invalid response.
 If all providers fail, Kidobo warns and can reuse cached prefixes from an
 enabled provider. Without usable prefixes, the ban or sync fails.
+
+When RIPE is first, Kidobo sends the first required lookup alone, then
+allows up to four simultaneous RIPE lookups. This applies to sync, online
+preview and multi-ASN bans. HTTP 429 or an API maintenance notice stops new
+RIPE requests for that batch. Requests already in progress can finish.
+Kidobo runs bgpq4 lookups one at a time.
 
 The default refresh interval is 24 hours from successful retrieval, including
 backup results. RIS snapshots are scheduled at 00:00, 08:00 and 16:00 UTC.

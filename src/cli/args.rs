@@ -306,7 +306,7 @@ pub enum Command {
         allow_network: bool,
         #[arg(
             long = "timer",
-            help = "Emit per-stage sync timing logs to help profile runtime bottlenecks"
+            help = "Log sync stage times and ASN resolution timing"
         )]
         timer: bool,
     },
