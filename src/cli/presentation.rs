@@ -109,11 +109,6 @@ impl Presentation {
         Ok(())
     }
 
-    /// Writes one streaming record without collecting other records.
-    pub fn record(self, output: &mut dyn Write, fields: &[(&str, &str)]) -> io::Result<()> {
-        self.key_values(output, fields)
-    }
-
     /// Writes a named check and its evidence, with a plain-text status in every mode.
     pub fn status(
         self,
@@ -393,14 +388,14 @@ mod tests {
     fn key_values_wrap_and_align_unicode_labels_without_losing_evidence() {
         let mut output = Vec::new();
         Presentation::new(24, false)
-            .record(
+            .key_values(
                 &mut output,
                 &[
                     ("状態", "a long value with detail"),
                     ("Path", "/etc/kidobo"),
                 ],
             )
-            .expect("record");
+            .expect("key values");
         assert_eq!(
             String::from_utf8(output).expect("UTF-8"),
             "  状態: a long value\n        with detail\n  Path: /etc/kidobo\n"

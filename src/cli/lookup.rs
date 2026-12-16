@@ -17,7 +17,7 @@ pub(super) fn render_six_to_four_range(
     mapped_range: Option<Ipv4Cidr>,
 ) -> std::io::Result<()> {
     if let Some(ipv4) = mapped_range {
-        view.record(output, &[("6to4 IPv4 range", &ipv4.to_string())])?;
+        view.key_values(output, &[("6to4 IPv4 range", &ipv4.to_string())])?;
     }
     Ok(())
 }

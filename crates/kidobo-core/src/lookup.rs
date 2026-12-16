@@ -6,7 +6,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::network::{
-    CanonicalCidr, Ipv4Cidr, ipv4_to_interval, ipv6_to_interval, parse_ip_cidr_strict,
+    CanonicalCidr, IntervalU32, IntervalU128, Ipv4Cidr, parse_ip_cidr_strict,
     six_to_four_ipv4_overlap,
 };
 
@@ -205,7 +205,7 @@ where
                     let CanonicalCidr::V4(cidr) = source.cidr else {
                         return None;
                     };
-                    let interval = ipv4_to_interval(cidr);
+                    let interval = IntervalU32::from(cidr);
                     Some(IndexedSource {
                         start: interval.start,
                         end: interval.end,
@@ -223,7 +223,7 @@ where
                     let CanonicalCidr::V6(cidr) = source.cidr else {
                         return None;
                     };
-                    let interval = ipv6_to_interval(cidr);
+                    let interval = IntervalU128::from(cidr);
                     Some(IndexedSource {
                         start: interval.start,
                         end: interval.end,
@@ -249,7 +249,7 @@ where
         let ipv4_query = match parse_target_strict(raw) {
             Ok(CanonicalCidr::V4(cidr)) => Some(cidr),
             Ok(CanonicalCidr::V6(cidr)) => {
-                let interval = ipv6_to_interval(cidr);
+                let interval = IntervalU128::from(cidr);
                 v6_index.visit_overlaps(interval.start, interval.end, &mut collect_source);
                 if map_6to4 {
                     mapped_range = six_to_four_ipv4_overlap(cidr);
@@ -262,7 +262,7 @@ where
             }
         };
         if let Some(ipv4) = ipv4_query {
-            let interval = ipv4_to_interval(ipv4);
+            let interval = IntervalU32::from(ipv4);
             v4_index.visit_overlaps(interval.start, interval.end, collect_source);
         }
         matched_sources.sort_unstable_by(|left, right| compare_source_entries(left, right));

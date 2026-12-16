@@ -469,21 +469,21 @@ fn parse_ipset(raw: RawIpsetConfig) -> Result<IpsetConfig, ConfigError> {
         None => DEFAULT_IPSET_TYPE.to_string(),
     };
 
-    let hashsize = bounded_newtype(
+    let hashsize = bounded_u32(
         raw.hashsize.unwrap_or(i64::from(DEFAULT_HASHSIZE)),
         "ipset.hashsize",
         1,
         u32::MAX,
-        "must be a power-of-two positive integer".to_string(),
-        HashsizePow2::new,
     )?;
+    let hashsize = HashsizePow2::new(hashsize).ok_or_else(|| ConfigError::InvalidField {
+        field: "ipset.hashsize",
+        reason: "must be a power-of-two positive integer".to_string(),
+    })?;
 
     let maxelem = bounded_newtype(
         raw.maxelem.unwrap_or(i64::from(DEFAULT_MAXELEM)),
         "ipset.maxelem",
-        1,
         DEFAULT_MAXELEM,
-        format!("must be between 1 and {DEFAULT_MAXELEM}"),
         MaxElem::new,
     )?;
 
@@ -561,9 +561,7 @@ fn parse_remote(raw: RawRemoteConfig) -> Result<RemoteConfig, ConfigError> {
         raw.timeout_secs
             .unwrap_or(i64::from(DEFAULT_REMOTE_TIMEOUT_SECS)),
         "remote.timeout_secs",
-        1,
         REMOTE_TIMEOUT_SECS_MAX,
-        format!("must be between 1 and {REMOTE_TIMEOUT_SECS_MAX}"),
         RemoteTimeoutSecs::new,
     )?;
 
@@ -614,9 +612,7 @@ fn parse_asn(raw: RawAsnConfig) -> Result<AsnConfig, ConfigError> {
         raw.cache_stale_after_secs
             .unwrap_or(i64::from(DEFAULT_ASN_CACHE_STALE_AFTER_SECS)),
         "asn.cache_stale_after_secs",
-        1,
         ASN_CACHE_STALE_AFTER_SECS_MAX,
-        format!("must be between 1 and {ASN_CACHE_STALE_AFTER_SECS_MAX}"),
         AsnCacheStaleAfterSecs::new,
     )?;
 
@@ -1079,29 +1075,41 @@ mod tests {
     }
 
     #[test]
-    fn hashsize_must_be_power_of_two() {
-        let err = Config::from_toml_str("[ipset]\nset_name='kidobo'\nhashsize=100\n")
-            .expect_err("must fail");
-        assert_eq!(
-            err,
-            ConfigError::InvalidField {
-                field: "ipset.hashsize",
-                reason: "must be a power-of-two positive integer".to_string(),
-            }
-        );
+    fn hashsize_distinguishes_out_of_range_from_non_power_of_two() {
+        for (value, reason) in [
+            (0, "must be between 1 and 4294967295"),
+            (4_294_967_297_i64, "must be between 1 and 4294967295"),
+            (100, "must be a power-of-two positive integer"),
+        ] {
+            let error =
+                Config::from_toml_str(&format!("[ipset]\nset_name='kidobo'\nhashsize={value}\n"))
+                    .expect_err("reject invalid hash size");
+            assert_eq!(
+                error,
+                ConfigError::InvalidField {
+                    field: "ipset.hashsize",
+                    reason: reason.to_string(),
+                },
+                "hashsize={value}"
+            );
+        }
     }
 
     #[test]
     fn maxelem_must_be_in_allowed_range() {
-        let err = Config::from_toml_str("[ipset]\nset_name='kidobo'\nmaxelem=500001\n")
-            .expect_err("must fail");
-        assert_eq!(
-            err,
-            ConfigError::InvalidField {
-                field: "ipset.maxelem",
-                reason: "must be between 1 and 500000".to_string(),
-            }
-        );
+        for value in [-1, 0, 500_001, 4_294_967_297_i64] {
+            let error =
+                Config::from_toml_str(&format!("[ipset]\nset_name='kidobo'\nmaxelem={value}\n"))
+                    .expect_err("reject out-of-range capacity");
+            assert_eq!(
+                error,
+                ConfigError::InvalidField {
+                    field: "ipset.maxelem",
+                    reason: "must be between 1 and 500000".to_string(),
+                },
+                "maxelem={value}"
+            );
+        }
     }
 
     #[test]

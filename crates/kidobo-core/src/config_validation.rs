@@ -64,16 +64,16 @@ pub(super) fn bounded_u32(
 pub(super) fn bounded_newtype<T>(
     value: i64,
     field: &'static str,
-    min: u32,
     max: u32,
-    invalid_reason: String,
     parse: impl FnOnce(u32) -> Option<T>,
 ) -> Result<T, ConfigError> {
-    let value = bounded_u32(value, field, min, max)?;
-    parse(value).ok_or(ConfigError::InvalidField {
-        field,
-        reason: invalid_reason,
-    })
+    u32::try_from(value)
+        .ok()
+        .and_then(parse)
+        .ok_or_else(|| ConfigError::InvalidField {
+            field,
+            reason: format!("must be between 1 and {max}"),
+        })
 }
 
 pub(super) fn validate_ipset_set_name(value: &str, field: &'static str) -> Result<(), ConfigError> {

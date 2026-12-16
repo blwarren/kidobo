@@ -20,14 +20,22 @@ pub(crate) struct IntervalU128 {
 }
 
 impl From<Ipv4Cidr> for IntervalU32 {
-    fn from(value: Ipv4Cidr) -> Self {
-        ipv4_to_interval(value)
+    fn from(cidr: Ipv4Cidr) -> Self {
+        let start = cidr.network;
+        Self {
+            start,
+            end: start.saturating_add(ipv4_host_mask(cidr.prefix)),
+        }
     }
 }
 
 impl From<Ipv6Cidr> for IntervalU128 {
-    fn from(value: Ipv6Cidr) -> Self {
-        ipv6_to_interval(value)
+    fn from(cidr: Ipv6Cidr) -> Self {
+        let start = cidr.network;
+        Self {
+            start,
+            end: start.saturating_add(ipv6_host_mask(cidr.prefix)),
+        }
     }
 }
 
@@ -36,12 +44,7 @@ impl From<Ipv6Cidr> for IntervalU128 {
 ///
 /// Host addresses become `/32` or `/128`; invalid input returns `None`.
 pub fn parse_ip_cidr_non_strict(input: &str) -> Option<CanonicalCidr> {
-    let token = input.split_whitespace().next()?.trim();
-    if token.is_empty() {
-        return None;
-    }
-
-    parse_ip_cidr_token(token)
+    parse_ip_cidr_token(input.split_whitespace().next()?)
 }
 
 #[must_use]
@@ -136,22 +139,6 @@ pub fn collapse_ipv6(cidrs: &[Ipv6Cidr]) -> Vec<Ipv6Cidr> {
     intervals_to_ipv6_cidrs_from_merged(&merged)
 }
 
-pub(crate) fn ipv4_to_interval(cidr: Ipv4Cidr) -> IntervalU32 {
-    let start = cidr.network;
-    IntervalU32 {
-        start,
-        end: start.saturating_add(ipv4_host_mask(cidr.prefix)),
-    }
-}
-
-pub(crate) fn ipv6_to_interval(cidr: Ipv6Cidr) -> IntervalU128 {
-    let start = cidr.network;
-    IntervalU128 {
-        start,
-        end: start.saturating_add(ipv6_host_mask(cidr.prefix)),
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn merge_intervals_u32(intervals: &[IntervalU32]) -> Vec<IntervalU32> {
     merge_intervals_u32_owned(intervals.to_vec())
@@ -213,10 +200,10 @@ pub fn subtract_safelist_ipv6(candidates: &[Ipv6Cidr], safelist: &[Ipv6Cidr]) ->
 pub fn cidr_overlaps(a: CanonicalCidr, b: CanonicalCidr) -> bool {
     match (a, b) {
         (CanonicalCidr::V4(left), CanonicalCidr::V4(right)) => {
-            intervals_overlap_u32(ipv4_to_interval(left), ipv4_to_interval(right))
+            intervals_overlap_u32(IntervalU32::from(left), IntervalU32::from(right))
         }
         (CanonicalCidr::V6(left), CanonicalCidr::V6(right)) => {
-            intervals_overlap_u128(ipv6_to_interval(left), ipv6_to_interval(right))
+            intervals_overlap_u128(IntervalU128::from(left), IntervalU128::from(right))
         }
         _ => false,
     }
@@ -314,10 +301,6 @@ fn intervals_to_ipv6_cidrs_from_merged(intervals: &[IntervalU128]) -> Vec<Ipv6Ci
 }
 
 pub(crate) fn merge_intervals_u32_owned(mut intervals: Vec<IntervalU32>) -> Vec<IntervalU32> {
-    if intervals.is_empty() {
-        return Vec::new();
-    }
-
     sort_intervals_u32_for_merge(&mut intervals);
     let mut iter = intervals.into_iter();
     let Some(mut current) = iter.next() else {
@@ -408,10 +391,6 @@ fn radix_sort_intervals_u32_by_start(intervals: &mut [IntervalU32]) -> bool {
 }
 
 pub(crate) fn merge_intervals_u128_owned(mut intervals: Vec<IntervalU128>) -> Vec<IntervalU128> {
-    if intervals.is_empty() {
-        return Vec::new();
-    }
-
     intervals.sort_unstable();
     let mut iter = intervals.into_iter();
     let Some(mut current) = iter.next() else {
@@ -622,10 +601,10 @@ mod tests {
         CanonicalCidr, IntervalU32, IntervalU128, Ipv4Cidr, Ipv6Cidr, block_end_u32,
         block_end_u128, cidr_overlaps, collapse_ipv4, collapse_ipv6,
         intervals_to_ipv4_cidrs_from_merged, intervals_to_ipv6_cidrs_from_merged, ipv4_mask,
-        ipv4_to_interval, ipv6_mask, ipv6_to_interval, is_aligned_u32, is_aligned_u128,
-        largest_prefix_u32, largest_prefix_u128, merge_intervals_u32, merge_intervals_u128,
-        parse_ip_cidr_non_strict, parse_ip_cidr_strict, radix_sort_intervals_u32_by_start,
-        split_by_family, subtract_safelist_ipv4, subtract_safelist_ipv6,
+        ipv6_mask, is_aligned_u32, is_aligned_u128, largest_prefix_u32, largest_prefix_u128,
+        merge_intervals_u32, merge_intervals_u128, parse_ip_cidr_non_strict, parse_ip_cidr_strict,
+        radix_sort_intervals_u32_by_start, split_by_family, subtract_safelist_ipv4,
+        subtract_safelist_ipv6,
     };
 
     #[test]
@@ -639,7 +618,7 @@ mod tests {
         let upper = base + width;
 
         for cidr in cidrs {
-            let interval = ipv4_to_interval(*cidr);
+            let interval = IntervalU32::from(*cidr);
             assert!(
                 interval.start >= base && interval.end < upper,
                 "interval escaped small test space: {interval:?} base={base} width={width}"
@@ -657,7 +636,7 @@ mod tests {
         let upper = base + u128::from(width);
 
         for cidr in cidrs {
-            let interval = ipv6_to_interval(*cidr);
+            let interval = IntervalU128::from(*cidr);
             assert!(
                 interval.start >= base && interval.end < upper,
                 "interval escaped small test space: {interval:?} base={base} width={width}"
@@ -856,7 +835,7 @@ mod tests {
 
     #[test]
     fn interval_conversion_is_correct_for_ipv4_and_ipv6() {
-        let v4_interval = ipv4_to_interval(Ipv4Cidr::from_parts(0xc000_0200, 24));
+        let v4_interval = IntervalU32::from(Ipv4Cidr::from_parts(0xc000_0200, 24));
         assert_eq!(
             v4_interval,
             IntervalU32 {
@@ -865,7 +844,7 @@ mod tests {
             }
         );
 
-        let v6_interval = ipv6_to_interval(Ipv6Cidr::from_parts(
+        let v6_interval = IntervalU128::from(Ipv6Cidr::from_parts(
             0x2001_0db8_0000_0000_0000_0000_0000_0000,
             126,
         ));
@@ -900,7 +879,7 @@ mod tests {
         assert_eq!(full_space.network(), Ipv4Addr::UNSPECIFIED);
         assert_eq!(full_space.prefix(), 0);
         assert_eq!(
-            ipv4_to_interval(full_space),
+            IntervalU32::from(full_space),
             IntervalU32 {
                 start: 0,
                 end: u32::MAX,
@@ -911,7 +890,7 @@ mod tests {
         assert_eq!(canonicalized.network(), Ipv4Addr::new(192, 0, 2, 128));
         assert_eq!(canonicalized.prefix(), 25);
         assert_eq!(
-            ipv4_to_interval(canonicalized),
+            IntervalU32::from(canonicalized),
             IntervalU32 {
                 start: 0xc000_0280,
                 end: 0xc000_02ff,
@@ -921,7 +900,7 @@ mod tests {
         let max_host = Ipv4Cidr::new(Ipv4Addr::BROADCAST, 32).expect("valid /32");
         assert_eq!(max_host.prefix(), 32);
         assert_eq!(
-            ipv4_to_interval(max_host),
+            IntervalU32::from(max_host),
             IntervalU32 {
                 start: u32::MAX,
                 end: u32::MAX,
@@ -930,7 +909,7 @@ mod tests {
 
         let max_pair = Ipv4Cidr::new(Ipv4Addr::new(255, 255, 255, 254), 31).expect("valid /31");
         assert_eq!(
-            ipv4_to_interval(max_pair),
+            IntervalU32::from(max_pair),
             IntervalU32 {
                 start: u32::MAX - 1,
                 end: u32::MAX,
@@ -945,7 +924,7 @@ mod tests {
         assert_eq!(full_space.network(), Ipv6Addr::from(0));
         assert_eq!(full_space.prefix(), 0);
         assert_eq!(
-            ipv6_to_interval(full_space),
+            IntervalU128::from(full_space),
             IntervalU128 {
                 start: 0,
                 end: u128::MAX,
@@ -963,7 +942,7 @@ mod tests {
         );
         assert_eq!(high_bit_network.prefix(), 16);
         assert_eq!(
-            ipv6_to_interval(high_bit_network),
+            IntervalU128::from(high_bit_network),
             IntervalU128 {
                 start: 0xffff_0000_0000_0000_0000_0000_0000_0000_u128,
                 end: 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_u128,
@@ -973,7 +952,7 @@ mod tests {
         let max_host = Ipv6Cidr::new(Ipv6Addr::from(u128::MAX), 128).expect("valid /128");
         assert_eq!(max_host.prefix(), 128);
         assert_eq!(
-            ipv6_to_interval(max_host),
+            IntervalU128::from(max_host),
             IntervalU128 {
                 start: u128::MAX,
                 end: u128::MAX,
@@ -982,7 +961,7 @@ mod tests {
 
         let max_pair = Ipv6Cidr::new(Ipv6Addr::from(u128::MAX - 1), 127).expect("valid /127");
         assert_eq!(
-            ipv6_to_interval(max_pair),
+            IntervalU128::from(max_pair),
             IntervalU128 {
                 start: u128::MAX - 1,
                 end: u128::MAX,
@@ -1263,7 +1242,8 @@ mod tests {
 
     #[test]
     fn merge_intervals_returns_empty_for_empty_input() {
-        assert_eq!(merge_intervals_u32(&[]).len(), 0);
+        assert_eq!(merge_intervals_u32(&[]), []);
+        assert_eq!(merge_intervals_u128(&[]), []);
     }
 
     #[test]

@@ -135,7 +135,7 @@ mod tests {
     use std::net::Ipv6Addr;
 
     use crate::network::{
-        CanonicalCidr, Ipv4Cidr, Ipv6Cidr, cidr_overlaps, ipv4_to_interval, ipv6_to_interval,
+        CanonicalCidr, IntervalU32, IntervalU128, Ipv4Cidr, Ipv6Cidr, cidr_overlaps,
     };
 
     use super::{EffectiveBlocklists, Ipv6Policy, compute_effective_blocklists};
@@ -252,7 +252,7 @@ mod tests {
     fn expand_ipv4(cidrs: &[Ipv4Cidr]) -> BTreeSet<u32> {
         let mut expanded = BTreeSet::new();
         for cidr in cidrs {
-            let interval = ipv4_to_interval(*cidr);
+            let interval = IntervalU32::from(*cidr);
             for ip in interval.start..=interval.end {
                 expanded.insert(ip);
             }
@@ -263,7 +263,7 @@ mod tests {
     fn expand_ipv6(cidrs: &[Ipv6Cidr]) -> BTreeSet<u128> {
         let mut expanded = BTreeSet::new();
         for cidr in cidrs {
-            let interval = ipv6_to_interval(*cidr);
+            let interval = IntervalU128::from(*cidr);
             let mut ip = interval.start;
             loop {
                 expanded.insert(ip);
@@ -280,7 +280,7 @@ mod tests {
         let mut intervals = cidrs
             .iter()
             .copied()
-            .map(ipv4_to_interval)
+            .map(IntervalU32::from)
             .collect::<Vec<_>>();
         intervals.sort_unstable();
 
@@ -314,7 +314,7 @@ mod tests {
     }
 
     fn assert_ipv6_coverage_exact(cidrs: &[Ipv6Cidr], expected: &[(u128, u128)]) {
-        let mut intervals = cidrs.iter().copied().map(ipv6_to_interval);
+        let mut intervals = cidrs.iter().copied().map(IntervalU128::from);
         for &(start, end) in expected {
             let mut next = start;
             loop {
@@ -365,7 +365,7 @@ mod tests {
         let host = u32::from_be_bytes([178, 128, 208, 77]);
         for prefix in 0..=32 {
             let ipv4 = Ipv4Cidr::from_parts(host, prefix);
-            let interval = ipv4_to_interval(ipv4);
+            let interval = IntervalU32::from(ipv4);
             let mut first = [0; 16];
             let mut last = [0xff; 16];
             first[..2].copy_from_slice(&[0x20, 0x02]);
@@ -472,8 +472,8 @@ mod tests {
         let effective = compute_effective_blocklists(&candidates, &safelist, Ipv6Policy::Map6to4);
 
         assert_ipv4_coverage_exact(&effective.ipv4, 1, u32::MAX - 1);
-        let first = ipv6_to_interval(v6("2002::/48"));
-        let last = ipv6_to_interval(v6("2002:ffff:ffff::/48"));
+        let first = IntervalU128::from(v6("2002::/48"));
+        let last = IntervalU128::from(v6("2002:ffff:ffff::/48"));
         assert_ipv6_coverage_exact(
             &effective.ipv6,
             &[

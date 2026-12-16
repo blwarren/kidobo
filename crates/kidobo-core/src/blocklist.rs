@@ -6,8 +6,8 @@ use std::hash::BuildHasher;
 use thiserror::Error;
 
 use crate::network::{
-    CanonicalCidr, IntervalU32, IntervalU128, ipv4_to_interval, ipv6_to_interval,
-    merge_intervals_u32_owned, merge_intervals_u128_owned, parse_ip_cidr_strict, split_by_family,
+    CanonicalCidr, IntervalU32, IntervalU128, merge_intervals_u32_owned,
+    merge_intervals_u128_owned, parse_ip_cidr_strict, split_by_family,
 };
 
 /// Error returned when an operator-supplied ban or unban target is invalid.
@@ -166,10 +166,10 @@ impl UnbanTargetIndex {
         Self {
             targets,
             ipv4: merge_intervals_u32_owned(
-                families.ipv4.into_iter().map(ipv4_to_interval).collect(),
+                families.ipv4.into_iter().map(IntervalU32::from).collect(),
             ),
             ipv6: merge_intervals_u128_owned(
-                families.ipv6.into_iter().map(ipv6_to_interval).collect(),
+                families.ipv6.into_iter().map(IntervalU128::from).collect(),
             ),
         }
     }
@@ -202,14 +202,14 @@ impl UnbanTargetIndex {
     fn overlaps(&self, entry: CanonicalCidr) -> bool {
         match entry {
             CanonicalCidr::V4(cidr) => {
-                let entry = ipv4_to_interval(cidr);
+                let entry = IntervalU32::from(cidr);
                 let index = self.ipv4.partition_point(|target| target.end < entry.start);
                 self.ipv4
                     .get(index)
                     .is_some_and(|target| target.start <= entry.end)
             }
             CanonicalCidr::V6(cidr) => {
-                let entry = ipv6_to_interval(cidr);
+                let entry = IntervalU128::from(cidr);
                 let index = self.ipv6.partition_point(|target| target.end < entry.start);
                 self.ipv6
                     .get(index)

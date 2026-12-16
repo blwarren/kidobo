@@ -58,56 +58,20 @@ pub fn collect_remote_cache_files(
     Ok(files)
 }
 
-/// Reads a bounded cached iplist and validates its metadata hash when available.
-///
-/// # Errors
-///
-/// Returns an I/O error when the payload cannot be read within its bound or its recorded hash
-/// does not match.
-pub fn read_remote_cache_iplist_text(
-    iplist_path: &Path,
-    read_limit: usize,
-    meta_read_limit: usize,
-) -> io::Result<String> {
-    read_validated_remote_cache(iplist_path, read_limit, meta_read_limit)
-        .map(|(contents, _)| contents)
-}
-
 #[must_use]
 /// Parses the first token of a non-comment source line as a canonical CIDR.
 pub fn parse_cidr_source_line(line: &str) -> Option<(CanonicalCidr, &str)> {
-    let token = line.split_whitespace().next()?.trim();
-    if token.is_empty() {
-        return None;
-    }
-
+    let token = line.split_whitespace().next()?;
     let cidr = parse_ip_cidr_token(token)?;
     Some((cidr, token))
 }
 
-#[must_use]
-/// Returns the metadata URL for a legacy iplist, or a stable filename-based label.
-pub fn resolve_remote_source_label(iplist_path: &Path, meta_read_limit: usize) -> String {
-    let metadata = read_legacy_metadata(iplist_path, meta_read_limit);
-    remote_source_label(iplist_path, metadata.as_deref())
-}
-
+/// Uses one metadata read for both legacy checksum validation and the source label.
 pub(crate) fn read_labeled_remote_cache(
     iplist_path: &Path,
     read_limit: usize,
     meta_read_limit: usize,
 ) -> io::Result<(String, String)> {
-    let (contents, metadata) =
-        read_validated_remote_cache(iplist_path, read_limit, meta_read_limit)?;
-    let label = remote_source_label(iplist_path, metadata.as_deref());
-    Ok((label, contents))
-}
-
-fn read_validated_remote_cache(
-    iplist_path: &Path,
-    read_limit: usize,
-    meta_read_limit: usize,
-) -> io::Result<(String, Option<String>)> {
     let contents = read_to_string_with_limit(iplist_path, read_limit)?;
     let metadata = read_legacy_metadata(iplist_path, meta_read_limit);
     if let Some(record) = metadata
@@ -123,7 +87,8 @@ fn read_validated_remote_cache(
             ),
         ));
     }
-    Ok((contents, metadata))
+    let label = remote_source_label(iplist_path, metadata.as_deref());
+    Ok((label, contents))
 }
 
 fn read_legacy_metadata(iplist_path: &Path, limit: usize) -> Option<String> {

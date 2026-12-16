@@ -51,7 +51,7 @@ fn list_sources(io: &mut CliIo<'_>) -> Result<(), KidoboError> {
             CacheAvailability::Unavailable => "Unavailable",
             CacheAvailability::Unknown => "Unknown",
         };
-        view.record(
+        view.key_values(
             io.stdout,
             &[
                 ("URL", &source.url),
@@ -160,7 +160,7 @@ fn render_exemption_preview(
         view.key_values(io.stdout, &[("Requested", target)])?;
     }
     for target in added_values(&preview.before().safe.ips, &preview.after().safe.ips) {
-        view.record(io.stdout, &[("New exemption", &target)])?;
+        view.key_values(io.stdout, &[("New exemption", &target)])?;
     }
     view.paragraph(io.stdout, "Exempts this range from all Kidobo blocklist sources after sync. A /0 exempts the entire address family.")?;
     Ok(())
@@ -219,7 +219,7 @@ fn report_edit(
     }
     let result = (|| {
         for (action, target) in changes {
-            view.record(io.stdout, &[("Action", action), ("Target", target)])?;
+            view.key_values(io.stdout, &[("Action", action), ("Target", target)])?;
         }
         view.next(io.stdout, "sudo kidobo sync")
     })();
@@ -277,7 +277,7 @@ pub fn config(action: ConfigAction, io: &mut CliIo<'_>) -> Result<(), KidoboErro
             SettingOrigin::Default => "default",
             SettingOrigin::Derived => "derived",
         };
-        view.record(
+        view.key_values(
             io.stdout,
             &[
                 ("Setting", setting.key),

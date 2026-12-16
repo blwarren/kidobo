@@ -186,7 +186,7 @@ impl LookupRenderer<'_> {
                     .paragraph(self.output, &format!("Status: {status}"))?;
                 super::lookup::render_six_to_four_range(self.view, self.output, mapped_range)?;
                 for source in matches {
-                    self.view.record(
+                    self.view.key_values(
                         self.output,
                         &[
                             ("Source", &source.source_label),

@@ -207,16 +207,6 @@ pub fn pending(input: &PathResolutionInput, desired: FirewallBackend) -> Result<
     Ok(receipt.pending || (receipt.native && desired == FirewallBackend::Iptables))
 }
 
-/// Reports whether discovery has already completed for native enforcement in this namespace.
-///
-/// # Errors
-///
-/// Returns a diagnostic if the receipt cannot be read or validated.
-pub fn native_active(input: &PathResolutionInput) -> Result<bool, String> {
-    let receipt = read_receipt(&receipt_path(input)?)?;
-    Ok(receipt.native && !receipt.pending)
-}
-
 /// Clears the backend receipt after full cleanup under the firewall lock.
 ///
 /// # Errors
@@ -1020,7 +1010,10 @@ mod tests {
         assert!(pending(&input, FirewallBackend::Nftables).expect("pending receipt"));
         assert!(prepare(&kernel, &input, &plan(FirewallBackend::Nftables)).expect("retry"));
         finish_switch(&kernel, &input, &plan(FirewallBackend::Nftables)).expect("finish cleanup");
-        assert!(native_active(&input).expect("completed receipt"));
+        let path = receipt_path(&input).expect("receipt path");
+        let receipt = read_receipt(&path).expect("completed receipt");
+        assert!(receipt.native);
+        assert!(!receipt.pending);
         assert!(!pending(&input, FirewallBackend::Nftables).expect("complete"));
     }
 

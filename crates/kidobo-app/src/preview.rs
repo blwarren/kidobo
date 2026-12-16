@@ -251,7 +251,7 @@ fn load_sources(
         match provider.load(context) {
             Ok(batch) => {
                 let PreviewSourceLoad {
-                    primary,
+                    mut primary,
                     fallback,
                     mut observations,
                 } = batch;
@@ -261,7 +261,7 @@ fn load_sources(
                         provenance: SourceProvenance::Local,
                     });
                 }
-                loaded.notices.extend(primary.notices.iter().cloned());
+                loaded.notices.append(&mut primary.notices);
                 let entries = primary.networks.len();
                 match descriptor.role {
                     SourceRole::Candidate => loaded.candidates.extend(primary.networks),
@@ -591,7 +591,7 @@ mod tests {
             Ok(PreviewSourceLoad {
                 primary: SyncSourceBatch {
                     networks,
-                    notices: Vec::new(),
+                    notices: vec![Notice::info(format!("loaded {}", self.descriptor.id))],
                 },
                 fallback: self
                     .fallback
@@ -802,7 +802,12 @@ mod tests {
                 observation.loaded,
                 provenance != SourceProvenance::Unavailable
             );
-            assert_eq!(outcome.notices, notices);
+            let mut expected_notices = vec![
+                Notice::info("loaded local"),
+                Notice::info("loaded external"),
+            ];
+            expected_notices.extend(notices);
+            assert_eq!(outcome.notices, expected_notices);
         }
     }
 

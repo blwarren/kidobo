@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use kidobo_core::network::{CanonicalCidr, parse_ip_cidr_non_strict};
+use kidobo_core::network::{CanonicalCidr, parse_ip_cidr_token};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RemoteFeedLimits {
@@ -64,7 +64,7 @@ pub(crate) fn parse_remote_cidrs_bounded(
         else {
             continue;
         };
-        if let Some(cidr) = parse_ip_cidr_non_strict(token) {
+        if let Some(cidr) = parse_ip_cidr_token(token) {
             parsed.insert(cidr);
             if parsed.len() > limits.unique_cidrs {
                 return Err(RemoteParseError::UniqueCidrs {
