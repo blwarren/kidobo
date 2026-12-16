@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::network::{
     CanonicalCidr, IntervalU32, IntervalU128, merge_intervals_u32_owned,
-    merge_intervals_u128_owned, parse_ip_cidr_strict, split_by_family,
+    merge_intervals_u128_owned, parse_ip_cidr_strict, parse_ip_cidr_token, split_by_family,
 };
 
 /// Error returned when an operator-supplied ban or unban target is invalid.
@@ -128,13 +128,40 @@ pub fn parse_blocklist_target(input: &str) -> Result<CanonicalCidr, BlocklistTar
     parse_ip_cidr_strict(token).ok_or(BlocklistTargetParseError::Invalid)
 }
 
+/// Return only requested identities found in an already validated blocklist.
+/// Memory scales with the request, even for a large saved document.
+#[must_use]
+pub fn existing_ban_targets(
+    existing: impl IntoIterator<Item = CanonicalCidr>,
+    targets: &[CanonicalCidr],
+) -> HashSet<CanonicalCidr> {
+    let mut present = HashSet::new();
+    let mut entries = existing.into_iter();
+    if let [target] = targets {
+        if entries.any(|entry| entry == *target) {
+            present.insert(*target);
+        }
+    } else if !targets.is_empty() {
+        let mut pending: HashSet<_> = targets.iter().copied().collect();
+        for entry in entries {
+            if pending.remove(&entry) {
+                present.insert(entry);
+                if pending.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    present
+}
+
 #[must_use]
 /// Classifies ban targets in input order, treating earlier new targets as present.
 pub fn classify_ban_targets(
     existing: impl IntoIterator<Item = CanonicalCidr>,
     targets: &[CanonicalCidr],
 ) -> Vec<BanClassification> {
-    let mut present = existing.into_iter().collect::<HashSet<_>>();
+    let mut present = existing_ban_targets(existing, targets);
     let mut outcomes = Vec::with_capacity(targets.len());
 
     for target in targets {
@@ -190,10 +217,14 @@ impl UnbanTargetIndex {
             let Some(entry) = entry else {
                 continue;
             };
-            if self.targets.binary_search(&entry).is_ok() {
-                plan.exact_indexes.push(index);
-            } else if self.overlaps(entry) {
-                plan.partial_indexes.push(index);
+            // The merged ranges include every exact identity. Avoid searching
+            // the larger, unmerged target list for non-overlapping entries.
+            if self.overlaps(entry) {
+                if self.targets.binary_search(&entry).is_ok() {
+                    plan.exact_indexes.push(index);
+                } else {
+                    plan.partial_indexes.push(index);
+                }
             }
         }
         plan
@@ -252,7 +283,9 @@ pub fn parse_blocklist_entry(
         return Ok(None);
     }
 
-    parse_ip_cidr_strict(trimmed)
+    // The line is already trimmed. Parse the entire remainder, so extra
+    // tokens and embedded whitespace still invalidate the line.
+    parse_ip_cidr_token(trimmed)
         .map(Some)
         .ok_or_else(|| InvalidBlocklistLine {
             line_number,
@@ -270,6 +303,50 @@ mod tests {
         BanClassification, BlocklistDocument, BlocklistTargetParseError, InvalidBlocklistLine,
         UnbanTargetIndex, classify_ban_targets, exact_match_indexes, parse_blocklist_target,
     };
+
+    #[test]
+    fn request_membership_preserves_duplicates_and_exact_identity() {
+        let host = parse_ip_cidr_non_strict("192.0.2.1").expect("host");
+        let range = parse_ip_cidr_non_strict("192.0.2.0/24").expect("range");
+        let v6 = parse_ip_cidr_non_strict("2001:db8::1").expect("v6");
+        let entries = [range, range, v6];
+        assert_eq!(
+            super::existing_ban_targets(entries, &[host, host, v6]),
+            HashSet::from([v6])
+        );
+        assert_eq!(
+            super::classify_ban_targets(entries, &[host, v6, host]),
+            [
+                super::BanClassification::Added(host),
+                super::BanClassification::AlreadyPresent(v6),
+                super::BanClassification::AlreadyPresent(host),
+            ]
+        );
+    }
+
+    #[test]
+    fn local_lines_require_one_complete_trimmed_ip_or_cidr() {
+        let host = parse_ip_cidr_non_strict("192.0.2.7").expect("host");
+        assert_eq!(
+            super::parse_blocklist_entry("  192.0.2.7/32\t", 5),
+            Ok(Some(host))
+        );
+        for raw in [
+            "192.0.2.7 extra",
+            "192.0.2.7 # comment",
+            "192.0.2.7/ 32",
+            "192.0.2.7\t/32",
+            "2001:db8::1\u{2003}2001:db8::2",
+        ] {
+            assert_eq!(
+                super::parse_blocklist_entry(raw, 5),
+                Err(InvalidBlocklistLine {
+                    line_number: 5,
+                    content: raw.to_owned()
+                })
+            );
+        }
+    }
 
     #[test]
     fn parsing_rejects_invalid_non_header_lines() {

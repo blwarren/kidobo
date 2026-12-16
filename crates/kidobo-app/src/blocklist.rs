@@ -609,7 +609,7 @@ mod tests {
             panic!("preview")
         };
         assert_eq!(
-            preview.partial_entries,
+            preview.partial_entries(),
             ["203.0.113.0/24 (temporary, expires at Unix 4600)"]
         );
         assert_eq!(
@@ -811,8 +811,8 @@ mod tests {
         .expect("preview") else {
             panic!("expected preview");
         };
-        assert_eq!(preview.exact_entries, ["10.0.0.1/32"]);
-        assert_eq!(preview.partial_entries, ["10.0.0.0/24"]);
+        assert_eq!(preview.exact_entries(), ["10.0.0.1/32"]);
+        assert_eq!(preview.partial_entries(), ["10.0.0.0/24"]);
 
         let outcome = apply_unban(
             &request,
@@ -892,8 +892,8 @@ mod tests {
             panic!("valid unmatched targets still need a preview");
         };
         assert_eq!(preview.requested_target_count, 1);
-        assert_eq!(preview.exact_entries, Vec::<String>::new());
-        assert_eq!(preview.partial_entries, Vec::<String>::new());
+        assert_eq!(preview.exact_entries(), Vec::<String>::new());
+        assert_eq!(preview.partial_entries(), Vec::<String>::new());
         assert_eq!(
             *repository.contents.lock().expect("contents"),
             "203.0.113.0/24\n"
@@ -923,8 +923,8 @@ mod tests {
         };
         assert_eq!(preview.requested_target_count, 2);
         assert_eq!(preview.target_label, "2 file targets");
-        assert_eq!(preview.exact_entries, ["203.0.113.0/24"]);
-        assert_eq!(preview.partial_entries, ["198.51.100.0/24"]);
+        assert_eq!(preview.exact_entries(), ["203.0.113.0/24"]);
+        assert_eq!(preview.partial_entries(), ["198.51.100.0/24"]);
 
         let outcome = apply_unban(
             &request,
@@ -942,6 +942,48 @@ mod tests {
             *repository.contents.lock().expect("contents"),
             "198.51.100.0/24\n"
         );
+    }
+
+    #[test]
+    fn unban_preserves_duplicate_counts_and_lexical_display_order() {
+        let repository = Repository::new("10.0.0.2\n10.0.0.10\n10.0.0.2/32\n");
+        let locks = Locks::default();
+        let dependencies = dependencies(&repository, &locks);
+        let request = UnbanRequest {
+            paths: request_input(),
+            input: BlocklistInput::Single("10.0.0.0/8".into()),
+        };
+        let super::UnbanPreparation::Ready(preview) =
+            prepare_unban(&request, &preparation_dependencies(&dependencies)).expect("preview")
+        else {
+            panic!("valid request")
+        };
+        assert_eq!(
+            preview.partial_entries(),
+            ["10.0.0.10/32", "10.0.0.2/32", "10.0.0.2/32"]
+        );
+        *repository.contents.lock().expect("contents") = "10.0.0.2\n10.0.0.10\n".into();
+        let decision = UnbanDecision {
+            remove_partial: true,
+        };
+        assert!(matches!(
+            apply_unban(
+                &request,
+                &preview,
+                &decision,
+                &apply_dependencies(&dependencies)
+            ),
+            Err(AppError::BlocklistChanged)
+        ));
+        *repository.contents.lock().expect("contents") = "10.0.0.10\n10.0.0.2\n10.0.0.2\n".into();
+        let outcome = apply_unban(
+            &request,
+            &preview,
+            &decision,
+            &apply_dependencies(&dependencies),
+        )
+        .expect("reordering is safe");
+        assert_eq!(outcome.removed_partial, 3);
     }
 
     #[test]

@@ -10,8 +10,7 @@ use crate::ports::{ConfigRepository, LockManager, PathResolver};
 use crate::source::Notice;
 use crate::temporary_bans::TemporaryBanRepository;
 use crate::temporary_bans::{Clock, kernel_timeout_notice};
-use kidobo_core::blocklist::{BanClassification, classify_ban_targets};
-use std::collections::HashSet;
+use kidobo_core::blocklist::{BanClassification, classify_ban_targets, existing_ban_targets};
 
 /// Request to add IP or CIDR targets to the local blocklist.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +87,7 @@ pub fn execute_ban(
     if let Some(duration) = request.duration {
         let path = paths.temporary_bans_file();
         let mut temporary = dependencies.temporary_bans.load(&path)?;
-        let permanent = document.networks().collect::<HashSet<_>>();
+        let permanent = existing_ban_targets(document.networks(), &targets);
         let (changes, has_updates) = record_temporary_bans(
             &mut temporary.ips,
             &targets,

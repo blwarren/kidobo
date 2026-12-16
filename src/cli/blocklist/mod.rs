@@ -118,7 +118,7 @@ pub fn run_unban_command(
             });
         }
     };
-    let (remove_partial, preview_output) = if preview.partial_entries.is_empty() {
+    let (remove_partial, preview_output) = if !preview.has_partial_matches() {
         (false, Ok(()))
     } else if yes || !io.interactive() {
         (
@@ -420,7 +420,7 @@ fn render_partial_matches(
             ),
         )?;
     }
-    for entry in &preview.partial_entries {
+    for entry in preview.partial_entries() {
         output(io, format_args!("  - {entry}"))?;
     }
     Ok(())

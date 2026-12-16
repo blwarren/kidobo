@@ -8,9 +8,9 @@ use crate::paths::{ConfigRequirement, PathResolutionInput};
 use crate::ports::{ConfigRepository, LockManager, PathResolver};
 use crate::temporary_bans::{TemporaryBanReader, TemporaryBanRepository};
 use kidobo_core::blocklist::{BlocklistDocument, UnbanIndexPlan, UnbanTargetIndex};
-use kidobo_core::network::CanonicalCidr;
+use kidobo_core::network::{CanonicalCidr, FamilyCidrs};
 use kidobo_core::temporary_bans::TemporaryBans;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 /// Request to prepare removal of IP or CIDR targets from the local blocklist.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,12 +28,58 @@ pub struct UnbanPreview {
     pub target_label: String,
     /// Number of valid, unique requested targets.
     pub requested_target_count: usize,
-    /// Existing entries exactly matching at least one target.
-    pub exact_entries: Vec<String>,
-    /// Existing entries that overlap but do not exactly match a target.
-    pub partial_entries: Vec<String>,
     targets: UnbanTargetIndex,
-    temporary_matches: BTreeMap<CanonicalCidr, u64>,
+    matches: Box<UnbanMatches>,
+}
+
+impl UnbanPreview {
+    /// Whether the operator has any partial overlaps to review.
+    #[must_use]
+    pub fn has_partial_matches(&self) -> bool {
+        let matches = &self.matches.partial;
+        !matches.permanent.ipv4.is_empty()
+            || !matches.permanent.ipv6.is_empty()
+            || !matches.temporary.is_empty()
+    }
+
+    /// Render only when the operator needs to see the partial matches.
+    #[must_use]
+    pub fn partial_entries(&self) -> Vec<String> {
+        self.matches.partial.render()
+    }
+
+    /// Exact matches in display order, including duplicate source lines.
+    #[must_use]
+    pub fn exact_entries(&self) -> Vec<String> {
+        self.matches.exact.render()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnbanMatches {
+    exact: Matches,
+    partial: Matches,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Matches {
+    permanent: FamilyCidrs,
+    temporary: Vec<(CanonicalCidr, u64)>,
+}
+
+impl Matches {
+    fn render(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(
+            self.permanent.ipv4.len() + self.permanent.ipv6.len() + self.temporary.len(),
+        );
+        lines.extend(self.permanent.ipv4.iter().map(ToString::to_string));
+        lines.extend(self.permanent.ipv6.iter().map(ToString::to_string));
+        lines.extend(self.temporary.iter().map(|(target, expires_at)| {
+            format!("{target} (temporary, expires at Unix {expires_at})")
+        }));
+        lines.sort_unstable();
+        lines
+    }
 }
 
 /// Result of read-only unban preparation.
@@ -140,10 +186,8 @@ pub fn prepare_unban(
     Ok(UnbanPreparation::Ready(UnbanPreview {
         target_label: unban_target_label(&request.input, &targets),
         requested_target_count: targets.targets().len(),
-        exact_entries: plan.exact_entries,
-        partial_entries: plan.partial_entries,
         targets,
-        temporary_matches: plan.temporary_matches,
+        matches: Box::new(plan.matches),
     }))
 }
 
@@ -176,9 +220,7 @@ pub fn apply_unban(
         &temporary,
         dependencies.cancellation,
     )?;
-    if current.exact_entries != preview.exact_entries
-        || current.partial_entries != preview.partial_entries
-        || current.temporary_matches != preview.temporary_matches
+    if current.matches != *preview.matches
         || preview.requested_target_count != preview.targets.targets().len()
         || preview.target_label != unban_target_label(&request.input, &preview.targets)
     {
@@ -251,9 +293,7 @@ struct UnbanStatePlan {
     permanent: UnbanIndexPlan,
     temporary: UnbanIndexPlan,
     temporary_targets: Vec<CanonicalCidr>,
-    exact_entries: Vec<String>,
-    partial_entries: Vec<String>,
-    temporary_matches: BTreeMap<CanonicalCidr, u64>,
+    matches: UnbanMatches,
 }
 
 fn build_unban_plan(
@@ -265,37 +305,43 @@ fn build_unban_plan(
     cancellation.check()?;
     let index_plan = targets.plan(document.networks().map(Some));
     cancellation.check()?;
-    let mut exact_entries = entries_for_indexes(document, &index_plan.exact_indexes);
-    let mut partial_entries = entries_for_indexes(document, &index_plan.partial_indexes);
     let temporary_targets = temporary.ips.keys().copied().collect::<Vec<_>>();
     let temporary_plan = targets.plan(temporary_targets.iter().copied().map(Some));
     cancellation.check()?;
-    let mut temporary_matches = BTreeMap::new();
-    for (indexes, entries) in [
-        (&temporary_plan.exact_indexes, &mut exact_entries),
-        (&temporary_plan.partial_indexes, &mut partial_entries),
-    ] {
-        for index in indexes {
-            if let Some(target) = temporary_targets.get(*index)
-                && let Some(expires_at) = temporary.ips.get(target)
-            {
-                temporary_matches.insert(*target, *expires_at);
-                entries.push(format!(
-                    "{target} (temporary, expires at Unix {expires_at})"
-                ));
+    let capture = |permanent: &[usize], expiring: &[usize]| {
+        let mut matches = Matches::default();
+        for cidr in permanent
+            .iter()
+            .filter_map(|index| document.network(*index))
+        {
+            match cidr {
+                CanonicalCidr::V4(network) => matches.permanent.ipv4.push(network),
+                CanonicalCidr::V6(network) => matches.permanent.ipv6.push(network),
             }
         }
-    }
-    exact_entries.sort_unstable();
-    partial_entries.sort_unstable();
+        // Ignore changes in line position, preserving duplicate multiplicities.
+        matches.permanent.ipv4.sort_unstable();
+        matches.permanent.ipv6.sort_unstable();
+        // Temporary indexes follow the key order of the saved map.
+        for index in expiring {
+            if let Some(target) = temporary_targets.get(*index)
+                && let Some(expiry) = temporary.ips.get(target)
+            {
+                matches.temporary.push((*target, *expiry));
+            }
+        }
+        matches
+    };
+    let matches = UnbanMatches {
+        exact: capture(&index_plan.exact_indexes, &temporary_plan.exact_indexes),
+        partial: capture(&index_plan.partial_indexes, &temporary_plan.partial_indexes),
+    };
     cancellation.check()?;
     Ok(UnbanStatePlan {
         permanent: index_plan,
         temporary: temporary_plan,
         temporary_targets,
-        exact_entries,
-        partial_entries,
-        temporary_matches,
+        matches,
     })
 }
 
@@ -311,12 +357,4 @@ fn unban_target_label(input: &BlocklistInput, targets: &UnbanTargetIndex) -> Str
             format!("{count} file {noun}")
         }
     }
-}
-
-fn entries_for_indexes(document: &BlocklistDocument, indexes: &[usize]) -> Vec<String> {
-    indexes
-        .iter()
-        .filter_map(|index| document.network(*index))
-        .map(|cidr| cidr.to_string())
-        .collect()
 }
