@@ -271,6 +271,8 @@ impl SyncSourceRegistry {
 
 /// Read-only context supplied to offline lookup providers.
 pub struct OfflineLookupContext<'a> {
+    /// Filter before allocating owned line text, after parsing and validating the input.
+    pub filter: kidobo_core::lookup::LookupFilter,
     /// Cancellation checked between offline providers.
     pub cancellation: &'a dyn crate::ports::Cancellation,
     /// Pre-resolved runtime paths.
@@ -342,14 +344,24 @@ impl OfflineLookupRegistry {
         context: &OfflineLookupContext<'_>,
         notices: &mut Vec<Notice>,
     ) -> Result<Vec<LookupSourceEntry>, AppError> {
+        let mut entries = self.load_for_lookup(context, notices)?;
+        entries.sort_by(|a, b| {
+            (&a.source_label, &a.source_line).cmp(&(&b.source_label, &b.source_line))
+        });
+        Ok(entries)
+    }
+
+    // Lookup already sorts each emitted match batch.
+    pub(crate) fn load_for_lookup(
+        &self,
+        context: &OfflineLookupContext<'_>,
+        notices: &mut Vec<Notice>,
+    ) -> Result<Vec<LookupSourceEntry>, AppError> {
         let mut entries = Vec::new();
         for provider in &self.providers {
             context.cancellation.check()?;
             provider.append_offline(context, &mut entries, notices)?;
         }
-        entries.sort_by(|a, b| {
-            (&a.source_label, &a.source_line).cmp(&(&b.source_label, &b.source_line))
-        });
         Ok(entries)
     }
 

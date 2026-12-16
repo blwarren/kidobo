@@ -61,12 +61,12 @@ impl OfflineLookupProvider for LocalBlocklistLookupProvider {
         let original_len = entries.len();
         for (index, line) in contents.lines().enumerate() {
             match parse_blocklist_entry(line, index + 1) {
-                Ok(Some(cidr)) => entries.push(LookupSourceEntry {
+                Ok(Some(cidr)) if context.filter.accepts(cidr) => entries.push(LookupSourceEntry {
                     source_label: Arc::clone(&source_label),
                     source_line: line.trim().to_owned(),
                     cidr,
                 }),
-                Ok(None) => {}
+                Ok(_) => {}
                 Err(error) => {
                     entries.truncate(original_len);
                     return Err(map_invalid_blocklist_line(path, error));
@@ -93,6 +93,7 @@ impl OfflineLookupProvider for TemporaryBanLookupProvider {
         notices: &mut Vec<Notice>,
     ) -> Result<(), AppError> {
         append_canonical_entries(
+            context,
             entries,
             "temporary:blocklist",
             context.temporary_bans.active_ips(context.cutoff),
@@ -103,7 +104,12 @@ impl OfflineLookupProvider for TemporaryBanLookupProvider {
             let prefixes = inspect_cache(asn, &cache_dir, context.config, notices)
                 .map_err(|error| map_lookup_error(LookupSourceLoadError::from(error)))?;
             if let Some(prefixes) = prefixes {
-                append_canonical_entries(entries, &format!("temporary:asn:AS{asn}"), prefixes);
+                append_canonical_entries(
+                    context,
+                    entries,
+                    &format!("temporary:asn:AS{asn}"),
+                    prefixes,
+                );
             } else {
                 notices.push(Notice::warning(format!("lookup ASN cache unavailable for temporary AS{asn}; this temporary ASN was not evaluated")));
             }
@@ -129,7 +135,7 @@ impl OfflineLookupProvider for RemoteCacheLookupProvider {
     ) -> Result<(), AppError> {
         let original_len = entries.len();
         let result = visit_remote_sources(&context.paths.remote_cache_dir, |_, label, contents| {
-            append_source_lines(contents, &Arc::from(label), entries);
+            append_source_lines(context, contents, &Arc::from(label), entries);
         });
         if result.is_err() {
             entries.truncate(original_len);
@@ -154,7 +160,12 @@ impl OfflineLookupProvider for ConfigSafelistLookupProvider {
         _notices: &mut Vec<Notice>,
     ) -> Result<(), AppError> {
         if let Some(config) = context.config {
-            append_canonical_entries(entries, "safelist:config", config.safe.ips.iter().copied());
+            append_canonical_entries(
+                context,
+                entries,
+                "safelist:config",
+                config.safe.ips.iter().copied(),
+            );
         }
         Ok(())
     }
@@ -191,7 +202,7 @@ impl OfflineLookupProvider for GithubMetaLookupProvider {
             ));
             return Ok(());
         };
-        append_canonical_entries(entries, "safelist:github-meta", networks);
+        append_canonical_entries(context, entries, "safelist:github-meta", networks);
         Ok(())
     }
 }
@@ -219,7 +230,7 @@ impl OfflineLookupProvider for AsnCacheLookupProvider {
             let prefixes = inspect_cache(*asn, &cache_dir, context.config, notices)
                 .map_err(|error| map_lookup_error(LookupSourceLoadError::from(error)))?;
             if let Some(prefixes) = prefixes {
-                append_canonical_entries(entries, &format!("asn:AS{asn}"), prefixes);
+                append_canonical_entries(context, entries, &format!("asn:AS{asn}"), prefixes);
             } else {
                 notices.push(Notice::warning(format!("lookup ASN cache unavailable for AS{asn}; this configured ASN was not evaluated")));
             }
@@ -250,19 +261,29 @@ fn map_lookup_error(error: LookupSourceLoadError) -> AppError {
     }
 }
 
-fn append_canonical_entries<I>(entries: &mut Vec<LookupSourceEntry>, source_label: &str, cidrs: I)
-where
+fn append_canonical_entries<I>(
+    context: &OfflineLookupContext<'_>,
+    entries: &mut Vec<LookupSourceEntry>,
+    source_label: &str,
+    cidrs: I,
+) where
     I: IntoIterator<Item = CanonicalCidr>,
 {
     let source_label: Arc<str> = Arc::from(source_label);
-    entries.extend(cidrs.into_iter().map(|cidr| LookupSourceEntry {
-        source_label: Arc::clone(&source_label),
-        source_line: cidr.to_string(),
-        cidr,
-    }));
+    entries.extend(
+        cidrs
+            .into_iter()
+            .filter(|cidr| context.filter.accepts(*cidr))
+            .map(|cidr| LookupSourceEntry {
+                source_label: Arc::clone(&source_label),
+                source_line: cidr.to_string(),
+                cidr,
+            }),
+    );
 }
 
 fn append_source_lines(
+    context: &OfflineLookupContext<'_>,
     contents: &str,
     source_label: &Arc<str>,
     entries: &mut Vec<LookupSourceEntry>,
@@ -271,6 +292,7 @@ fn append_source_lines(
         contents
             .lines()
             .filter_map(parse_cidr_source_line)
+            .filter(|(cidr, _)| context.filter.accepts(*cidr))
             .map(|(cidr, token)| LookupSourceEntry {
                 source_label: Arc::clone(source_label),
                 source_line: token.to_string(),
@@ -312,6 +334,7 @@ mod tests {
     ) -> Result<Vec<kidobo_core::lookup::LookupSourceEntry>, AppError> {
         build_offline_lookup_registry()?.load(
             &OfflineLookupContext {
+                filter: kidobo_core::lookup::LookupFilter::All,
                 temporary_bans: &kidobo_core::temporary_bans::TemporaryBans::default(),
                 cutoff: 100,
                 paths,
@@ -344,6 +367,7 @@ mod tests {
             .expect("registry")
             .load(
                 &OfflineLookupContext {
+                    filter: kidobo_core::lookup::LookupFilter::All,
                     paths: &paths,
                     config: None,
                     cancellation: &kidobo_app::ports::NoCancellation,
@@ -393,6 +417,7 @@ mod tests {
                 .expect("registry")
                 .load(
                     &OfflineLookupContext {
+                        filter: kidobo_core::lookup::LookupFilter::All,
                         paths: &paths,
                         config: Some(&config),
                         cancellation: &kidobo_app::ports::NoCancellation,
@@ -480,6 +505,40 @@ mod tests {
     }
 
     #[test]
+    fn single_lookup_retains_direct_and_mapped_lines_only() {
+        let temp = TempDir::new().expect("tempdir");
+        let paths = test_paths(temp.path());
+        fs::create_dir_all(&paths.data_dir).expect("directory");
+        fs::write(
+            &paths.blocklist_file,
+            "192.0.2.7\n192.0.2.8\n2002:c000:207::/48\n2001:db8::/32\n",
+        )
+        .expect("write");
+        let context = OfflineLookupContext {
+            filter: kidobo_core::lookup::LookupFilter::single("2002:c000:207::1", true),
+            temporary_bans: &kidobo_core::temporary_bans::TemporaryBans::default(),
+            cutoff: 100,
+            paths: &paths,
+            config: None,
+            cancellation: &kidobo_app::ports::NoCancellation,
+        };
+        let registry = build_offline_lookup_registry().expect("registry");
+        let entries = registry.load(&context, &mut Vec::new()).expect("load");
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| e.source_line.as_str())
+                .collect::<Vec<_>>(),
+            ["192.0.2.7", "2002:c000:207::/48"]
+        );
+        fs::write(&paths.blocklist_file, "192.0.2.7\ninvalid\n").expect("write");
+        assert!(matches!(
+            registry.load(&context, &mut Vec::new()),
+            Err(AppError::BlocklistParseLine { line: 2, .. })
+        ));
+    }
+
+    #[test]
     fn invalid_local_line_rolls_back_only_this_providers_entries() {
         use super::{LocalBlocklistLookupProvider, LookupSourceEntry, OfflineLookupProvider};
         use kidobo_core::network::parse_ip_cidr_strict;
@@ -503,6 +562,7 @@ mod tests {
         let error = LocalBlocklistLookupProvider
             .append_offline(
                 &OfflineLookupContext {
+                    filter: kidobo_core::lookup::LookupFilter::All,
                     temporary_bans: &kidobo_core::temporary_bans::TemporaryBans::default(),
                     cutoff: 100,
                     paths: &paths,

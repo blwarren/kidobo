@@ -2,7 +2,7 @@
 
 use kidobo_core::config::Ipv6Policy;
 pub use kidobo_core::lookup::LookupSourceEntry;
-use kidobo_core::lookup::try_run_lookup_by_target;
+use kidobo_core::lookup::{LookupFilter, try_run_lookup_by_target};
 pub use kidobo_core::network::Ipv4Cidr;
 use std::path::PathBuf;
 
@@ -98,21 +98,27 @@ pub fn execute<E: From<AppError>>(
     let temporary_bans = dependencies
         .temporary_bans
         .load(&paths.temporary_bans_file())?;
+    let map_6to4 = config
+        .as_ref()
+        .is_some_and(|cfg| cfg.ipv6_policy() == Ipv6Policy::Map6to4);
     let context = OfflineLookupContext {
+        filter: match &request.input {
+            LookupInput::Single(raw) => LookupFilter::single(raw, map_6to4),
+            LookupInput::File(_) => LookupFilter::All,
+        },
         cancellation: dependencies.cancellation,
         paths: &paths,
         config: config.as_ref(),
         temporary_bans: &temporary_bans,
         cutoff,
     };
-    let source_entries = dependencies.sources.load(&context, &mut notices)?;
+    let source_entries = dependencies
+        .sources
+        .load_for_lookup(&context, &mut notices)?;
     dependencies.cancellation.check()?;
 
     let mut total_count = 0;
     let mut matched_count = 0;
-    let map_6to4 = config
-        .as_ref()
-        .is_some_and(|cfg| cfg.ipv6_policy() == Ipv6Policy::Map6to4);
     let invalid_targets = try_run_lookup_by_target(
         &targets,
         &source_entries,

@@ -671,6 +671,7 @@ fn offline_cache_errors_keep_io_causes_through_source_wrappers() {
         .expect("registry")
         .load(
             &OfflineLookupContext {
+                filter: kidobo_core::lookup::LookupFilter::All,
                 temporary_bans: &kidobo_core::temporary_bans::TemporaryBans::default(),
                 cutoff: 100,
                 paths: &paths,
@@ -877,6 +878,7 @@ fn local_lookup_and_blocklist_editor_report_unreadable_sources() {
         .expect("registry")
         .load(
             &OfflineLookupContext {
+                filter: kidobo_core::lookup::LookupFilter::All,
                 temporary_bans: &kidobo_core::temporary_bans::TemporaryBans::default(),
                 cutoff: 100,
                 paths: &paths,

@@ -10,6 +10,46 @@ use crate::network::{
     six_to_four_ipv4_overlap,
 };
 
+/// Restricts retained source lines for one query while providers still validate all input.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum LookupFilter {
+    /// Keep every entry for indexed file lookups.
+    #[default]
+    All,
+    /// Retain no entries, but still surface source errors for an invalid target.
+    Invalid,
+    /// Include the original target and any applicable mapped IPv4 range.
+    Single(CanonicalCidr, Option<Ipv4Cidr>),
+}
+
+impl LookupFilter {
+    /// Parse a single target using the same family policy as indexed lookup.
+    #[must_use]
+    pub fn single(raw: &str, map_6to4: bool) -> Self {
+        match parse_target_strict(raw) {
+            Ok(CanonicalCidr::V6(cidr)) if map_6to4 => {
+                Self::Single(CanonicalCidr::V6(cidr), six_to_four_ipv4_overlap(cidr))
+            }
+            Ok(target) => Self::Single(target, None),
+            Err(_) => Self::Invalid,
+        }
+    }
+
+    /// Whether the source could match the query.
+    #[must_use]
+    pub fn accepts(self, source: CanonicalCidr) -> bool {
+        use crate::network::cidr_overlaps;
+        match self {
+            Self::All => true,
+            Self::Invalid => false,
+            Self::Single(target, mapped) => {
+                cidr_overlaps(target, source)
+                    || mapped.is_some_and(|v4| cidr_overlaps(CanonicalCidr::V4(v4), source))
+            }
+        }
+    }
+}
+
 /// One canonical CIDR retained with its operator-visible source context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LookupSourceEntry {
@@ -196,6 +236,21 @@ where
     S: AsRef<str>,
     F: FnMut(&str, &[&LookupSourceEntry], Option<Ipv4Cidr>) -> Result<(), E>,
 {
+    if let [target] = targets {
+        let raw = target.as_ref();
+        let filter = LookupFilter::single(raw, map_6to4);
+        let LookupFilter::Single(_, mapped) = filter else {
+            return Ok(vec![raw.to_owned()]);
+        };
+        let mut matches: Vec<_> = sources
+            .iter()
+            .filter(|entry| filter.accepts(entry.cidr))
+            .collect();
+        matches.sort_unstable_by(|a, b| compare_source_entries(a, b));
+        matches.dedup();
+        emit(raw, &matches, mapped)?;
+        return Ok(Vec::new());
+    }
     let v4_index = LazyCell::new(|| {
         IntervalIndex::new(
             sources
@@ -238,8 +293,9 @@ where
     raw_targets.dedup();
 
     let mut invalid_targets = Vec::new();
+    let mut matched_sources = Vec::new();
     for raw in raw_targets {
-        let mut matched_sources = Vec::new();
+        matched_sources.clear();
         let mut collect_source = |source_idx| {
             if let Some(source) = sources.get(source_idx) {
                 matched_sources.push(source);

@@ -99,8 +99,9 @@ on a handled failure. Accounting errors never affect admission.
 
 Sync and offline lookup use separate registries so lookup cannot acquire an HTTP client or command runner.
 Registration order is provider evaluation order, IDs must be unique, and application code applies required
-versus best-effort policy. Offline entries are sorted by source label and source line before lookup so output
-remains deterministic regardless of filesystem iteration order. Providers return
+versus best-effort policy. Single-target lookup validates all sources and retains only overlapping lines,
+including mapped 6to4 matches when enabled. File lookup indexes the entries for repeated queries.
+Each target's matches are sorted by label, source line and CIDR, then deduplicated. Providers return
 notices for unavailable ASN and GitHub safelist caches through the lookup summary.
 The CLI sends them to lookup diagnostics or the offline section of `check`.
 
