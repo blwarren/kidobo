@@ -396,10 +396,10 @@ If another operation holds either lock, wait for it to finish and retry.
 Use the same results root and active Incus group membership. Cleanup validates suite ownership and
 run identity; never remove the shared project, bridge, or pool to clean one run.
 
-### Retained vendor source images
+### Reclaim unused Incus images
 
-Incus retains completed vendor imports. Before reclaiming an unused source image, inspect its
-exact fingerprint and all suite instances.
+Incus retains vendor source images. The suite no longer uses legacy prepared images but
+leaves them in storage. To reclaim space, inspect the exact fingerprint and all suite instances.
 
 ```bash
 incus --project kidobo-e2e image list
@@ -407,30 +407,17 @@ incus --project kidobo-e2e image show "${IMAGE_FINGERPRINT:?set IMAGE_FINGERPRIN
 incus --project kidobo-e2e list --format=json
 ```
 
-Require the `user.kidobo-e2e-source: kidobo-e2e-v1` property and verify that no running, stopped,
-or deliberately retained guest references the fingerprint as `volatile.base_image`. Preserve
-foreign, ambiguous, and referenced images. Only then remove that individual image with
-`incus --project kidobo-e2e image delete FINGERPRINT`. Deleting a still-pinned, unused source
-causes its next run to download and verify it again. Never delete the project or storage pool
-to reclaim one image.
+Verify ownership using the properties for the image type.
 
-### Legacy prepared-image storage
+- Vendor sources require `user.kidobo-e2e-source: kidobo-e2e-v1`. The next run that needs
+  a deleted source downloads and verifies it again.
+- Legacy prepared images require `user.kidobo-e2e: kidobo-e2e-v1` and both
+  `kidobo_e2e_generation` and `kidobo_e2e_target`.
 
-Legacy prepared images are unused and are not automatically deleted. To reclaim their storage,
-first inspect images and all instances in the suite project:
-
-```bash
-incus --project kidobo-e2e image list
-incus --project kidobo-e2e list --format=json
-incus --project kidobo-e2e image show "${IMAGE_FINGERPRINT:?set IMAGE_FINGERPRINT}"
-```
-
-Only consider an exact fingerprint with `user.kidobo-e2e: kidobo-e2e-v1` and the old
-`kidobo_e2e_generation`/`kidobo_e2e_target` preparation properties. Confirm no running, stopped,
-or deliberately retained instance references that fingerprint as `volatile.base_image`.
-Preserve foreign, ambiguous, or referenced images. After those checks, the operator may remove
-that individual unused image with `incus --project kidobo-e2e image delete FINGERPRINT`.
-Do not delete all images, the project, or the storage pool.
+Preserve foreign or ambiguous images and any fingerprint referenced as `volatile.base_image`
+by a running, stopped, or deliberately retained instance. Remove only a verified, unused image
+with `incus --project kidobo-e2e image delete FINGERPRINT`. Never delete all images, the project,
+or the storage pool to reclaim space.
 
 ## Harness organization
 

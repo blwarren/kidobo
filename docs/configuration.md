@@ -79,6 +79,9 @@ Atomic replacement applies per set.
 
 ## Safelist and sources
 
+To inspect or edit `remote.urls` and `safe.ips` from the CLI, see
+[Manage feeds and exemptions](operations.md#manage-feeds-and-exemptions).
+
 | Key | Default | Accepted value |
 | --- | --- | --- |
 | `safe.ips` | `[]` | Array of individual IPv4/IPv6 addresses or CIDRs to subtract from the effective blocklist. |
@@ -129,11 +132,6 @@ are positive Unix seconds. Reads and writes are limited to 16 MiB; unknown
 fields, unsupported versions, invalid records, and duplicate canonical
 identities are errors. A missing file is an empty source. `unban` updates both
 permanent and temporary sources for the requested target type.
-
-## Managing configured sources and exemptions
-
-To inspect or edit `remote.urls` and `safe.ips` from the CLI, follow
-[Manage feeds and exemptions](operations.md#manage-feeds-and-exemptions).
 
 ## Private configuration and caches
 

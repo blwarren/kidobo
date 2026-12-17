@@ -5,10 +5,6 @@ document the current implementation. The compatibility guarantee across
 releases begins with 1.0; it does not apply to 0.x releases. Consult the
 [release notes](../CHANGELOG.md) before upgrading.
 
-If you pinned a download to `v16.0.0`, `v16.0.1`, or `v16.0.2`, update it
-to `v0.16.0`, `v0.16.1`, or `v0.16.2` respectively and use the corresponding
-release checksum.
-
 ## Compatibility policy for 1.x
 
 Kidobo 1.x keeps the documented operator contract compatible until 2.0. Minor

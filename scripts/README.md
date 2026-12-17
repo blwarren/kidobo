@@ -7,22 +7,6 @@ release-note handling.
 Start with [developer setup](../docs/development.md#toolchain-and-validation) for the toolchain
 and pinned validation tools. Use `just --list` to list recipes.
 
-## Structure
-
-- `Justfile`: local validation, release-note, udeps, publication, and mutation-test recipes.
-- `cooldown.toml`: fail-closed seven-day minimum publish age for dependency updates.
-- `scripts/install.sh`: public install/uninstall flow used by operators.
-- `scripts/test.sh`: non-E2E test selection, with `--include-e2e` for the full workspace suite.
-- `scripts/licenses.py` verifies the AWS-LC bundle and reproduces release notices.
-- `scripts/publish-release.sh`: guarded, transactional release preparation and publication.
-- `scripts/release-validation.sh`: internal application-only CI, coverage, and rustdoc selection
-  for the publisher's `--skip-e2e` path.
-- `scripts/package-release.sh`: shared static archive packaging for candidates and publication.
-- `scripts/check-release-compat.sh`: static ELF and Debian/Alpine release compatibility gate.
-- `scripts/changelog/*`: release-notes normalization and changelog generation.
-- `scripts/perf/*`: paired CLI, disposable VM, Criterion, and lookup RSS benchmarks.
-- `.cargo/mutants.toml`: cargo-mutants mutation-testing configuration.
-
 ## Common Commands
 
 - `just commit-check` (check staged and unstaged whitespace and run fast Rust checks when staged files affect Rust)
