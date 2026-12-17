@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [0.18.1] - 2026-12-17
+
 ### Changed
 
 - Sync, online preview and multi-ASN bans can run up to four RIPE lookups
