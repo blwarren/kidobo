@@ -80,27 +80,17 @@ impl ConfigurationEditor for FileConfigurationManager {
             }
             ConfigurationEdit::SetBasic {
                 enable_ipv6,
-                include_github_meta,
                 remote_urls,
                 safe_ips,
             } => {
                 let ipv6_changed = config.ipset.enable_ipv6 != *enable_ipv6;
-                let github_changed = config.safe.include_github_meta != *include_github_meta;
                 if ipv6_changed {
                     set_boolean(&mut document, "ipset", "enable_ipv6", *enable_ipv6)?;
-                }
-                if github_changed {
-                    set_boolean(
-                        &mut document,
-                        "safe",
-                        "include_github_meta",
-                        *include_github_meta,
-                    )?;
                 }
                 let sources_changed =
                     replace_sources(&mut document, &config.remote.urls, remote_urls)?;
                 let allow_changed = replace_allow(&mut document, &config.safe.ips, safe_ips)?;
-                ipv6_changed || github_changed || sources_changed || allow_changed
+                ipv6_changed || sources_changed || allow_changed
             }
         };
         if !changed {
@@ -762,7 +752,6 @@ mod tests {
         let saved = Config::from_toml_str(original).expect("valid config");
         let edit = ConfigurationEdit::SetBasic {
             enable_ipv6: saved.ipset.enable_ipv6,
-            include_github_meta: saved.safe.include_github_meta,
             remote_urls: vec!["http://example.test/feed".into()],
             safe_ips: vec!["203.0.113.17/24".into()],
         };
@@ -780,7 +769,6 @@ mod tests {
                 original,
                 &ConfigurationEdit::SetBasic {
                     enable_ipv6: false,
-                    include_github_meta: false,
                     remote_urls: vec![
                         "http://example.test/feed".to_string(),
                         "https://second.test/list".to_string(),
@@ -790,11 +778,10 @@ mod tests {
             )
             .expect("basic settings");
         assert!(candidate.contains("enable_ipv6=false # preserve IPv6 explanation"));
-        assert!(candidate.contains("include_github_meta=false # preserve GitHub explanation"));
+        assert!(candidate.contains("include_github_meta=true # preserve GitHub explanation"));
         assert!(candidate.contains("'HTTP://EXAMPLE.test:80/feed'"));
         let config = Config::from_toml_str(&candidate).expect("valid basic settings");
         assert!(!config.ipset.enable_ipv6);
-        assert!(!config.safe.include_github_meta);
         assert_eq!(
             config.remote.urls,
             ["HTTP://EXAMPLE.test:80/feed", "https://second.test/list"]
@@ -802,7 +789,6 @@ mod tests {
         assert_eq!(config.safe.ips.len(), 2);
         let duplicate = ConfigurationEdit::SetBasic {
             enable_ipv6: false,
-            include_github_meta: false,
             remote_urls: vec![
                 "http://example.test/feed".to_string(),
                 "HTTP://EXAMPLE.test:80/feed".to_string(),
@@ -823,7 +809,6 @@ mod tests {
         );
         let edit = ConfigurationEdit::SetBasic {
             enable_ipv6: true,
-            include_github_meta: true,
             remote_urls: Vec::new(),
             safe_ips: Vec::new(),
         };
@@ -1019,7 +1004,7 @@ mod tests {
             setting("safe.github_meta_categories")
                 .note
                 .expect("category explanation")
-                .contains("all categories")
+                .contains("Inactive")
         );
     }
 

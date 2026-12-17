@@ -2,8 +2,8 @@
 
 use crate::config::Ipv6Policy;
 use crate::network::{
-    CanonicalCidr, Ipv4Cidr, Ipv6Cidr, collapse_ipv6, six_to_four_prefix, split_by_family,
-    split_enabled_families, subtract_safelist_ipv4, subtract_safelist_ipv6,
+    CanonicalCidr, Ipv4Cidr, Ipv6Cidr, collapse_ipv6, six_to_four_prefix, split_enabled_families,
+    subtract_safelist_ipv4, subtract_safelist_ipv6,
 };
 
 /// Minimal effective CIDRs remaining after family separation and safelist carving.
@@ -24,28 +24,10 @@ pub fn compute_effective_blocklists(
     safelist: &[CanonicalCidr],
     policy: Ipv6Policy,
 ) -> EffectiveBlocklists {
-    BlocklistPolicy::new(candidates, safelist, policy).into_effective()
+    EffectiveBlocklists::from_networks(candidates.iter().copied(), safelist.iter().copied(), policy)
 }
 
-/// Tracks independently sourced IPv6 coverage until external safelist admission is complete.
-pub struct BlocklistPolicy {
-    ipv4: Vec<Ipv4Cidr>,
-    direct_ipv6: Vec<Ipv6Cidr>,
-    six_to_four: Vec<Ipv6Cidr>,
-    map_6to4: bool,
-}
-
-impl BlocklistPolicy {
-    /// Computes the operator-controlled baseline.
-    #[must_use]
-    pub fn new(
-        candidates: &[CanonicalCidr],
-        safelist: &[CanonicalCidr],
-        policy: Ipv6Policy,
-    ) -> Self {
-        Self::from_networks(candidates.iter().copied(), safelist.iter().copied(), policy)
-    }
-
+impl EffectiveBlocklists {
     /// Consume owned batches before interval processing. The interval merge already
     /// handles unordered, overlapping and repeated networks within each family.
     #[must_use]
@@ -59,87 +41,29 @@ impl BlocklistPolicy {
         let mut safe = split_enabled_families(safelist, ipv6);
         let ipv4 = subtract_safelist_ipv4(&candidates.ipv4, &safe.ipv4);
         drop(candidates.ipv4);
-        let mut direct_ipv6 = Vec::new();
-        let mut six_to_four = Vec::new();
-        let map_6to4 = policy == Ipv6Policy::Map6to4;
-        if map_6to4 {
-            // The projected IPv4 result already incorporates every IPv4 exemption.
-            six_to_four.extend(ipv4.iter().copied().map(six_to_four_prefix));
-            if !six_to_four.is_empty() && !safe.ipv6.is_empty() {
-                six_to_four = subtract_safelist_ipv6(&six_to_four, &safe.ipv6);
+        let mut ipv6 = Vec::new();
+        if policy == Ipv6Policy::Map6to4 {
+            // Project the already carved IPv4 result and respect native IPv6 exemptions too.
+            ipv6.extend(ipv4.iter().copied().map(six_to_four_prefix));
+            if !ipv6.is_empty() && !safe.ipv6.is_empty() {
+                ipv6 = subtract_safelist_ipv6(&ipv6, &safe.ipv6);
             }
-        }
-        if !candidates.ipv6.is_empty() {
-            if map_6to4 {
+            if !candidates.ipv6.is_empty() {
                 safe.ipv6
                     .extend(safe.ipv4.into_iter().map(six_to_four_prefix));
             }
-            direct_ipv6 = subtract_safelist_ipv6(&candidates.ipv6, &safe.ipv6);
         }
-        Self {
-            ipv4,
-            direct_ipv6,
-            six_to_four,
-            map_6to4,
+        if !candidates.ipv6.is_empty() {
+            let direct = subtract_safelist_ipv6(&candidates.ipv6, &safe.ipv6);
+            if ipv6.is_empty() {
+                ipv6 = direct;
+            } else if !direct.is_empty() {
+                ipv6.extend(direct);
+                ipv6 = collapse_ipv6(&ipv6);
+            }
         }
+        Self { ipv4, ipv6 }
     }
-
-    /// Applies a batch only if every previously nonempty family and the independently
-    /// sourced IPv6 baseline retain coverage. Rejection leaves the prior policy intact.
-    #[must_use]
-    pub fn try_admit_safelist(&mut self, networks: &[CanonicalCidr]) -> bool {
-        let mut safe = split_by_family(networks);
-        let ipv4 = carve_if_needed(&self.ipv4, &safe.ipv4, subtract_safelist_ipv4);
-        if ipv4.as_ref().is_some_and(Vec::is_empty) {
-            return false;
-        }
-        if self.map_6to4 && (!self.direct_ipv6.is_empty() || !self.six_to_four.is_empty()) {
-            safe.ipv6
-                .extend(safe.ipv4.into_iter().map(six_to_four_prefix));
-        }
-        let direct = carve_if_needed(&self.direct_ipv6, &safe.ipv6, subtract_safelist_ipv6);
-        if direct.as_ref().is_some_and(Vec::is_empty) {
-            return false;
-        }
-        let projected = carve_if_needed(&self.six_to_four, &safe.ipv6, subtract_safelist_ipv6);
-        if self.direct_ipv6.is_empty() && projected.as_ref().is_some_and(Vec::is_empty) {
-            return false;
-        }
-        if let Some(ipv4) = ipv4 {
-            self.ipv4 = ipv4;
-        }
-        if let Some(direct) = direct {
-            self.direct_ipv6 = direct;
-        }
-        if let Some(projected) = projected {
-            self.six_to_four = projected;
-        }
-        true
-    }
-
-    /// Combines admitted IPv6 coverage for capacity checks and firewall replacement.
-    #[must_use]
-    pub fn into_effective(self) -> EffectiveBlocklists {
-        let mut ipv6 = self.six_to_four;
-        if ipv6.is_empty() {
-            ipv6 = self.direct_ipv6;
-        } else if !self.direct_ipv6.is_empty() {
-            ipv6.extend(self.direct_ipv6);
-            ipv6 = collapse_ipv6(&ipv6);
-        }
-        EffectiveBlocklists {
-            ipv4: self.ipv4,
-            ipv6,
-        }
-    }
-}
-
-fn carve_if_needed<T>(
-    candidates: &[T],
-    safelist: &[T],
-    subtract: fn(&[T], &[T]) -> Vec<T>,
-) -> Option<Vec<T>> {
-    (!candidates.is_empty() && !safelist.is_empty()).then(|| subtract(candidates, safelist))
 }
 
 #[cfg(test)]
@@ -356,17 +280,15 @@ mod tests {
     #[test]
     fn independent_families_keep_only_explicit_ipv6_bans_and_exemptions() {
         let host = CanonicalCidr::V4(Ipv4Cidr::from_parts(0xcb00_7107, 32));
-        let mut baseline = super::BlocklistPolicy::new(
+        let effective = compute_effective_blocklists(
             &[host, CanonicalCidr::V6(v6("2002::/16"))],
-            &[],
+            &[
+                CanonicalCidr::V4(Ipv4Cidr::from_parts(0xc000_0207, 32)),
+                CanonicalCidr::V6(v6("2002:8000::/17")),
+            ],
             Ipv6Policy::Independent,
         );
-        let external = [
-            CanonicalCidr::V4(Ipv4Cidr::from_parts(0xc000_0207, 32)),
-            CanonicalCidr::V6(v6("2002:8000::/17")),
-        ];
-        assert!(baseline.try_admit_safelist(&external));
-        assert_eq!(baseline.into_effective().ipv6, [v6("2002::/17")]);
+        assert_eq!(effective.ipv6, [v6("2002::/17")]);
         assert_eq!(
             compute_effective_blocklists(&[host], &[], Ipv6Policy::Independent).ipv6,
             Vec::<Ipv6Cidr>::new()

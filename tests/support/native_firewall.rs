@@ -82,7 +82,6 @@ impl Fixture {
             self.root.path().join("config/config.toml"),
             format!(
                 "[ipset]\nset_name = '{set}'\nenable_ipv6 = {enable_ipv6}\n\
-                 [safe]\ninclude_github_meta = false\n\
                  [firewall]\nbackend = '{backend}'\n"
             ),
         )

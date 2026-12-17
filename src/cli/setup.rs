@@ -100,11 +100,6 @@ fn collect_preview(io: &mut CliIo<'_>) -> Result<ConfigurationPreview, KidoboErr
         "Enable IPv6 enforcement?",
         current.config.ipset.enable_ipv6,
     )?;
-    let include_github_meta = choice(
-        io,
-        "Use the bounded GitHub metadata safelist?",
-        current.config.safe.include_github_meta,
-    )?;
     let remote_urls = additions(
         io,
         "Add a remote feed URL (blank to keep existing feeds):",
@@ -127,7 +122,6 @@ fn collect_preview(io: &mut CliIo<'_>) -> Result<ConfigurationPreview, KidoboErr
             allow_missing: true,
             edit: ConfigurationEdit::SetBasic {
                 enable_ipv6,
-                include_github_meta,
                 remote_urls,
                 safe_ips,
             },
@@ -237,14 +231,6 @@ fn review(preview: &ConfigurationPreview, io: &mut CliIo<'_>) -> Result<(), Kido
             (
                 "IPv6",
                 if config.ipset.enable_ipv6 {
-                    "Enabled"
-                } else {
-                    "Disabled"
-                },
-            ),
-            (
-                "GitHub safelist",
-                if config.safe.include_github_meta {
                     "Enabled"
                 } else {
                     "Disabled"

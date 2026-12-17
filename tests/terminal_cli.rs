@@ -9,7 +9,7 @@ mod terminal;
 
 use terminal::{Fixture, OutputDestination};
 
-const CONFIG: &str = "[ipset]\nset_name = 'kidobo'\n[safe]\ninclude_github_meta = false\n";
+const CONFIG: &str = "[ipset]\nset_name = 'kidobo'\n";
 
 #[test]
 fn doctor_uses_human_output_for_a_real_terminal_and_preserves_explicit_json() {

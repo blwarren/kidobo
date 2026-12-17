@@ -90,7 +90,7 @@ impl From<&ManagedSetSpec> for CleanupSet {
 /// Independent results from cleaning one locked cache root.
 #[derive(Debug)]
 pub struct CacheCleanup {
-    /// Remote feeds and GitHub metadata.
+    /// Remote feed cache directory.
     pub remote: std::io::Result<()>,
     /// ASN prefixes and snapshots, preserving request history.
     pub asn: std::io::Result<()>,

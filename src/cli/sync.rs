@@ -169,7 +169,7 @@ fn log_summary(outcome: &sync::SyncOutcome) {
         source_count("temporary-blocklist"),
         source_count("remote-feeds"),
         source_count("asn-bans"),
-        source_count("config-safelist") + source_count("github-metadata")
+        source_count("config-safelist")
     );
     let set_kind = match outcome.backend {
         FirewallBackend::Iptables => "ipset",

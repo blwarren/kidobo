@@ -217,7 +217,6 @@ fn check_owner_only_permissions(root: &std::path::Path) {
         ConfigurationEdit::RemoveAllow("192.0.2.7".to_string()),
         ConfigurationEdit::SetBasic {
             enable_ipv6: false,
-            include_github_meta: false,
             remote_urls: vec!["https://private.example/list?token=private-token".to_string()],
             safe_ips: vec!["198.51.100.7".to_string()],
         },

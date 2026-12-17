@@ -71,6 +71,11 @@ test_asn_resolver() {
 write_config() {
   local safe4=${1:-} safe6=${2:-} maxelem=${3:-500000}
   local safe_items=() safe_list
+  local legacy_safe_setting=''
+  # Older published binaries would otherwise fetch GitHub metadata during the smoke test.
+  if [[ "$mode" == published ]]; then
+    legacy_safe_setting='include_github_meta = false'
+  fi
   [[ -z "$safe4" ]] || safe_items+=("\"$safe4\"")
   [[ -z "$safe6" ]] || safe_items+=("\"$safe6\"")
   safe_list=$(IFS=,; printf '%s' "${safe_items[*]}")
@@ -84,7 +89,7 @@ maxelem = $maxelem
 
 [safe]
 ips = [$safe_list]
-include_github_meta = false
+$legacy_safe_setting
 
 [remote]
 urls = ["http://127.0.0.1:$SOURCE_PORT/feed.txt"]
@@ -138,8 +143,12 @@ assert_init_artifacts() {
   grep -Eq '^set_name = "kidobo"$' "$CONFIG" || fail 'default config has an unexpected set_name'
   grep -Eq '^chain_action = "DROP"$' "$CONFIG" || fail 'default config has an unexpected chain action'
   grep -Eq '^\[safe\]$' "$CONFIG" || fail 'default config is missing the [safe] table'
-  grep -Eq '^include_github_meta = true$' "$CONFIG" || fail 'default config has an unexpected GitHub metadata default'
-  grep -Eq '^github_meta_url = "https://api.github.com/meta"$' "$CONFIG" || fail 'default config has an unexpected GitHub metadata URL'
+  grep -Fxq 'ips = []' "$CONFIG" || fail 'default safelist must be empty'
+  if grep -q 'github_meta' "$CONFIG"; then
+    [[ "$mode" == published ]] || fail 'candidate config contains retired GitHub settings'
+    grep -Fxq 'include_github_meta = true' "$CONFIG" || fail 'unexpected legacy GitHub metadata default'
+    grep -Fxq 'github_meta_url = "https://api.github.com/meta"' "$CONFIG" || fail 'unexpected legacy GitHub metadata URL'
+  fi
   grep -Eq '^\[remote\]$' "$CONFIG" || fail 'default config is missing the [remote] table'
   grep -Eq '^urls = \[\]$' "$CONFIG" || fail 'default config has an unexpected remote URL default'
   grep -Eq '^timeout_secs = 30$' "$CONFIG" || fail 'default config has an unexpected remote timeout default'

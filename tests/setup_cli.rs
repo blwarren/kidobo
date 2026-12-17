@@ -12,7 +12,6 @@ use terminal::{Fixture, OutputDestination};
 const EXISTING_CONFIG: &str = "# keep existing settings\n[ipset]\nset_name = 'custom'\n[safe]\nips = ['192.0.2.7']\ninclude_github_meta = false\n[remote]\nurls = ['https://old.example/feed']\n[asn]\nbanned = [64512]\n";
 
 const IPV6_PROMPT: &str = "Enable IPv6 enforcement?";
-const GITHUB_PROMPT: &str = "Use the bounded GitHub metadata safelist?";
 const FEED_PROMPT: &str = "Add a remote feed URL (blank to keep existing feeds):";
 const ALLOW_PROMPT: &str = "Add a safelist IP/CIDR (blank to keep existing exemptions):";
 const SAVE_PROMPT: &str = "Save these settings and provision missing files?";
@@ -39,7 +38,6 @@ fn setup_responses(
 ) -> Vec<(&'static str, String)> {
     let mut responses = vec![
         (IPV6_PROMPT, "n\n".to_string()),
-        (GITHUB_PROMPT, "\n".to_string()),
         (
             FEED_PROMPT,
             "https://alice:feed-secret@new.example/list?token=query-secret#fragment-secret\n"
@@ -137,7 +135,6 @@ fn unchanged_setup_rejects_a_comment_edit_made_after_review() {
         .respond_to_all_with(
             &[
                 (IPV6_PROMPT, "\n"),
-                (GITHUB_PROMPT, "\n"),
                 (FEED_PROMPT, "\n"),
                 (ALLOW_PROMPT, "\n"),
                 (SAVE_PROMPT, "y\n"),
@@ -176,6 +173,7 @@ fn setup_saves_reviewed_values_runs_doctor_then_allows_first_sync_decline() {
         output.stderr
     );
     assert!(output.stdout.contains("Kidobo doctor"));
+    assert!(!output.stdout.contains("GitHub"));
     assert!(output.stdout.contains("Run the first synchronization now?"));
     assert!(!output.stdout.contains("This assistant does not"));
     assert!(!output.stdout.contains("Saved choices do not themselves"));
@@ -187,6 +185,7 @@ fn setup_saves_reviewed_values_runs_doctor_then_allows_first_sync_decline() {
     );
     let saved = config(&fixture);
     assert!(saved.contains("# keep existing settings"));
+    assert!(saved.contains("include_github_meta = false"));
     assert!(saved.contains("set_name = 'custom'"));
     assert!(saved.contains("enable_ipv6 = false"));
     assert!(saved.contains("https://old.example/feed"));

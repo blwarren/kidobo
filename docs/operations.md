@@ -210,20 +210,19 @@ To calculate proposed counts without changing enforcement, run:
 sudo kidobo sync --dry-run
 ```
 
-The default preview is offline: it uses the local blocklist, active temporary
-bans, validated remote-feed and ASN caches, and
-cached GitHub metadata when configured. It does not fetch or refresh sources,
-write normalized cache data, promote or clean caches, prune temporary entries,
-or invoke firewall tools.
+The default preview is offline. It uses the local blocklist, active temporary
+bans, configured exemptions, and validated remote-feed and ASN caches.
+It does not fetch or refresh sources, write normalized cache data, promote or
+clean caches, prune temporary entries, or invoke firewall tools.
 
 The preview requires an existing sync lock file, created by setup or init, and
 does not create one itself. A root-owned lock hardened by a mutating command
 is readable only by root, so use `sudo` for a normal system installation. If
 the lock is held by another command, wait for that command to finish and retry.
 
-`sudo kidobo sync --dry-run --allow-network` explicitly permits remote-feed and
-GitHub metadata requests and ASN resolution for that preview. Fetched or
-resolved data stays in memory: the command does not stage or promote cache
+`sudo kidobo sync --dry-run --allow-network` explicitly permits remote-feed
+requests and ASN resolution for that preview. Fetched or resolved data stays
+in memory. The command does not stage or promote cache
 generations, change saved sources, prune expired records, or touch enforcement.
 Both forms apply the normal source bounds and admission checks. A missing or
 unusable required offline source, including an unavailable required ASN cache,
@@ -357,8 +356,7 @@ the reason in its output and in the JSON field `family.detail`.
 
 Use `sudo kidobo check IP --format json` for the full probe evidence. The
 `offline_matches` field lists saved or cached overlaps, which can be stale or
-pending sync. Check `offline_notices` for skipped ASN or GitHub safelist
-caches. These notices leave the live verdict unchanged.
+pending sync. Check `offline_notices` for skipped ASN caches.
 See the [compatibility contract](compatibility.md#read-only-inspection-commands)
 for exit codes and JSON fields.
 
@@ -590,6 +588,11 @@ none match. Sync handles fetching and cache refresh.
 
 ### Safelist exemptions
 
+Inbound GitHub webhooks are subject to the same source bans as other
+client-initiated traffic. If an integration relied on the former GitHub
+metadata safelist, add the required source addresses to `safe.ips` or use
+`kidobo allow add` before the next manual or scheduled sync.
+
 Run `sudo kidobo allow list` (or `sudo kidobo allow`) to see the saved
 exemptions. To exempt an address, add it to the safelist.
 
@@ -648,11 +651,13 @@ family. Full flush reports incomplete cleanup. A sync with IPv6 disabled warns
 if it cannot safely remove the old IPv6 set. Check the configured set names
 and the reported mismatch before retrying.
 
-Both forms of flush clear the remote-feed and GitHub metadata caches, all ASN
-prefix caches including legacy files and saved snapshot history, and the
-obsolete blocklist normalization cache. Both preserve `asn/usage.json` for
+Both forms of flush clear the remote cache directory, all ASN prefix caches
+including legacy files and saved snapshot history, and the obsolete blocklist
+normalization cache. Both preserve `asn/usage.json` for
 `doctor` and the daily RIPE request warning, `sync.lock`, configuration, and
 saved bans. Cache-only flush has no firewall-tool prerequisite.
+Kidobo ignores old GitHub metadata cache files. Normal cache cleanup removes
+them with the rest of the remote cache directory.
 
 After a flush, sync must resolve each required ASN online. If the providers
 cannot supply usable prefixes, sync stops before replacing either set. Offline
@@ -680,12 +685,11 @@ asks for confirmation and preserves live enforcement.
 - **Source worker startup failure:** Sync and preview wait for running
   workers and exit with an error. Check system resource and process limits,
   then retry. Sync stops before publishing staged caches or applying rules.
-- **Remote feed or GitHub metadata warning:** If a fetch or response
-  validation fails, sync uses a validated cache when available. Otherwise,
+- **Remote feed warning.** If a fetch or response validation fails, sync uses
+  a validated cache when available. Otherwise,
   sync can proceed without that source. Addresses blocked only by an omitted
-  feed can lose coverage, and addresses exempted only by GitHub metadata can
-  become blocked. Check the source and redirect destination. Redirects are
-  limited to ten hops within the configured URL's origin.
+  feed can lose coverage. Check the source and redirect destination.
+  Redirects are limited to ten hops within the configured URL's origin.
 
   Only a complete HTTP 200 response can supply a new feed. An empty,
   whitespace-only, or comment-only body supplies an empty list. A matching
@@ -703,9 +707,8 @@ asks for confirmation and preserves live enforcement.
 
   If cache staging fails and no validated fallback exists, sync stops before
   replacing either set. Remote blocklist downloads default to a 16 MiB limit. The
-  `KIDOBO_MAX_HTTP_BODY_BYTES` override is capped at 32 MiB, while GitHub
-  metadata remains capped at 8 MiB. Normalized remote lists must fit within
-  16 MiB, even when the HTTP body limit is higher. An oversized normalized list
+  `KIDOBO_MAX_HTTP_BODY_BYTES` override is capped at 32 MiB. Normalized remote
+  lists must fit within 16 MiB, even when the HTTP body limit is higher. An oversized normalized list
   counts as a staging failure. Fix the source or cache problem and rerun `sync`.
 - **ASN refresh warning:** A stale cached prefix list can be used when refresh
   fails. Without usable cached prefixes, a failed ASN refresh stops sync

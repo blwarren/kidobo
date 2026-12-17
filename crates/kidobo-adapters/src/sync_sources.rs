@@ -20,7 +20,6 @@ use crate::asn::{AsnPrefixResolver, Providers, ResolutionMode, Session};
 use crate::blocklist_file::load_blocklist_networks;
 use crate::builtin_sources::BuiltinSource;
 use crate::cache_generation::StagedGeneration;
-use crate::github_meta::{GithubMetaSource, prepare_github_meta_safelist};
 use crate::http_cache::{CacheSource, prepare_iplist_with_cache};
 use crate::http_client::{CancellableHttpClient, HttpClient, ReqwestHttpClient};
 
@@ -131,88 +130,6 @@ impl SyncSourceProvider for ConfigSafelistSyncProvider {
     }
 }
 
-/// Best-effort synchronization provider for GitHub metadata safelist networks.
-#[derive(Debug, Clone)]
-pub struct GithubMetadataSyncProvider {
-    user_agent: String,
-}
-
-impl GithubMetadataSyncProvider {
-    #[must_use]
-    /// Creates a GitHub metadata provider with the supplied HTTP user agent.
-    pub fn new(user_agent: impl Into<String>) -> Self {
-        Self {
-            user_agent: user_agent.into(),
-        }
-    }
-}
-
-impl SyncSourceProvider for GithubMetadataSyncProvider {
-    fn descriptor(&self) -> SyncSourceDescriptor {
-        BuiltinSource::Github.descriptor()
-    }
-
-    fn load(&self, context: &SyncSourceContext<'_>) -> Result<SyncSourceLoad, AppError> {
-        let source_id = self.descriptor().id;
-        if !context.config.safe.include_github_meta {
-            return Ok(SyncSourceLoad {
-                observations: vec![SourceObservation {
-                    label: source_id.to_string(),
-                    provenance: SourceProvenance::Disabled,
-                }],
-                ..SyncSourceLoad::default()
-            });
-        }
-        let timeout = Duration::from_secs(u64::from(context.config.remote.timeout_secs.get()));
-        let client = ReqwestHttpClient::with_user_agent_and_timeout(&self.user_agent, timeout);
-        let loaded = prepare_github_meta_safelist(
-            &CancellableHttpClient {
-                inner: &client,
-                cancellation: context.cancellation,
-            },
-            &context.paths.remote_cache_dir,
-            &context.config.safe.github_meta_url,
-            &context.config.safe.github_meta_category_mode(),
-            context.env,
-        )
-        .map_err(|error| AppError::CacheStaging {
-            provider: source_id,
-            source: Box::new(error),
-        })?;
-        let fallback = loaded
-            .fallback
-            .into_iter()
-            .map(|fallback| SyncSourceBatch {
-                networks: fallback.networks,
-                notices: Vec::new(),
-            })
-            .collect();
-        let pending_promotions = loaded
-            .pending_promotion
-            .map(|promotion| -> Box<dyn PendingCachePromotion> {
-                Box::new(StagedCachePromotion(promotion))
-            })
-            .into_iter()
-            .collect();
-        Ok(SyncSourceLoad {
-            observations: vec![SourceObservation {
-                label: source_id.to_string(),
-                provenance: github_provenance(loaded.primary.source),
-            }],
-            fallback_failure: loaded.staging_failure.map(|error| AppError::CacheStaging {
-                provider: source_id,
-                source: Box::new(error),
-            }),
-            primary: SyncSourceBatch {
-                networks: loaded.primary.networks,
-                notices: Vec::new(),
-            },
-            fallback,
-            pending_promotions,
-        })
-    }
-}
-
 /// Required synchronization provider for configured ASN prefix caches and refreshes.
 #[derive(Debug)]
 struct AsnBansSyncProvider {
@@ -280,15 +197,6 @@ fn load_asn_bans(
     })
 }
 
-fn github_provenance(source: GithubMetaSource) -> SourceProvenance {
-    match source {
-        GithubMetaSource::Network => SourceProvenance::Network,
-        GithubMetaSource::CacheNotModified => SourceProvenance::Cache,
-        GithubMetaSource::FallbackCache => SourceProvenance::FallbackCache,
-        GithubMetaSource::Empty => SourceProvenance::Unavailable,
-    }
-}
-
 fn remote_provenance(source: CacheSource) -> SourceProvenance {
     match source {
         CacheSource::Network => SourceProvenance::Network,
@@ -312,9 +220,6 @@ pub fn build_sync_source_registry(product_version: &str) -> Result<SyncSourceReg
             BuiltinSource::Temporary => registry.register(TemporaryBlocklistSyncProvider),
             BuiltinSource::Remote => registry.register(RemoteFeedsSyncProvider::new(&user_agent)),
             BuiltinSource::Safelist => registry.register(ConfigSafelistSyncProvider),
-            BuiltinSource::Github => {
-                registry.register(GithubMetadataSyncProvider::new(&user_agent))
-            }
             BuiltinSource::Asn => registry.register(AsnBansSyncProvider {
                 user_agent: user_agent.clone(),
             }),
@@ -392,13 +297,11 @@ where
     }
 
     Ok(SyncSourceLoad {
-        primary: SyncSourceBatch {
+        batch: SyncSourceBatch {
             networks: aggregate.finish(),
             notices: Vec::new(),
         },
-        fallback: Vec::new(),
         pending_promotions,
-        fallback_failure: None,
         observations,
     })
 }
@@ -723,7 +626,7 @@ mod tests {
                     cutoff,
                 })
                 .expect("temporary source");
-            assert_eq!(loaded.primary.networks, expected);
+            assert_eq!(loaded.batch.networks, expected);
         }
         assert_eq!(temporary.ips[&v4], 100);
         assert_eq!(temporary.ips[&v6], 101);
@@ -760,7 +663,7 @@ mod tests {
         );
         assert_eq!(
             loaded
-                .primary
+                .batch
                 .networks
                 .iter()
                 .map(ToString::to_string)
@@ -817,7 +720,7 @@ mod tests {
         );
         assert_eq!(
             loaded
-                .primary
+                .batch
                 .networks
                 .iter()
                 .map(ToString::to_string)
@@ -825,7 +728,7 @@ mod tests {
             ["192.0.2.0/24", "2001:db8::/64"]
         );
         assert_eq!(
-            loaded.primary.notices,
+            loaded.batch.notices,
             [kidobo_app::source::Notice::warning(
                 "ASN cache refresh failed; using stale prefixes for AS64512 (bgpq4: injected unavailable resolver)"
             )]
@@ -880,11 +783,6 @@ mod tests {
                     "config-safelist",
                     SourceRole::Safelist,
                     FailurePolicy::Required
-                ),
-                (
-                    "github-metadata",
-                    SourceRole::ExternalSafelist,
-                    FailurePolicy::BestEffort
                 ),
                 ("asn-bans", SourceRole::Candidate, FailurePolicy::Required),
             ]
@@ -970,7 +868,7 @@ mod tests {
 
         assert_eq!(
             loaded
-                .primary
+                .batch
                 .networks
                 .iter()
                 .map(ToString::to_string)
@@ -979,7 +877,7 @@ mod tests {
                 .map(|index| format!("198.51.100.{index}/32"))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(loaded.primary.notices.len(), 0);
+        assert_eq!(loaded.batch.notices.len(), 0);
         assert_eq!(loaded.pending_promotions.len(), 8);
         assert_eq!(
             loaded
@@ -1172,8 +1070,8 @@ mod tests {
             &kidobo_app::ports::NoCancellation,
         )
         .expect("cached production load");
-        assert_eq!(cached.primary.networks, loaded.primary.networks);
-        assert_eq!(cached.primary.notices.len(), 0);
+        assert_eq!(cached.batch.networks, loaded.batch.networks);
+        assert_eq!(cached.batch.notices.len(), 0);
         assert_eq!(
             cached.observations,
             [kidobo_app::source::SourceObservation {

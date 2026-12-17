@@ -288,7 +288,8 @@ fn flush_clears_all_source_data_but_keeps_history_lock_and_saved_bans() {
         let usage_inode = fs::metadata(&usage).expect("history").ino();
         let lock_file = fs::File::create(&lock).expect("original lock");
         let files = [
-            "remote/v2/github/current",
+            "remote/github-meta.raw.json",
+            "remote/v2/github-meta/current.json",
             "remote/v2/remote/old/staging/payload",
             "remote/old.iplist",
             "asn/as64512.iplist",
@@ -368,7 +369,7 @@ fn cache_only_flush_reports_independent_failures_and_finishes_other_cleanup() {
 #[test]
 fn sync_after_flush_requires_new_asn_prefixes_before_replacing_either_set() {
     let root = create_sync_root(
-        "[ipset]\nset_name='kidobo'\nenable_ipv6=true\n[safe]\ninclude_github_meta=false\n[asn]\nproviders=['bgpq4']\nbanned=[64512]\n",
+        "[ipset]\nset_name='kidobo'\nenable_ipv6=true\n[asn]\nproviders=['bgpq4']\nbanned=[64512]\n",
     );
     let bin = write_fake_sudo_script(&root);
     let resolver = write_fake_bgpq4_script(&root);
@@ -967,7 +968,6 @@ fn lookup_reports_every_matching_source_without_refreshing_caches() {
             "203.0.113.7\thttps://example.com/feed.txt\t203.0.113.0/25",
             "203.0.113.7\tinternal:blocklist\t203.0.113.7",
             "203.0.113.7\tsafelist:config\t203.0.113.0/26",
-            "203.0.113.7\tsafelist:github-meta\t203.0.113.0/27",
         ]
     );
 }
@@ -1146,7 +1146,6 @@ fn lookup_file_mode_counts_safelist_and_asn_matches() {
          set_name = 'kidobo'\n\
          [safe]\n\
          ips = ['192.0.2.0/24', '198.51.100.0/25']\n\
-         include_github_meta = false\n\
          [asn]\n\
          banned = [64512]\n",
         "",
@@ -1324,16 +1323,6 @@ fn lookup_succeeds_when_config_is_invalid() {
         r#"{"url":"https://example.com/feed.txt"}"#,
     )
     .expect("write remote metadata");
-    fs::write(
-        root.path().join("cache/remote/github-meta.raw.json"),
-        r#"{"api":["203.0.113.0/27"]}"#,
-    )
-    .expect("write GitHub cache");
-    fs::write(
-        root.path().join("cache/remote/github-meta.categories.json"),
-        r#"{"mode":"selected","categories":["api"]}"#,
-    )
-    .expect("write GitHub category cache");
     fs::create_dir_all(root.path().join("cache/asn")).expect("create ASN cache dir");
     fs::write(
         root.path().join("cache/asn/as64512.iplist"),
@@ -1394,9 +1383,7 @@ fn sync_reports_config_parse_error_before_lock_check() {
 
 #[test]
 fn sync_lock_held_fails_before_invoking_sudo() {
-    let root = create_sync_root(
-        "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[safe]\ninclude_github_meta=false\n",
-    );
+    let root = create_sync_root("[ipset]\nset_name='kidobo'\nenable_ipv6=false\n");
     let _held_lock = hold_lock(&root.path().join("cache/sync.lock"));
     let fake_sudo = write_fake_sudo_script(&root);
     let touched = root.path().join("sudo-touched");
@@ -1603,7 +1590,7 @@ fn sigint_cancels_idle_and_partial_unban_prompts_without_mutating() {
 #[test]
 fn sync_timer_reports_asn_provider_activity_and_cache_hits() {
     let root = create_sync_root(
-        "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[safe]\ninclude_github_meta=false\n[asn]\nproviders=['bgpq4']\nbanned=[64496]\n",
+        "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[asn]\nproviders=['bgpq4']\nbanned=[64496]\n",
     );
     let fake_bin = write_fake_sudo_script(&root);
     write_fake_bgpq4_script(&root);
@@ -1689,9 +1676,103 @@ fn sync_timer_reports_asn_provider_activity_and_cache_hits() {
 }
 
 #[test]
+fn retired_github_settings_never_fetch_or_exempt_and_warn_only_for_explicit_true() {
+    let endpoint = TcpListener::bind("127.0.0.1:0").expect("bind metadata sentinel");
+    endpoint
+        .set_nonblocking(true)
+        .expect("nonblocking sentinel");
+    let url = format!(
+        "http://{}/meta?token=private-token",
+        endpoint.local_addr().unwrap()
+    );
+    for (switch, warnings) in [
+        ("include_github_meta=true", 1),
+        ("include_github_meta=false", 0),
+        ("", 0),
+    ] {
+        let config = format!(
+            "[ipset]\nset_name='kidobo'\n[safe]\nips=['192.0.2.0/25']\n{switch}\n\
+             github_meta_url='{url}'\ngithub_meta_categories=['hooks']\n[remote]\ntimeout_secs=1\n"
+        );
+        let root = create_root(&config, "192.0.2.0/24\n2001:db8::/64\n");
+        let fake = write_fake_sudo_script(&root);
+        let restore = root.path().join("restore.log");
+        let cache = root.path().join("cache/remote");
+        let raw = br#"{"hooks":["192.0.2.128/26","2001:db8::/65"]}"#;
+        fs::write(cache.join("github-meta.raw.json"), raw).expect("old metadata");
+        fs::write(
+            cache.join("github-meta.categories.json"),
+            br#"{"mode":"selected","categories":["hooks"]}"#,
+        )
+        .expect("old categories");
+        fs::write(
+            cache.join("github-meta.meta.json"),
+            serde_json::json!({
+                "url": url, "sha256_raw": kidobo_adapters::hash::sha256_hex(raw)
+            })
+            .to_string(),
+        )
+        .expect("old metadata checksum");
+        fs::write(root.path().join("cache/sync.lock"), "").expect("preview lock");
+
+        for args in [&["sync", "--dry-run", "--allow-network"][..], &["sync"]] {
+            let output = kidobo_with_root_command(root.path(), args)
+                .env(
+                    "PATH",
+                    path_with_bin_prefix(fake.parent().expect("fake binary directory")),
+                )
+                .env("NO_PROXY", "127.0.0.1")
+                .env("no_proxy", "127.0.0.1")
+                .env("KIDOBO_TEST_RESTORE_LOG", &restore)
+                .output()
+                .expect("sync with legacy settings");
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            assert_eq!(
+                endpoint
+                    .accept()
+                    .expect_err("retired endpoint was contacted")
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            let rendered = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                rendered
+                    .matches("GitHub metadata safelisting has been removed")
+                    .count(),
+                warnings,
+                "{rendered}"
+            );
+            assert!(!rendered.contains("private-token"));
+            assert!(!rendered.contains("github-metadata"));
+        }
+        let kernel = read_to_string_with_limit(&restore, 65_536).expect("restore input");
+        let entries: Vec<_> = kernel
+            .lines()
+            .filter(|line| line.starts_with("add "))
+            .map(|line| line.split_whitespace().nth(2).unwrap())
+            .collect();
+        assert_eq!(entries, ["2001:db8::/64", "192.0.2.128/25"]);
+        assert_eq!(
+            read_to_string_with_limit(&root.path().join("config/config.toml"), 65_536).unwrap(),
+            config
+        );
+        assert_eq!(
+            read_to_string_with_limit(&cache.join("github-meta.raw.json"), 1024)
+                .unwrap()
+                .as_bytes(),
+            raw
+        );
+    }
+}
+
+#[test]
 fn sync_full_families_emit_supported_restore_entries() {
     let root = create_root(
-        "[ipset]\nset_name='kidobo'\nenable_ipv6=true\nmaxelem=2\n[safe]\ninclude_github_meta=false\n",
+        "[ipset]\nset_name='kidobo'\nenable_ipv6=true\nmaxelem=2\n",
         "0.0.0.0/1\n128.0.0.0/1\n::/1\n8000::/1\n",
     );
     let fake_sudo = write_fake_sudo_script(&root);
@@ -1779,7 +1860,7 @@ fn explicit_apply_reaches_the_fake_backend_even_when_stdout_is_closed() {
     ] {
         let root = create_root(
             &format!(
-                "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[safe]\ninclude_github_meta=false\n[asn]\nproviders=['bgpq4']\nbanned={banned}\n"
+                "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[asn]\nproviders=['bgpq4']\nbanned={banned}\n"
             ),
             blocklist,
         );
@@ -1831,10 +1912,7 @@ fn explicit_apply_preserves_sync_failure_and_sigint_with_closed_stdout() {
             "Live firewall update completed after SIGINT",
         ),
     ] {
-        let root = create_root(
-            "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[safe]\ninclude_github_meta=false\n",
-            "",
-        );
+        let root = create_root("[ipset]\nset_name='kidobo'\nenable_ipv6=false\n", "");
         let fake_sudo = write_fake_sudo_script(&root);
         let (reader, writer) = io::pipe().expect("stdout pipe");
         drop(reader);
@@ -1877,7 +1955,7 @@ fn sync_preserves_non_unicode_restore_paths() {
     use std::os::unix::ffi::OsStringExt;
 
     let root = create_root(
-        "[ipset]\nset_name='kidobo'\nenable_ipv6=true\n[safe]\ninclude_github_meta=false\n",
+        "[ipset]\nset_name='kidobo'\nenable_ipv6=true\n",
         "203.0.113.0/24\n2001:db8::/64\n",
     );
     let temporary = root.path().join(OsString::from_vec(b"tmp-\xff".to_vec()));
@@ -1927,7 +2005,7 @@ fn sync_preserves_non_unicode_restore_paths() {
 fn sigint_during_first_replacement_finishes_enforcement_and_preserves_failures() {
     for fail in [false, true] {
         let root = create_root(
-            "[ipset]\nset_name='kidobo'\nenable_ipv6=true\n[safe]\ninclude_github_meta=false\n",
+            "[ipset]\nset_name='kidobo'\nenable_ipv6=true\n",
             "203.0.113.0/24\n2001:db8::/64\n",
         );
         let fake_sudo = write_fake_sudo_script(&root);
@@ -1980,8 +2058,7 @@ fn sigint_during_first_replacement_finishes_enforcement_and_preserves_failures()
 
 #[test]
 fn independent_storage_roots_serialize_operations_on_one_firewall() {
-    let config =
-        "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[safe]\ninclude_github_meta=false\n";
+    let config = "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n";
     let first = create_sync_root(config);
     let second = create_sync_root(config);
     let namespace = TempDir::new().expect("fake firewall namespace");
@@ -2032,9 +2109,7 @@ fn independent_storage_roots_serialize_operations_on_one_firewall() {
 
 #[test]
 fn sync_sigint_exits_with_130() {
-    let root = create_sync_root(
-        "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[safe]\ninclude_github_meta=false\n",
-    );
+    let root = create_sync_root("[ipset]\nset_name='kidobo'\nenable_ipv6=false\n");
     let fake_sudo = write_fake_sudo_script(&root);
     let touched = root.path().join("sudo-touched");
     let sleep_marker = root.path().join("sudo-sleep-once.marker");
@@ -2131,9 +2206,7 @@ fn sync_remote_worker_warning_does_not_deadlock() {
          enable_ipv6=false\n\
          [remote]\n\
          urls=[\"http://fixture'USER_MARKER:fixture'PASSWORD_MARKER@{address}/feed.csv?fixture'QUERY_MARKER#fixture'FRAGMENT_MARKER\"]\n\
-         timeout_secs=5\n\
-         [safe]\n\
-         include_github_meta=false\n"
+         timeout_secs=5\n"
     ));
     let fake_sudo = write_fake_sudo_script(&root);
 
@@ -2218,10 +2291,7 @@ fn sync_remote_worker_warning_does_not_deadlock() {
 #[test]
 fn sync_preserves_operator_entries_for_subsequent_exact_unban() {
     let original = "# header  \r\n192.0.2.4\r\n\r\n192.0.2.5\n# comments stay here\n192.0.2.4\n2001:db8::4\n2001:db8::5";
-    let root = create_root(
-        "[ipset]\nset_name='kidobo'\n[safe]\ninclude_github_meta=false\n",
-        original,
-    );
+    let root = create_root("[ipset]\nset_name='kidobo'\n", original);
     let fake_sudo = write_fake_sudo_script(&root);
     let blocklist = root.path().join("data/blocklist.txt");
     let sidecar = root.path().join("cache/blocklist-normalize.fast-state");
@@ -2274,10 +2344,7 @@ fn sync_preserves_operator_entries_for_subsequent_exact_unban() {
 fn blank_heavy_blocklist_stays_within_memory_budget_during_preview_and_edit() {
     let entry = "192.0.2.4\n";
     let original = format!("{}{entry}", "\n".repeat(4 * 1024 * 1024));
-    let root = create_root(
-        "[ipset]\nset_name='kidobo'\n[safe]\ninclude_github_meta=false\n",
-        &original,
-    );
+    let root = create_root("[ipset]\nset_name='kidobo'\n", &original);
     fs::write(root.path().join("cache/sync.lock"), "").expect("existing preview lock");
     for args in [
         &["sync", "--dry-run"][..],
@@ -2308,10 +2375,7 @@ fn blank_heavy_blocklist_stays_within_memory_budget_during_preview_and_edit() {
 #[test]
 fn sync_rejects_invalid_local_blocklist_without_rewriting_file() {
     let original = "# header comment\n203.0.113.7 trailing-junk\n";
-    let root = create_root(
-        "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[safe]\ninclude_github_meta=false\n",
-        original,
-    );
+    let root = create_root("[ipset]\nset_name='kidobo'\nenable_ipv6=false\n", original);
     let fake_sudo = write_fake_sudo_script(&root);
     let blocklist = root.path().join("data/blocklist.txt");
 
@@ -2342,7 +2406,7 @@ fn sync_rejects_invalid_local_blocklist_without_rewriting_file() {
 #[test]
 fn sync_oversized_blocklist_fails_with_read_error() {
     let root = create_root(
-        "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n[safe]\ninclude_github_meta=false\n",
+        "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n",
         &"1".repeat(BLOCKLIST_READ_LIMIT + 1),
     );
     let fake_sudo = write_fake_sudo_script(&root);
@@ -2369,7 +2433,7 @@ fn sync_oversized_blocklist_fails_with_read_error() {
 #[cfg(unix)]
 #[test]
 fn sync_unreadable_blocklist_stops_before_enforcement() {
-    let root = create_sync_root("[ipset]\nset_name='kidobo'\n[safe]\ninclude_github_meta=false\n");
+    let root = create_sync_root("[ipset]\nset_name='kidobo'\n");
     let blocklist = root.path().join("data/blocklist.txt");
     fs::remove_file(&blocklist).expect("remove blocklist");
     std::os::unix::fs::symlink("blocklist.txt", &blocklist).expect("blocklist loop");
@@ -3456,10 +3520,7 @@ fn unban_file_mode_invalid_target_fails_without_writes() {
 
 #[test]
 fn temporary_ban_accepts_direct_ipv4_and_ipv6_with_trimmed_duration() {
-    let root = create_root(
-        "[ipset]\nset_name='kidobo'\n[safe]\ninclude_github_meta=false\n",
-        "",
-    );
+    let root = create_root("[ipset]\nset_name='kidobo'\n", "");
     let temporary_file = temporary_bans_path(root.path());
 
     for (target, duration, expected) in [
@@ -3547,7 +3608,7 @@ fn temporary_file_ban_uses_one_deadline_and_invalid_batch_writes_nothing() {
 fn temporary_asn_ban_uses_stale_cache_without_downgrading_permanent_asn() {
     let local_blocklist = "# keep\n203.0.113.0/24\n2001:db8::/48";
     let root = create_root(
-        "[ipset]\nset_name='kidobo'\n[safe]\ninclude_github_meta=false\n[asn]\nproviders=['bgpq4']\nbanned=[64496]\ncache_stale_after_secs=1\n",
+        "[ipset]\nset_name='kidobo'\n[asn]\nproviders=['bgpq4']\nbanned=[64496]\ncache_stale_after_secs=1\n",
         local_blocklist,
     );
     let fake_bgpq4 = write_fake_bgpq4_script(&root);
@@ -3818,10 +3879,7 @@ fn temporary_state_doctor_reports_bad_and_oversized_data_without_rewriting_it() 
 
 #[test]
 fn temporary_lookup_uses_active_entries_and_cached_asn_prefixes_only() {
-    let root = create_root(
-        "[ipset]\nset_name='kidobo'\n[safe]\ninclude_github_meta=false\n[asn]\nbanned=[]\n",
-        "",
-    );
+    let root = create_root("[ipset]\nset_name='kidobo'\n[asn]\nbanned=[]\n", "");
     let temporary_file = temporary_bans_path(root.path());
     fs::write(
         &temporary_file,
@@ -3874,7 +3932,7 @@ fn temporary_lookup_uses_active_entries_and_cached_asn_prefixes_only() {
 #[test]
 fn temporary_timeout_warns_when_recording_and_syncing_active_bans() {
     let root = create_root(
-        "[ipset]\nset_name='kidobo'\nenable_ipv6=false\ntimeout=30\n[safe]\ninclude_github_meta=false\n",
+        "[ipset]\nset_name='kidobo'\nenable_ipv6=false\ntimeout=30\n",
         "",
     );
     let ban = run_kidobo_with_root(root.path(), &["ban", "203.0.113.7", "--for", "1d"]);
@@ -3897,7 +3955,7 @@ fn temporary_timeout_warns_when_recording_and_syncing_active_bans() {
 fn temporary_ban_is_restored_until_expiry_then_pruned_after_sync() {
     let permanent = "2002:cb00:7107:1::/64";
     let root = create_root(
-        "[ipset]\nset_name='kidobo'\nenable_ipv6=true\nmaxelem=2\n[firewall]\nenable_6to4=true\n[safe]\ninclude_github_meta=false\n",
+        "[ipset]\nset_name='kidobo'\nenable_ipv6=true\nmaxelem=2\n[firewall]\nenable_6to4=true\n",
         permanent,
     );
     let target = "203.0.113.7/32";

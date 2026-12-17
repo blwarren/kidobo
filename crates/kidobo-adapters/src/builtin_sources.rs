@@ -8,17 +8,15 @@ pub(crate) enum BuiltinSource {
     Temporary,
     Remote,
     Safelist,
-    Github,
     Asn,
 }
 
 impl BuiltinSource {
-    pub(crate) const ORDERED: [Self; 6] = [
+    pub(crate) const ORDERED: [Self; 5] = [
         Self::Local,
         Self::Temporary,
         Self::Remote,
         Self::Safelist,
-        Self::Github,
         Self::Asn,
     ];
 
@@ -43,11 +41,6 @@ impl BuiltinSource {
                 id: "config-safelist",
                 role: SourceRole::Safelist,
                 failure_policy: FailurePolicy::Required,
-            },
-            Self::Github => SyncSourceDescriptor {
-                id: "github-metadata",
-                role: SourceRole::ExternalSafelist,
-                failure_policy: FailurePolicy::BestEffort,
             },
             Self::Asn => SyncSourceDescriptor {
                 id: "asn-bans",

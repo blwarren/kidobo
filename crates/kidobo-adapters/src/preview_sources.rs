@@ -16,7 +16,6 @@ use kidobo_core::url_redaction::redact_http_url;
 use crate::asn::{Providers, ResolutionMode, Session};
 use crate::blocklist_file::load_blocklist_networks;
 use crate::builtin_sources::BuiltinSource;
-use crate::github_meta::read_github_meta_for_preview;
 use crate::http_cache::{ReadOnlyIplist, ReadOnlyIplistError, read_iplist_for_preview};
 use crate::http_client::{CancellableHttpClient, HttpClient, ReqwestHttpClient};
 use crate::sync_sources::{MAX_REMOTE_FETCH_WORKERS, RemoteAggregate, remote_aggregate_limit};
@@ -44,7 +43,6 @@ impl PreviewSourceProvider for Provider {
                 notices: Vec::new(),
             })),
             BuiltinSource::Remote => remote(context, &self.user_agent),
-            BuiltinSource::Github => github(context, &self.user_agent),
             BuiltinSource::Asn => asns(context, &self.user_agent),
         }
     }
@@ -154,11 +152,10 @@ fn remote(
         }
     }
     Ok(PreviewSourceLoad {
-        primary: SyncSourceBatch {
+        batch: SyncSourceBatch {
             networks: aggregate.finish(),
             notices,
         },
-        fallback: Vec::new(),
         observations,
     })
 }
@@ -232,49 +229,6 @@ where
     Ok(results.into_iter().flatten().collect())
 }
 
-fn github(
-    context: &PreviewSourceContext<'_>,
-    user_agent: &str,
-) -> Result<PreviewSourceLoad, AppError> {
-    let source_id = BuiltinSource::Github.descriptor().id;
-    if !context.sync.config.safe.include_github_meta {
-        return Ok(disabled(source_id));
-    }
-    let client = client(context, user_agent);
-    let cancellable = client.as_ref().map(|inner| CancellableHttpClient {
-        inner,
-        cancellation: context.sync.cancellation,
-    });
-    let loaded = read_github_meta_for_preview(
-        cancellable
-            .as_ref()
-            .map(|client| -> &dyn HttpClient { client }),
-        &context.sync.paths.remote_cache_dir,
-        &context.sync.config.safe.github_meta_url,
-        &context.sync.config.safe.github_meta_category_mode(),
-        context.sync.env,
-    );
-    context.sync.cancellation.check()?;
-    Ok(PreviewSourceLoad {
-        primary: SyncSourceBatch {
-            networks: loaded.primary.networks,
-            notices: loaded.notices,
-        },
-        fallback: loaded
-            .fallback
-            .into_iter()
-            .map(|networks| SyncSourceBatch {
-                networks,
-                notices: Vec::new(),
-            })
-            .collect(),
-        observations: vec![SourceObservation {
-            label: source_id.to_string(),
-            provenance: loaded.primary.provenance,
-        }],
-    })
-}
-
 fn asns(
     context: &PreviewSourceContext<'_>,
     user_agent: &str,
@@ -318,11 +272,10 @@ fn asns(
     notices.extend(snapshot_warning);
     context.sync.cancellation.check()?;
     Ok(PreviewSourceLoad {
-        primary: SyncSourceBatch {
+        batch: SyncSourceBatch {
             networks: networks.into_iter().collect(),
             notices,
         },
-        fallback: Vec::new(),
         observations,
     })
 }
@@ -530,7 +483,7 @@ mod tests {
         ))
         .expect("read-only local plan");
         assert_eq!(
-            load.primary
+            load.batch
                 .networks
                 .iter()
                 .map(ToString::to_string)
@@ -561,7 +514,7 @@ mod tests {
             "test",
         )
         .expect("offline remote data");
-        assert_eq!(load.primary.networks.len(), 1);
+        assert_eq!(load.batch.networks.len(), 1);
         assert_eq!(
             load.observations
                 .iter()

@@ -166,7 +166,7 @@ printf '%s\n' '-P INPUT ACCEPT' '-N kidobo-input' '-A INPUT -j kidobo-input' '-A
 
 fn config(enable_ipv6: bool) -> String {
     format!(
-        "[ipset]\nset_name = 'kidobo'\nenable_ipv6 = {enable_ipv6}\n[safe]\ninclude_github_meta = false\n[remote]\nurls = ['https://feed-one.example/list', 'https://feed-two.example/list']\n[asn]\nbanned = [64512, 64513]\n"
+        "[ipset]\nset_name = 'kidobo'\nenable_ipv6 = {enable_ipv6}\n[safe]\n[remote]\nurls = ['https://feed-one.example/list', 'https://feed-two.example/list']\n[asn]\nbanned = [64512, 64513]\n"
     )
 }
 
@@ -296,17 +296,36 @@ fn inspection_requires_verifiable_migration_state_on_both_backends() {
 #[test]
 fn skipped_offline_caches_are_reported_once_without_changing_verdict_or_tsv() {
     let fixture = Fixture::new(
-        Some("[ipset]\nset_name='kidobo'\n[asn]\nbanned=[64512]\n"),
+        Some(
+            "[ipset]\nset_name='kidobo'\n[safe]\ninclude_github_meta=true\ngithub_meta_categories=['api']\n[asn]\nbanned=[64512]\n",
+        ),
         Some("203.0.113.7\n"),
         Some("version=1\n[[asns]]\nasn=64513\nexpires_at=4102444800\n"),
     );
+    let cache = fixture.root.join("cache/remote");
+    fs::create_dir_all(&cache).expect("old cache");
+    fs::write(
+        cache.join("github-meta.raw.json"),
+        r#"{"api":["203.0.113.0/24"]}"#,
+    )
+    .expect("old safelist");
+    fs::write(
+        cache.join("github-meta.categories.json"),
+        r#"{"mode":"selected","categories":["api"]}"#,
+    )
+    .expect("old categories");
     let json = fixture.run(&["check", IPSET_MEMBERSHIP, "--format", "json"], &[]);
     assert!(json.status.success(), "{json:?}");
     let report = json_output(&json);
     assert_eq!(report["verdict"], "blocked");
-    assert_eq!(report["offline_matches"][0]["entry"], IPSET_MEMBERSHIP);
+    assert_eq!(
+        report["offline_matches"],
+        serde_json::json!([
+            {"source": "internal:blocklist", "entry": IPSET_MEMBERSHIP}
+        ])
+    );
     let notices = report["offline_notices"].as_array().expect("notices");
-    assert_eq!(notices.len(), 3, "{report}");
+    assert_eq!(notices.len(), 2, "{report}");
     let human = fixture.run(&["check", IPSET_MEMBERSHIP], &[]);
     let tsv = fixture.run(&["lookup", IPSET_MEMBERSHIP, "--format", "tsv"], &[]);
     assert!(human.status.success() && tsv.status.success());
@@ -314,7 +333,7 @@ fn skipped_offline_caches_are_reported_once_without_changing_verdict_or_tsv() {
         tsv.stdout,
         b"203.0.113.7\tinternal:blocklist\t203.0.113.7\n"
     );
-    for source in ["AS64512", "AS64513", "GitHub meta"] {
+    for source in ["AS64512", "AS64513"] {
         assert!(
             notices
                 .iter()
@@ -584,9 +603,7 @@ fn status_json_separates_kernel_header_counts_from_configured_feed_count() {
 fn six_to_four_sources_are_independent_by_default() {
     let target = "2002:b280:d04d::1";
     let fixture = Fixture::new(
-        Some(
-            "[ipset]\nset_name='kidobo'\n[safe]\ninclude_github_meta=false\nips=['178.128.208.77']\n",
-        ),
+        Some("[ipset]\nset_name='kidobo'\n[safe]\nips=['178.128.208.77']\n"),
         Some("178.128.208.77\n2002::/16\n"),
         None,
     );
@@ -632,7 +649,7 @@ fn six_to_four_lookup_and_check_preserve_original_sources_and_live_verdict() {
     let target = "2002:b280:d04d::b280:d04d";
     let fixture = Fixture::new(
         Some(
-            "[ipset]\nset_name = 'kidobo'\n[firewall]\nenable_6to4 = true\n[safe]\ninclude_github_meta = false\nips = ['178.128.208.77']\n",
+            "[ipset]\nset_name = 'kidobo'\n[firewall]\nenable_6to4 = true\n[safe]\nips = ['178.128.208.77']\n",
         ),
         Some("178.128.208.77\n178.128.208.78\n2002:b280:d04d::/48\n"),
         None,

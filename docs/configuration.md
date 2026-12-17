@@ -13,7 +13,6 @@ set_name = "kidobo"
 
 [safe]
 ips = []
-include_github_meta = true
 
 [remote]
 urls = []
@@ -85,11 +84,8 @@ To inspect or edit `remote.urls` and `safe.ips` from the CLI, see
 | Key | Default | Accepted value |
 | --- | --- | --- |
 | `safe.ips` | `[]` | Array of individual IPv4/IPv6 addresses or CIDRs to subtract from the effective blocklist. |
-| `safe.include_github_meta` | `true` | Boolean controlling the GitHub metadata safelist. |
-| `safe.github_meta_url` | `https://api.github.com/meta` | HTTP or HTTPS URL with a host. |
-| `safe.github_meta_categories` | Omitted | Omitted: `api`, `git`, `hooks`, and `packages`; `[]`: all categories; nonempty array: only the named categories. |
 | `remote.urls` | `[]` | Array of HTTP or HTTPS blocklist URLs with hosts. |
-| `remote.timeout_secs` | `30` | Integer seconds from `1` through `3600` for each remote feed, GitHub metadata or RIPE request, including redirects. |
+| `remote.timeout_secs` | `30` | Integer seconds from `1` through `3600` for each remote feed or RIPE request, including redirects. |
 | `remote.cache_stale_after_secs` | No active default | Legacy integer from `1` through `604800`, accepted and validated for existing configurations but no longer used to decide refresh behavior. |
 | `asn.banned` | `[]` | Array of integer ASN values from `1` through `4294967295`; duplicates are removed. |
 | `asn.providers` | `["ripe", "bgpq4"]` | Ordered array of one or both lowercase provider names. Empty lists, duplicates and unknown names are errors. |
@@ -99,17 +95,6 @@ Set `providers = ["bgpq4"]` under `[asn]` to use only IRR registrations, or
 `providers = ["ripe"]` to use only RIS observations. Change the priority with
 `providers = ["bgpq4", "ripe"]`. A change takes effect on the next online
 resolution. See [ASN resolution](operations.md#asn-resolution) for refresh and fallback.
-
-`safe.ips` is the operator-controlled exemption list. GitHub metadata is an
-additional safelist source when enabled; its selected categories must be
-present in the response. Kidobo bounds the admitted GitHub networks by entry
-count, prefix width, and family coverage, and rejects a batch that would erase
-a nonempty enabled-family baseline. See [Operations](operations.md) for cache
-fallback behavior.
-
-The GitHub metadata safelist accepts at most 4,096 distinct entries. It
-rejects IPv4 prefixes broader than `/8`, IPv6 prefixes broader than `/16`, and
-collapsed coverage above one-sixteenth of either family's address space.
 
 The local blocklist lives at `/var/lib/kidobo/blocklist.txt` by default. This
 UTF-8 file is limited to 16 MiB and stores one permanent IP or CIDR per line. Blank lines
@@ -133,6 +118,22 @@ fields, unsupported versions, invalid records, and duplicate canonical
 identities are errors. A missing file is an empty source. `unban` updates both
 permanent and temporary sources for the requested target type.
 
+### Legacy GitHub settings
+
+Kidobo accepts and validates these settings for compatibility and ignores them
+when building the effective blocklist.
+
+| Key | Accepted value |
+| --- | --- |
+| `safe.include_github_meta` | Boolean. An explicit `true` emits one warning per sync or preview. |
+| `safe.github_meta_url` | HTTP or HTTPS URL with a host. |
+| `safe.github_meta_categories` | Array of strings with no blank elements. An empty array is valid. |
+
+`kidobo config show` marks explicitly configured legacy settings as inactive
+and redacts URL credentials, query values, and fragment text. The settings stay
+in the file until you remove them. See [safelist exemptions](operations.md#safelist-exemptions)
+for access that relied on the old safelist.
+
 ## Private configuration and caches
 
 New configuration files and configuration writes use Unix mode `0600`,
@@ -142,8 +143,8 @@ operations protect a previously shared config; unchanged edits do not run a
 configuration write.
 
 `init` and normal `sync` set the remote cache directory to `0700` before online
-source loading. This protects URL credentials in legacy and current remote-feed
-and GitHub metadata caches. Offline cache inspection requires the owning
+source loading. This protects URL credentials in the remote cache directory,
+including legacy cache files. Offline cache inspection requires the owning
 account or suitable privilege. Read-only commands never repair permissions.
 Permission failures stop initialization or synchronization rather than
 continuing with unprotected storage.

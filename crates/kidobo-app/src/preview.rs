@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use kidobo_core::network::CanonicalCidr;
-use kidobo_core::sync::{BlocklistPolicy, EffectiveBlocklists};
+use kidobo_core::sync::EffectiveBlocklists;
 
 use crate::AppError;
 use crate::paths::{ConfigRequirement, PathResolutionInput};
@@ -13,29 +13,25 @@ use crate::source::{
     Notice, SourceObservation, SourceRole, SyncSourceBatch, SyncSourceContext, SyncSourceDescriptor,
 };
 use crate::sync::{
-    EnforcementPlan, SourceSummary, SyncEntryCounts, compute_operator_baseline,
-    select_external_safelist, validate_capacity,
+    EnforcementPlan, SourceSummary, SyncEntryCounts, legacy_safelist_notice, validate_capacity,
 };
 use crate::temporary_bans::{Clock, TemporaryBanReader, kernel_timeout_notice};
 
 /// Literal source data accepted by preview; no persistence or promotion handles are present.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreviewSourceLoad {
-    /// Preferred validated source batch.
-    pub primary: SyncSourceBatch,
-    /// Compatible cache batches for external-safelist admission, in preference order.
-    pub fallback: Vec<SyncSourceBatch>,
+    /// Networks and notices selected by the provider.
+    pub batch: SyncSourceBatch,
     /// Typed provenance for each configured feed, ASN, or local source.
     pub observations: Vec<SourceObservation>,
 }
 
 impl PreviewSourceLoad {
     #[must_use]
-    /// Wraps one batch without an admission fallback or explicit per-source observations.
-    pub fn ready(primary: SyncSourceBatch) -> Self {
+    /// Wraps one batch without explicit per-source observations.
+    pub fn ready(batch: SyncSourceBatch) -> Self {
         Self {
-            primary,
-            fallback: Vec::new(),
+            batch,
             observations: Vec::new(),
         }
     }
@@ -146,9 +142,9 @@ pub struct PreviewOutcome {
     pub entries: SyncEntryCounts,
     /// Whether IPv6 was enabled in the configuration read under the shared lock.
     pub enable_ipv6: bool,
-    /// Source load and admission summaries in registry order.
+    /// Source load summaries in registry order.
     pub sources: Vec<SourceSummary>,
-    /// Degradation, admission, and kernel-timeout warnings.
+    /// Source, configuration, and kernel-timeout notices.
     pub notices: Vec<Notice>,
     /// Whether this preview permitted fresh non-persisting reads.
     pub allow_network: bool,
@@ -157,16 +153,8 @@ pub struct PreviewOutcome {
 struct LoadedSources {
     candidates: Vec<CanonicalCidr>,
     safelist: Vec<CanonicalCidr>,
-    external_safelists: Vec<ExternalSafelist>,
     summaries: Vec<SourceSummary>,
     notices: Vec<Notice>,
-}
-
-struct ExternalSafelist {
-    provider: &'static str,
-    primary: SyncSourceBatch,
-    fallback: Vec<SyncSourceBatch>,
-    summary_index: usize,
 }
 
 /// Builds a safe source plan without preparing artifacts, persisting data, or enforcing rules.
@@ -212,22 +200,17 @@ pub(crate) fn compute(
     let LoadedSources {
         candidates,
         safelist,
-        external_safelists,
-        mut summaries,
+        summaries,
         mut notices,
     } = load_sources(dependencies.sources, &context)?;
+    if let Some(notice) = legacy_safelist_notice(&config) {
+        notices.push(notice);
+    }
     if config.ipset.timeout != 0 && temporary_bans.has_active(cutoff) {
         notices.push(kernel_timeout_notice());
     }
     dependencies.cancellation.check()?;
-    let baseline = compute_operator_baseline(candidates, safelist, config.ipv6_policy());
-    let effective = admit_external_safelists(
-        baseline,
-        external_safelists,
-        &mut summaries,
-        &mut notices,
-        dependencies.cancellation,
-    )?;
+    let effective = EffectiveBlocklists::from_networks(candidates, safelist, config.ipv6_policy());
     let plan = EnforcementPlan::from_config(&config);
     let entries = validate_capacity(&effective, &plan)?;
     dependencies.cancellation.check()?;
@@ -250,7 +233,6 @@ fn load_sources(
     let mut loaded = LoadedSources {
         candidates: Vec::new(),
         safelist: Vec::new(),
-        external_safelists: Vec::new(),
         summaries: Vec::new(),
         notices: Vec::new(),
     };
@@ -258,30 +240,17 @@ fn load_sources(
         context.sync.cancellation.check()?;
         let descriptor = provider.descriptor();
         match provider.load(context) {
-            Ok(batch) => {
-                let PreviewSourceLoad {
-                    mut primary,
-                    fallback,
-                    observations,
-                } = batch;
-                let summary_index = loaded.summaries.len();
-                loaded.summaries.push(SourceSummary::from_batch(
-                    descriptor,
-                    &primary,
-                    observations,
-                ));
-                loaded.notices.append(&mut primary.notices);
+            Ok(PreviewSourceLoad {
+                mut batch,
+                observations,
+            }) => {
+                loaded
+                    .summaries
+                    .push(SourceSummary::from_batch(descriptor, &batch, observations));
+                loaded.notices.append(&mut batch.notices);
                 match descriptor.role {
-                    SourceRole::Candidate => primary.append_to(&mut loaded.candidates),
-                    SourceRole::Safelist => primary.append_to(&mut loaded.safelist),
-                    SourceRole::ExternalSafelist => {
-                        loaded.external_safelists.push(ExternalSafelist {
-                            provider: descriptor.id,
-                            primary,
-                            fallback,
-                            summary_index,
-                        });
-                    }
+                    SourceRole::Candidate => batch.append_to(&mut loaded.candidates),
+                    SourceRole::Safelist => batch.append_to(&mut loaded.safelist),
                 }
             }
             Err(error) => {
@@ -292,31 +261,6 @@ fn load_sources(
         }
     }
     Ok(loaded)
-}
-
-fn admit_external_safelists(
-    mut effective: BlocklistPolicy,
-    external_safelists: Vec<ExternalSafelist>,
-    summaries: &mut [SourceSummary],
-    notices: &mut Vec<Notice>,
-    cancellation: &dyn Cancellation,
-) -> Result<EffectiveBlocklists, AppError> {
-    for external in external_safelists {
-        cancellation.check()?;
-        let selection = select_external_safelist(
-            &mut effective,
-            &external.primary.networks,
-            &external.fallback,
-        );
-        selection.report(
-            external.provider,
-            summaries.get_mut(external.summary_index),
-            |notice| {
-                notices.push(notice.clone());
-            },
-        );
-    }
-    Ok(effective.into_effective())
 }
 
 #[cfg(test)]
@@ -506,8 +450,7 @@ mod tests {
     struct Source {
         descriptor: SyncSourceDescriptor,
         events: Events,
-        primary: Vec<CanonicalCidr>,
-        fallback: Vec<Vec<CanonicalCidr>>,
+        networks: Vec<CanonicalCidr>,
         failure: Failure,
         expected_network: bool,
         temporary: bool,
@@ -566,7 +509,7 @@ mod tests {
             let networks = if self.temporary {
                 context.sync.temporary_bans.active_ips(context.sync.cutoff)
             } else {
-                self.primary.clone()
+                self.networks.clone()
             };
             if let Some(clock) = &self.advance_clock {
                 clock.now.store(1000, Ordering::SeqCst);
@@ -575,18 +518,10 @@ mod tests {
                 cancelled.store(true, Ordering::SeqCst);
             }
             Ok(PreviewSourceLoad {
-                primary: SyncSourceBatch {
+                batch: SyncSourceBatch {
                     networks,
                     notices: vec![Notice::info(format!("loaded {}", self.descriptor.id))],
                 },
-                fallback: self
-                    .fallback
-                    .iter()
-                    .map(|networks| SyncSourceBatch {
-                        networks: networks.clone(),
-                        notices: vec![Notice::info("selected compatible fallback")],
-                    })
-                    .collect(),
                 observations: vec![SourceObservation {
                     label: self.descriptor.id.to_string(),
                     provenance: SourceProvenance::Network,
@@ -609,8 +544,7 @@ mod tests {
                 failure_policy: policy,
             },
             events: Arc::clone(&fixture.events),
-            primary: networks.iter().map(|input| cidr(input)).collect(),
-            fallback: Vec::new(),
+            networks: networks.iter().map(|input| cidr(input)).collect(),
             failure: Failure::None,
             expected_network: false,
             temporary: false,
@@ -710,105 +644,6 @@ mod tests {
                     .map(String::as_str),
                 Some("unlock")
             );
-        }
-    }
-
-    #[test]
-    fn external_safelist_uses_the_shared_primary_fallback_and_unavailable_choices() {
-        let rejection = Notice::warning(
-            "externally controlled safelist `external` was rejected because it would empty an enabled address family or erase all independently sourced IPv6 bans",
-        );
-        for (primary, fallback, expected, provenance, notices) in [
-            (
-                vec!["192.0.2.0/25"],
-                vec![],
-                "192.0.2.128/25",
-                SourceProvenance::Network,
-                vec![],
-            ),
-            (
-                vec!["192.0.2.0/24"],
-                vec![
-                    vec!["192.0.2.0/24"],
-                    vec!["192.0.2.0/25"],
-                    vec!["192.0.2.128/25"],
-                ],
-                "192.0.2.128/25",
-                SourceProvenance::FallbackCache,
-                vec![
-                    rejection.clone(),
-                    Notice::info("selected compatible fallback"),
-                ],
-            ),
-            (
-                vec!["192.0.2.0/24"],
-                vec![vec!["192.0.2.0/24"]],
-                "192.0.2.0/24",
-                SourceProvenance::Unavailable,
-                vec![
-                    rejection,
-                    Notice::warning(
-                        "externally controlled safelist `external` has no admissible fallback; using only operator-controlled safelist entries",
-                    ),
-                ],
-            ),
-        ] {
-            let fixture = Fixture::new(config(false, 10));
-            let mut registry = PreviewSourceRegistry::new();
-            registry
-                .register(source(
-                    &fixture,
-                    "local",
-                    SourceRole::Candidate,
-                    FailurePolicy::Required,
-                    &["192.0.2.0/24"],
-                ))
-                .expect("local");
-            let mut external = source(
-                &fixture,
-                "external",
-                SourceRole::ExternalSafelist,
-                FailurePolicy::BestEffort,
-                &primary,
-            );
-            external.fallback = fallback
-                .iter()
-                .map(|networks| networks.iter().map(|network| cidr(network)).collect())
-                .collect();
-            registry.register(external).expect("external");
-            let (outcome, effective) = fixture.execute(&registry, false).expect("preview");
-            let (ipv4, ipv6) = crate::sync::enforcement_entries(effective);
-            assert_eq!(
-                (ipv4.len(), ipv6.len()),
-                (
-                    outcome.entries.ipv4_kernel_entries,
-                    outcome.entries.ipv6_kernel_entries
-                )
-            );
-            assert_eq!(ipv4, [cidr(expected)]);
-            let observation = outcome
-                .sources
-                .iter()
-                .find(|source| source.id == "external")
-                .expect("external summary");
-            assert_eq!(
-                observation
-                    .observations
-                    .first()
-                    .expect("provenance")
-                    .provenance,
-                provenance
-            );
-            assert_eq!(
-                observation.loaded,
-                provenance != SourceProvenance::Unavailable
-            );
-            let mut expected_notices = vec![
-                Notice::info("loaded local"),
-                Notice::info("loaded external"),
-            ];
-            expected_notices.extend(notices);
-            assert_eq!(outcome.notices, expected_notices);
         }
     }
 

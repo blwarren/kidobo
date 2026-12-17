@@ -10,7 +10,7 @@ mod terminal;
 
 use terminal::{Fixture, OutputDestination};
 
-const CONFIG: &str = "[ipset]\nset_name = 'kidobo'\n[safe]\ninclude_github_meta = false\n";
+const CONFIG: &str = "[ipset]\nset_name = 'kidobo'\n";
 const APPLY_PROMPT: &str = "Apply to the firewall now? [y/N]: ";
 const FLUSH_PROMPT: &str = "Remove the managed firewall state and all source caches? [y/N]: ";
 

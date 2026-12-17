@@ -27,9 +27,6 @@ chain_action = "DROP"
 
 [safe]
 ips = []
-include_github_meta = true
-github_meta_url = "https://api.github.com/meta"
-# github_meta_categories = ["api", "git", "hooks", "packages"]
 
 [remote]
 timeout_secs = 30

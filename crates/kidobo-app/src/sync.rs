@@ -2,9 +2,9 @@
 
 pub use kidobo_core::AddressFamily;
 pub use kidobo_core::config::FirewallBackend;
-use kidobo_core::config::{Config, FirewallAction, Ipv6Policy};
+use kidobo_core::config::{Config, FirewallAction};
 use kidobo_core::network::{CanonicalCidr, Ipv4Cidr, Ipv6Cidr};
-use kidobo_core::sync::{BlocklistPolicy, EffectiveBlocklists};
+use kidobo_core::sync::EffectiveBlocklists;
 
 use crate::AppError;
 use crate::paths::{ConfigRequirement, PathResolutionInput};
@@ -361,18 +361,8 @@ pub struct SyncDependencies<'a> {
 struct LoadedSources {
     candidates: Vec<CanonicalCidr>,
     safelist: Vec<CanonicalCidr>,
-    external_safelists: Vec<LoadedExternalSafelist>,
     pending_promotions: Vec<PendingPromotion>,
     summaries: Vec<SourceSummary>,
-}
-
-struct LoadedExternalSafelist {
-    provider: &'static str,
-    primary: SyncSourceBatch,
-    fallback: Vec<SyncSourceBatch>,
-    pending_promotions: Vec<Box<dyn PendingCachePromotion>>,
-    summary_index: usize,
-    fallback_failure: Option<AppError>,
 }
 
 struct PendingPromotion {
@@ -412,6 +402,9 @@ pub fn execute(
 
     // A source-editing command may have published a new configuration before lock acquisition.
     let config = dependencies.configs.load(&paths.config_file)?;
+    if let Some(notice) = legacy_safelist_notice(&config) {
+        dependencies.observer.notice(&notice);
+    }
     dependencies.cancellation.check()?;
     dependencies
         .storage
@@ -443,22 +436,14 @@ pub fn execute(
     let LoadedSources {
         candidates,
         safelist,
-        external_safelists,
-        mut pending_promotions,
-        mut summaries,
+        pending_promotions,
+        summaries,
     } = load_sources(dependencies.sources, &source_context, dependencies.observer)?;
     complete_stage(dependencies.observer, SyncStage::LoadSources);
     dependencies.cancellation.check()?;
 
     start_stage(dependencies.observer, SyncStage::ComputeBlocklists);
-    let baseline = compute_operator_baseline(candidates, safelist, config.ipv6_policy());
-    let effective = admit_external_safelists(
-        baseline,
-        external_safelists,
-        &mut pending_promotions,
-        &mut summaries,
-        dependencies.observer,
-    )?;
+    let effective = EffectiveBlocklists::from_networks(candidates, safelist, config.ipv6_policy());
     complete_stage(dependencies.observer, SyncStage::ComputeBlocklists);
 
     let counts = validate_capacity(&effective, &enforcement_plan)?;
@@ -638,7 +623,6 @@ fn load_sources(
 ) -> Result<LoadedSources, AppError> {
     let mut candidates = Vec::new();
     let mut safelist = Vec::new();
-    let mut external_safelists = Vec::new();
     let mut pending_promotions = Vec::new();
     let mut summaries = Vec::new();
 
@@ -646,39 +630,19 @@ fn load_sources(
         context.cancellation.check()?;
         let descriptor = provider.descriptor();
         match provider.load(context) {
-            Ok(loaded) => {
-                let SyncSourceLoad {
-                    primary,
-                    fallback,
-                    pending_promotions: loaded_promotions,
-                    fallback_failure,
-                    observations,
-                } = loaded;
-                let summary_index = summaries.len();
-                summaries.push(SourceSummary::from_batch(
-                    descriptor,
-                    &primary,
-                    observations,
-                ));
-                for notice in &primary.notices {
+            Ok(SyncSourceLoad {
+                batch,
+                pending_promotions: loaded_promotions,
+                observations,
+            }) => {
+                summaries.push(SourceSummary::from_batch(descriptor, &batch, observations));
+                for notice in &batch.notices {
                     observer.notice(notice);
                 }
-                let destination = match descriptor.role {
-                    SourceRole::Candidate => &mut candidates,
-                    SourceRole::Safelist => &mut safelist,
-                    SourceRole::ExternalSafelist => {
-                        external_safelists.push(LoadedExternalSafelist {
-                            provider: descriptor.id,
-                            primary,
-                            fallback,
-                            pending_promotions: loaded_promotions,
-                            summary_index,
-                            fallback_failure,
-                        });
-                        continue;
-                    }
-                };
-                primary.append_to(destination);
+                match descriptor.role {
+                    SourceRole::Candidate => batch.append_to(&mut candidates),
+                    SourceRole::Safelist => batch.append_to(&mut safelist),
+                }
                 pending_promotions.extend(loaded_promotions.into_iter().map(|promotion| {
                     PendingPromotion {
                         provider: descriptor.id,
@@ -697,7 +661,6 @@ fn load_sources(
     Ok(LoadedSources {
         candidates,
         safelist,
-        external_safelists,
         pending_promotions,
         summaries,
     })
@@ -723,116 +686,12 @@ fn promote_pending_caches(
     Ok(())
 }
 
-fn admit_external_safelists(
-    mut effective: BlocklistPolicy,
-    external_safelists: Vec<LoadedExternalSafelist>,
-    pending_promotions: &mut Vec<PendingPromotion>,
-    summaries: &mut [SourceSummary],
-    observer: &dyn SyncObserver,
-) -> Result<EffectiveBlocklists, AppError> {
-    for external in external_safelists {
-        let selection = select_external_safelist(
-            &mut effective,
-            &external.primary.networks,
-            &external.fallback,
-        );
-        if matches!(selection, ExternalSafelistSelection::Primary) {
-            pending_promotions.extend(external.pending_promotions.into_iter().map(|promotion| {
-                PendingPromotion {
-                    provider: external.provider,
-                    promotion,
-                }
-            }));
-            continue;
-        }
-
-        if matches!(selection, ExternalSafelistSelection::Unavailable)
-            && let Some(error) = external.fallback_failure
-        {
-            observer.notice(&rejected_safelist_notice(external.provider));
-            return Err(error);
-        }
-        selection.report(
-            external.provider,
-            summaries.get_mut(external.summary_index),
-            |notice| {
-                observer.notice(notice);
-            },
-        );
-    }
-
-    Ok(effective.into_effective())
-}
-
-pub(crate) enum ExternalSafelistSelection<'a> {
-    Primary,
-    Fallback(&'a SyncSourceBatch),
-    Unavailable,
-}
-
-fn rejected_safelist_notice(provider: &str) -> Notice {
-    Notice::warning(format!(
-        "externally controlled safelist `{provider}` was rejected because it would empty an enabled address family or erase all independently sourced IPv6 bans"
-    ))
-}
-
-impl ExternalSafelistSelection<'_> {
-    pub(crate) fn report(
-        self,
-        provider: &str,
-        summary: Option<&mut SourceSummary>,
-        mut emit: impl FnMut(&Notice),
-    ) {
-        let (entries, provenance) = match self {
-            Self::Primary => return,
-            Self::Fallback(fallback) => {
-                emit(&rejected_safelist_notice(provider));
-                for notice in &fallback.notices {
-                    emit(notice);
-                }
-                (fallback.networks.len(), SourceProvenance::FallbackCache)
-            }
-            Self::Unavailable => {
-                emit(&rejected_safelist_notice(provider));
-                emit(&Notice::warning(format!(
-                    "externally controlled safelist `{provider}` has no admissible fallback; using only operator-controlled safelist entries"
-                )));
-                (0, SourceProvenance::Unavailable)
-            }
-        };
-        if let Some(summary) = summary {
-            summary.entries = entries;
-            summary.loaded = provenance.is_loaded();
-            for observation in &mut summary.observations {
-                observation.provenance = provenance;
-            }
-        }
-    }
-}
-
-pub(crate) fn compute_operator_baseline(
-    candidates: Vec<CanonicalCidr>,
-    safelist: Vec<CanonicalCidr>,
-    policy: Ipv6Policy,
-) -> BlocklistPolicy {
-    BlocklistPolicy::from_networks(candidates, safelist, policy)
-}
-
-pub(crate) fn select_external_safelist<'a>(
-    effective: &mut BlocklistPolicy,
-    primary: &[CanonicalCidr],
-    fallback: &'a [SyncSourceBatch],
-) -> ExternalSafelistSelection<'a> {
-    if effective.try_admit_safelist(primary) {
-        ExternalSafelistSelection::Primary
-    } else if let Some(batch) = fallback
-        .iter()
-        .find(|batch| effective.try_admit_safelist(&batch.networks))
-    {
-        ExternalSafelistSelection::Fallback(batch)
-    } else {
-        ExternalSafelistSelection::Unavailable
-    }
+pub(crate) fn legacy_safelist_notice(config: &Config) -> Option<Notice> {
+    (config.safe.legacy_include_github_meta == Some(true)).then(|| {
+        Notice::warning(
+            "GitHub metadata safelisting has been removed. Remove the obsolete GitHub settings and add any required inbound exemptions to safe.ips.",
+        )
+    })
 }
 
 fn ensure_within_capacity(spec: &ManagedSetSpec, entries: usize) -> Result<(), AppError> {
@@ -858,7 +717,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use kidobo_core::AddressFamily;
-    use kidobo_core::config::{Config, Ipv6Policy};
+    use kidobo_core::config::Config;
     use kidobo_core::network::{CanonicalCidr, parse_ip_cidr_token};
     use kidobo_core::temporary_bans::TemporaryBans;
 
@@ -1094,6 +953,7 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
     struct FakeSource {
         ledger: Ledger,
         descriptor: SyncSourceDescriptor,
@@ -1146,8 +1006,7 @@ mod tests {
     struct DeferredSource {
         ledger: Ledger,
         descriptor: SyncSourceDescriptor,
-        primary: Vec<CanonicalCidr>,
-        fallback: Vec<Vec<CanonicalCidr>>,
+        networks: Vec<CanonicalCidr>,
         fail_promotion: bool,
     }
 
@@ -1159,19 +1018,10 @@ mod tests {
         fn load(&self, _context: &SyncSourceContext<'_>) -> Result<SyncSourceLoad, AppError> {
             record(&self.ledger, format!("source:{}", self.descriptor.id));
             Ok(SyncSourceLoad {
-                fallback_failure: None,
-                primary: SyncSourceBatch {
-                    networks: self.primary.clone(),
+                batch: SyncSourceBatch {
+                    networks: self.networks.clone(),
                     notices: Vec::new(),
                 },
-                fallback: self
-                    .fallback
-                    .iter()
-                    .map(|networks| SyncSourceBatch {
-                        networks: networks.clone(),
-                        notices: Vec::new(),
-                    })
-                    .collect(),
                 pending_promotions: vec![Box::new(RecordingPromotion {
                     ledger: Arc::clone(&self.ledger),
                     fail: self.fail_promotion,
@@ -1532,8 +1382,8 @@ mod tests {
             &self,
             sources: &SyncSourceRegistry,
             enforcement: &FakeEnforcement,
+            observer: &RecordingObserver,
         ) -> Result<super::SyncOutcome, AppError> {
-            let observer = RecordingObserver::default();
             let temporary = TemporaryState {
                 ledger: Some(Arc::clone(&self.ledger)),
                 ..TemporaryState::default()
@@ -1541,7 +1391,7 @@ mod tests {
             execute(
                 &request(),
                 &SyncDependencies {
-                    cancellation: &observer,
+                    cancellation: observer,
                     paths: &FakePaths {
                         ledger: Arc::clone(&self.ledger),
                         paths: test_paths(),
@@ -1554,7 +1404,7 @@ mod tests {
                     temporary_bans: &temporary,
                     sources,
                     enforcement,
-                    observer: &observer,
+                    observer,
                 },
             )
         }
@@ -1586,7 +1436,9 @@ mod tests {
         let config = ConfigChangingAtLock {
             ledger: Arc::clone(&ledger),
             contents: Mutex::new(original.to_string()),
-            replacement: format!("{original}[safe]\nips=['203.0.113.7']\n"),
+            replacement: format!(
+                "{original}[safe]\nips=['203.0.113.7']\ninclude_github_meta=true\n"
+            ),
         };
         let mut sources = registry(
             &ledger,
@@ -1605,7 +1457,18 @@ mod tests {
             replacements: Mutex::new(Vec::new()),
         };
 
-        config.execute(&sources, &enforcement).expect("sync");
+        let observer = RecordingObserver::default();
+        config
+            .execute(&sources, &enforcement, &observer)
+            .expect("sync");
+        assert!(
+            observer
+                .notices
+                .lock()
+                .expect("notices")
+                .iter()
+                .any(|message| message.contains("GitHub metadata safelisting has been removed"))
+        );
 
         assert_eq!(
             *enforcement.replacements.lock().expect("replacements"),
@@ -1636,8 +1499,7 @@ mod tests {
                         role: SourceRole::Candidate,
                         failure_policy: FailurePolicy::Required,
                     },
-                    primary: vec![cidr("203.0.113.7")],
-                    fallback: Vec::new(),
+                    networks: vec![cidr("203.0.113.7")],
                     fail_promotion: false,
                 })
                 .expect("remote source");
@@ -1648,7 +1510,7 @@ mod tests {
             };
 
             let error = config
-                .execute(&sources, &enforcement)
+                .execute(&sources, &enforcement, &RecordingObserver::default())
                 .expect_err("invalid configuration must stop sync");
 
             assert!(matches!(error, AppError::ConfigParse { .. }));
@@ -2071,92 +1933,47 @@ mod tests {
     }
 
     #[test]
-    fn staging_failure_requires_a_usable_fallback_even_for_best_effort_sources() {
-        struct FailedRefresh(Option<Vec<CanonicalCidr>>);
+    fn staging_failure_without_a_cached_feed_is_fatal_even_for_best_effort_sources() {
+        struct FailedRefresh;
         impl SyncSourceProvider for FailedRefresh {
             fn descriptor(&self) -> SyncSourceDescriptor {
                 SyncSourceDescriptor {
-                    id: "external",
-                    role: SourceRole::ExternalSafelist,
+                    id: "remote",
+                    role: SourceRole::Candidate,
                     failure_policy: FailurePolicy::BestEffort,
                 }
             }
             fn load(&self, _: &SyncSourceContext<'_>) -> Result<SyncSourceLoad, AppError> {
-                let failure = AppError::CacheStaging {
-                    provider: "external",
+                Err(AppError::CacheStaging {
+                    provider: "remote",
                     source: Box::new(std::io::Error::other("injected disk failure")),
-                };
-                let Some(networks) = &self.0 else {
-                    return Err(failure);
-                };
-                Ok(SyncSourceLoad {
-                    primary: SyncSourceBatch {
-                        networks: networks.clone(),
-                        notices: Vec::new(),
-                    },
-                    fallback_failure: Some(failure),
-                    ..SyncSourceLoad::default()
                 })
             }
         }
-        for (fallback, expected_replacement) in [
-            (None, None),
-            (Some(vec![cidr("192.0.2.0/24")]), None),
-            (Some(Vec::new()), Some("192.0.2.0/24")),
-            (Some(vec![cidr("192.0.2.0/25")]), Some("192.0.2.128/25")),
-        ] {
-            let ledger = Ledger::default();
-            let mut sources = registry(
-                &ledger,
-                vec![provider(
-                    &ledger,
-                    "local",
-                    SourceRole::Candidate,
-                    FailurePolicy::Required,
-                    vec![cidr("192.0.2.0/24")],
-                )],
-            );
-            let rejected = fallback.is_some() && expected_replacement.is_none();
-            sources.register(FailedRefresh(fallback)).expect("source");
-            let enforcement = FakeEnforcement {
-                ledger: Arc::clone(&ledger),
-                fail_at: None,
-                replacements: Mutex::new(Vec::new()),
-            };
-            let observer = RecordingObserver::default();
-            let result = execute_with(
-                &ledger,
-                config(false, 10),
-                &sources,
-                &enforcement,
-                &observer,
-            );
-            if let Some(expected) = expected_replacement {
-                assert_eq!(result.expect("fallback").ipv4_entries, 1);
-                assert_eq!(
-                    *enforcement.replacements.lock().expect("replacements"),
-                    [(AddressFamily::Ipv4, vec![cidr(expected)])]
-                );
-            } else {
-                assert!(matches!(result, Err(AppError::CacheStaging { .. })));
-                let notices = observer.notices.lock().expect("notices");
-                if rejected {
-                    assert_eq!(
-                        notices.as_slice(),
-                        [
-                            "externally controlled safelist `external` was rejected because it would empty an enabled address family or erase all independently sourced IPv6 bans"
-                        ]
-                    );
-                } else {
-                    assert!(notices.is_empty());
-                }
-                assert_eq!(
-                    enforcement.replacements.lock().expect("replacements").len(),
-                    0
-                );
-                assert!(!events(&ledger).iter().any(|event| event == "activate"));
-            }
-        }
+        let ledger = Ledger::default();
+        let mut sources = SyncSourceRegistry::new();
+        sources.register(FailedRefresh).expect("source");
+        let enforcement = FakeEnforcement {
+            ledger: Arc::clone(&ledger),
+            fail_at: None,
+            replacements: Mutex::new(Vec::new()),
+        };
+        let result = execute_with(
+            &ledger,
+            config(true, 10),
+            &sources,
+            &enforcement,
+            &RecordingObserver::default(),
+        );
+        assert!(matches!(result, Err(AppError::CacheStaging { .. })));
+        assert!(
+            enforcement
+                .replacements
+                .lock()
+                .expect("replacements")
+                .is_empty()
+        );
+        assert!(!events(&ledger).iter().any(|event| event == "activate"));
     }
 
     #[test]
@@ -2474,8 +2291,7 @@ mod tests {
                     .register(DeferredSource {
                         ledger: Arc::clone(&ledger),
                         descriptor,
-                        primary: networks,
-                        fallback: Vec::new(),
+                        networks,
                         fail_promotion: false,
                     })
                     .expect("staged source");
@@ -2550,8 +2366,7 @@ mod tests {
                     role: SourceRole::Candidate,
                     failure_policy: FailurePolicy::Required,
                 },
-                primary: vec![cidr("192.0.2.0/24")],
-                fallback: Vec::new(),
+                networks: vec![cidr("192.0.2.0/24")],
                 fail_promotion: false,
             })
             .expect("first source");
@@ -2597,8 +2412,7 @@ mod tests {
                     role: SourceRole::Candidate,
                     failure_policy: FailurePolicy::Required,
                 },
-                primary: vec![cidr("192.0.2.0/24"), cidr("2001:db8::/64")],
-                fallback: Vec::new(),
+                networks: vec![cidr("192.0.2.0/24"), cidr("2001:db8::/64")],
                 fail_promotion: false,
             })
             .expect("source");
@@ -2646,8 +2460,7 @@ mod tests {
                         role,
                         failure_policy: FailurePolicy::Required,
                     },
-                    primary: vec![cidr("192.0.2.0/24"), cidr("2001:db8::/64")],
-                    fallback: Vec::new(),
+                    networks: vec![cidr("192.0.2.0/24"), cidr("2001:db8::/64")],
                     fail_promotion: true,
                 })
                 .expect("register source");
@@ -2676,187 +2489,30 @@ mod tests {
     }
 
     #[test]
-    fn successive_external_safelists_retain_the_last_admitted_result_for_both_families() {
-        let candidates = [cidr("192.0.2.0/24"), cidr("2001:db8::/64")];
-        let operator = cidr("192.0.2.0/26");
-        let first = cidr("192.0.2.64/26");
-        let fallback = [SyncSourceBatch {
-            networks: vec![cidr("2001:db8::/65")],
-            notices: Vec::new(),
-        }];
-        for policy in [
-            Ipv6Policy::Disabled,
-            Ipv6Policy::Independent,
-            Ipv6Policy::Map6to4,
-        ] {
-            let mut effective = super::BlocklistPolicy::new(&candidates, &[operator], policy);
-            assert!(matches!(
-                super::select_external_safelist(&mut effective, &[first], &[]),
-                super::ExternalSafelistSelection::Primary
-            ));
-            let rejected = [cidr("192.0.2.128/25"), cidr("2001:db8:0:0:8000::1")];
-            assert!(matches!(
-                super::select_external_safelist(&mut effective, &rejected, &fallback),
-                super::ExternalSafelistSelection::Fallback(_)
-            ));
-            let proposed = [cidr("192.0.2.128/26"), cidr("2001:db8:0:0:8000::/65")];
-            let selection = super::select_external_safelist(&mut effective, &proposed, &[]);
-            let mut admitted = vec![operator, first, fallback[0].networks[0]];
-            if policy == Ipv6Policy::Disabled {
-                assert!(matches!(
-                    selection,
-                    super::ExternalSafelistSelection::Primary
-                ));
-                admitted.extend(proposed);
-            } else {
-                assert!(matches!(
-                    selection,
-                    super::ExternalSafelistSelection::Unavailable
-                ));
-            }
-            let expected =
-                kidobo_core::sync::compute_effective_blocklists(&candidates, &admitted, policy);
-            assert_eq!(effective.into_effective(), expected);
-        }
-    }
-
-    #[test]
-    fn external_safelist_admission_checks_mapped_exemptions_and_projected_only_coverage() {
-        let host = cidr("178.128.208.77");
-        let mut policy = super::BlocklistPolicy::new(
-            &[cidr("192.0.2.0/24"), cidr("2002:b280:d04d::/48")],
-            &[],
-            Ipv6Policy::Map6to4,
-        );
-        let fallback = [SyncSourceBatch {
-            networks: vec![cidr("178.128.208.76"), cidr("192.0.2.128/25")],
-            notices: Vec::new(),
-        }];
-        // Exempting the embedded host would erase the only directly sourced IPv6 ban.
-        assert!(matches!(
-            super::select_external_safelist(&mut policy, &[host], &fallback),
-            super::ExternalSafelistSelection::Fallback(_)
-        ));
-        let effective = policy.into_effective();
-        assert_eq!(
-            effective
-                .ipv6
-                .into_iter()
-                .map(CanonicalCidr::V6)
-                .collect::<Vec<_>>(),
-            [cidr("2002:b280:d04d::/48"), cidr("2002:c000:200::/41")]
-        );
-
-        let mut policy = super::BlocklistPolicy::new(&[host], &[], Ipv6Policy::Map6to4);
-        // An IPv6-only exemption would empty the enabled IPv6 family while IPv4 still has a ban.
-        assert!(matches!(
-            super::select_external_safelist(&mut policy, &[cidr("2002::/16")], &[]),
-            super::ExternalSafelistSelection::Unavailable
-        ));
-        assert_eq!(
-            policy
-                .into_effective()
-                .ipv6
-                .into_iter()
-                .map(CanonicalCidr::V6)
-                .collect::<Vec<_>>(),
-            [cidr("2002:b280:d04d::/48")]
-        );
-    }
-
-    #[test]
-    fn external_safelist_uses_admissible_fallback_when_primary_empties_family() {
+    fn remote_cache_promotes_before_replacement_with_operator_exemptions() {
         let ledger = Ledger::default();
-        let mut sources = SyncSourceRegistry::new();
-        sources
-            .register(provider(
-                &ledger,
-                "candidate",
-                SourceRole::Candidate,
-                FailurePolicy::Required,
-                vec![cidr("192.0.2.0/24")],
-            ))
-            .expect("register candidate");
-        sources
-            .register(DeferredSource {
-                ledger: Arc::clone(&ledger),
-                descriptor: SyncSourceDescriptor {
-                    id: "external",
-                    role: SourceRole::ExternalSafelist,
-                    failure_policy: FailurePolicy::BestEffort,
-                },
-                primary: vec![cidr("192.0.2.0/24")],
-                fallback: vec![
-                    vec![cidr("192.0.2.0/24")],
-                    vec![cidr("192.0.2.0/25")],
-                    vec![cidr("192.0.2.128/25")],
-                ],
-                fail_promotion: false,
-            })
-            .expect("register external safelist");
-        let enforcement = FakeEnforcement {
-            ledger: Arc::clone(&ledger),
-            fail_at: None,
-            replacements: Mutex::new(Vec::new()),
-        };
-        let observer = RecordingObserver::default();
-
-        let outcome = execute_with(
+        let mut sources = registry(
             &ledger,
-            config(false, 10),
-            &sources,
-            &enforcement,
-            &observer,
-        )
-        .expect("fallback should be admitted");
-
-        assert_eq!(outcome.ipv4_entries, 1);
-        assert_eq!(outcome.sources[1].entries, 1);
-        assert_eq!(
-            enforcement
-                .replacements
-                .lock()
-                .expect("replacements")
-                .as_slice(),
-            &[(AddressFamily::Ipv4, vec![cidr("192.0.2.128/25")])]
-        );
-        assert!(!events(&ledger).iter().any(|event| event == "promote"));
-        assert!(
-            observer
-                .notices
-                .lock()
-                .expect("notices")
-                .iter()
-                .any(|notice| notice.contains("would empty"))
-        );
-    }
-
-    #[test]
-    fn admitted_external_safelist_promotes_before_replacement() {
-        let ledger = Ledger::default();
-        let mut sources = SyncSourceRegistry::new();
-        sources
-            .register(provider(
+            vec![provider(
                 &ledger,
-                "candidate",
-                SourceRole::Candidate,
+                "safe",
+                SourceRole::Safelist,
                 FailurePolicy::Required,
-                vec![cidr("192.0.2.0/24")],
-            ))
-            .expect("register candidate");
+                vec![cidr("192.0.2.0/25")],
+            )],
+        );
         sources
             .register(DeferredSource {
                 ledger: Arc::clone(&ledger),
                 descriptor: SyncSourceDescriptor {
-                    id: "external",
-                    role: SourceRole::ExternalSafelist,
+                    id: "remote",
+                    role: SourceRole::Candidate,
                     failure_policy: FailurePolicy::BestEffort,
                 },
-                primary: vec![cidr("192.0.2.0/25")],
-                fallback: Vec::new(),
+                networks: vec![cidr("192.0.2.0/24")],
                 fail_promotion: false,
             })
-            .expect("register external safelist");
+            .expect("register remote feed");
         let enforcement = FakeEnforcement {
             ledger: Arc::clone(&ledger),
             fail_at: None,
@@ -2892,211 +2548,144 @@ mod tests {
         assert!(promotion < replacement);
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "compare complete normal and preview workflows across shared admission decisions"
-    )]
-    fn preview_and_normal_sync_agree_on_kernel_entries_summaries_and_notices() {
-        #[derive(Clone)]
-        struct ParitySource {
-            descriptor: SyncSourceDescriptor,
-            primary: Vec<CanonicalCidr>,
-            fallback: Option<Vec<CanonicalCidr>>,
-            ledger: Ledger,
-        }
-        impl ParitySource {
-            fn data(&self) -> crate::preview::PreviewSourceLoad {
-                record(&self.ledger, format!("source:{}", self.descriptor.id));
-                crate::preview::PreviewSourceLoad {
-                    primary: SyncSourceBatch {
-                        networks: self.primary.clone(),
-                        notices: Vec::new(),
-                    },
-                    fallback: self
-                        .fallback
-                        .iter()
-                        .map(|networks| SyncSourceBatch {
-                            networks: networks.clone(),
-                            notices: vec![Notice::info("using cached safelist")],
-                        })
-                        .collect(),
-                    observations: Vec::new(),
-                }
-            }
-        }
-        impl SyncSourceProvider for ParitySource {
-            fn descriptor(&self) -> SyncSourceDescriptor {
-                self.descriptor
-            }
-            fn load(&self, _: &SyncSourceContext<'_>) -> Result<SyncSourceLoad, AppError> {
-                let data = self.data();
-                Ok(SyncSourceLoad {
-                    primary: data.primary,
-                    fallback: data.fallback,
-                    observations: data.observations,
-                    pending_promotions: if self.descriptor.role == SourceRole::ExternalSafelist {
-                        vec![Box::new(RecordingPromotion {
-                            ledger: Arc::clone(&self.ledger),
-                            fail: false,
-                        })]
-                    } else {
-                        Vec::new()
-                    },
-                    fallback_failure: None,
-                })
-            }
-        }
-        impl crate::preview::PreviewSourceProvider for ParitySource {
-            fn descriptor(&self) -> SyncSourceDescriptor {
-                self.descriptor
-            }
-            fn load(
-                &self,
-                _: &crate::preview::PreviewSourceContext<'_>,
-            ) -> Result<crate::preview::PreviewSourceLoad, AppError> {
-                Ok(self.data())
-            }
-        }
-        struct ReadLock(FakeLocks);
-        impl crate::preview::SharedLockManager for ReadLock {
-            fn acquire_existing(&self, path: &Path) -> Result<Box<dyn LockGuard>, AppError> {
-                self.0.acquire(path)
-            }
+    impl crate::preview::PreviewSourceProvider for FakeSource {
+        fn descriptor(&self) -> SyncSourceDescriptor {
+            self.descriptor
         }
 
+        fn load(
+            &self,
+            context: &crate::preview::PreviewSourceContext<'_>,
+        ) -> Result<crate::preview::PreviewSourceLoad, AppError> {
+            let load = SyncSourceProvider::load(self, &context.sync)?;
+            Ok(crate::preview::PreviewSourceLoad::ready(load.batch))
+        }
+    }
+
+    impl crate::preview::SharedLockManager for FakeLocks {
+        fn acquire_existing(&self, path: &Path) -> Result<Box<dyn LockGuard>, AppError> {
+            self.acquire(path)
+        }
+    }
+
+    fn matching_source_registries(
+        ledger: &Ledger,
+    ) -> (SyncSourceRegistry, crate::preview::PreviewSourceRegistry) {
+        let sources = [
+            provider(
+                ledger,
+                "local",
+                SourceRole::Candidate,
+                FailurePolicy::Required,
+                vec![cidr("192.0.2.0/24"), cidr("2001:db8::/64")],
+            ),
+            provider(
+                ledger,
+                "safe",
+                SourceRole::Safelist,
+                FailurePolicy::Required,
+                vec![cidr("192.0.2.0/26"), cidr("2001:db8::/66")],
+            ),
+        ];
+        let mut normal_sources = SyncSourceRegistry::new();
+        let mut preview_sources = crate::preview::PreviewSourceRegistry::new();
+        for source in sources {
+            normal_sources
+                .register(source.clone())
+                .expect("normal source");
+            preview_sources.register(source).expect("preview source");
+        }
+        (normal_sources, preview_sources)
+    }
+
+    #[test]
+    fn preview_and_normal_sync_agree_on_kernel_entries_summaries_and_notices() {
         for enable_ipv6 in [false, true] {
-            for (primary, fallback) in [
-                (vec![cidr("192.0.2.0/25")], None),
-                (vec![cidr("192.0.2.0/24")], Some(vec![cidr("192.0.2.0/25")])),
-                (vec![cidr("192.0.2.0/24")], Some(vec![cidr("192.0.2.0/24")])),
-                (vec![cidr("2001:db8::/64")], Some(Vec::new())),
-            ] {
-                let ledger = Ledger::default();
-                let sources = [
-                    ParitySource {
-                        descriptor: SyncSourceDescriptor {
-                            id: "local",
-                            role: SourceRole::Candidate,
-                            failure_policy: FailurePolicy::Required,
-                        },
-                        primary: vec![cidr("192.0.2.0/24"), cidr("2001:db8::/64")],
-                        fallback: None,
+            let ledger = Ledger::default();
+            let (normal_sources, preview_sources) = matching_source_registries(&ledger);
+            let mut config = config(enable_ipv6, 100);
+            config.safe.legacy_include_github_meta = Some(true);
+            let enforcement = FakeEnforcement {
+                ledger: Arc::clone(&ledger),
+                fail_at: None,
+                replacements: Mutex::new(Vec::new()),
+            };
+            let observer = RecordingObserver::default();
+            let normal = execute_with(
+                &ledger,
+                config.clone(),
+                &normal_sources,
+                &enforcement,
+                &observer,
+            )
+            .expect("normal sync");
+            ledger.lock().expect("ledger").clear();
+            let temporary = TemporaryState::default();
+            let (preview, effective) = crate::preview::compute(
+                &crate::preview::PreviewRequest {
+                    paths: request(),
+                    allow_network: false,
+                },
+                &crate::preview::PreviewDependencies {
+                    cancellation: &crate::ports::NoCancellation,
+                    paths: &FakePaths {
                         ledger: Arc::clone(&ledger),
+                        paths: test_paths(),
                     },
-                    ParitySource {
-                        descriptor: SyncSourceDescriptor {
-                            id: "safe",
-                            role: SourceRole::Safelist,
-                            failure_policy: FailurePolicy::Required,
-                        },
-                        primary: vec![cidr("192.0.2.0/26"), cidr("2001:db8::/66")],
-                        fallback: None,
+                    configs: &FakeConfigs {
                         ledger: Arc::clone(&ledger),
+                        config,
                     },
-                    ParitySource {
-                        descriptor: SyncSourceDescriptor {
-                            id: "external",
-                            role: SourceRole::ExternalSafelist,
-                            failure_policy: FailurePolicy::BestEffort,
-                        },
-                        primary,
-                        fallback,
-                        ledger: Arc::clone(&ledger),
-                    },
-                ];
-                let mut normal_sources = SyncSourceRegistry::new();
-                let mut preview_sources = crate::preview::PreviewSourceRegistry::new();
-                for source in sources {
-                    normal_sources
-                        .register(source.clone())
-                        .expect("normal source");
-                    preview_sources.register(source).expect("preview source");
-                }
-                let config = config(enable_ipv6, 100);
-                let enforcement = FakeEnforcement {
-                    ledger: Arc::clone(&ledger),
-                    fail_at: None,
-                    replacements: Mutex::new(Vec::new()),
-                };
-                let observer = RecordingObserver::default();
-                let normal = execute_with(
-                    &ledger,
-                    config.clone(),
-                    &normal_sources,
-                    &enforcement,
-                    &observer,
-                )
-                .expect("normal sync");
-                ledger.lock().expect("ledger").clear();
-                let temporary = TemporaryState::default();
-                let (preview, effective) = crate::preview::compute(
-                    &crate::preview::PreviewRequest {
-                        paths: request(),
-                        allow_network: false,
-                    },
-                    &crate::preview::PreviewDependencies {
-                        cancellation: &crate::ports::NoCancellation,
-                        paths: &FakePaths {
-                            ledger: Arc::clone(&ledger),
-                            paths: test_paths(),
-                        },
-                        configs: &FakeConfigs {
-                            ledger: Arc::clone(&ledger),
-                            config,
-                        },
-                        locks: &ReadLock(FakeLocks(Arc::clone(&ledger))),
-                        clock: &temporary,
-                        temporary_bans: &temporary,
-                        sources: &preview_sources,
-                    },
-                )
-                .expect("preview");
-                assert_eq!(
-                    (normal.ipv4_entries, normal.ipv6_entries),
-                    (preview.entries.ipv4_networks, preview.entries.ipv6_networks)
-                );
-                assert_eq!(normal.sources, preview.sources);
-                let mut expected_notices: Vec<_> = preview
-                    .notices
-                    .iter()
-                    .map(|notice| notice.message.as_str())
-                    .collect();
-                if !enable_ipv6 {
-                    expected_notices.push("cleanup notice");
-                }
-                assert_eq!(
-                    *observer.notices.lock().expect("normal notices"),
-                    expected_notices
-                );
-                let (ipv4, ipv6) = super::enforcement_entries(effective);
-                assert_eq!(preview.entries.ipv4_kernel_entries, ipv4.len());
-                assert_eq!(preview.entries.ipv6_kernel_entries, ipv6.len());
-                let mut expected = Vec::new();
-                if enable_ipv6 {
-                    expected.push((AddressFamily::Ipv6, ipv6));
-                }
-                expected.push((AddressFamily::Ipv4, ipv4));
-                assert_eq!(
-                    *enforcement
-                        .replacements
-                        .lock()
-                        .expect("normal kernel entries"),
-                    expected
-                );
-                assert_eq!(
-                    events(&ledger),
-                    [
-                        "paths",
-                        "lock",
-                        "config",
-                        "source:local",
-                        "source:safe",
-                        "source:external",
-                        "unlock"
-                    ]
-                );
+                    locks: &FakeLocks(Arc::clone(&ledger)),
+                    clock: &temporary,
+                    temporary_bans: &temporary,
+                    sources: &preview_sources,
+                },
+            )
+            .expect("preview");
+            assert_eq!(
+                (normal.ipv4_entries, normal.ipv6_entries),
+                (preview.entries.ipv4_networks, preview.entries.ipv6_networks)
+            );
+            assert_eq!(normal.sources, preview.sources);
+            let mut expected_notices: Vec<_> = preview
+                .notices
+                .iter()
+                .map(|notice| notice.message.as_str())
+                .collect();
+            if !enable_ipv6 {
+                expected_notices.push("cleanup notice");
             }
+            assert_eq!(
+                *observer.notices.lock().expect("normal notices"),
+                expected_notices
+            );
+            let (ipv4, ipv6) = super::enforcement_entries(effective);
+            assert_eq!(preview.entries.ipv4_kernel_entries, ipv4.len());
+            assert_eq!(preview.entries.ipv6_kernel_entries, ipv6.len());
+            let mut expected = Vec::new();
+            if enable_ipv6 {
+                expected.push((AddressFamily::Ipv6, ipv6));
+            }
+            expected.push((AddressFamily::Ipv4, ipv4));
+            assert_eq!(
+                *enforcement
+                    .replacements
+                    .lock()
+                    .expect("normal kernel entries"),
+                expected
+            );
+            assert_eq!(
+                events(&ledger),
+                [
+                    "paths",
+                    "lock",
+                    "config",
+                    "source:local",
+                    "source:safe",
+                    "unlock"
+                ]
+            );
         }
     }
 }

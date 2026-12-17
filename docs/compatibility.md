@@ -66,7 +66,7 @@ saved or cached overlaps independent of the live verdict. With IPv6 and
 [6to4 mapping](operations.md#6to4-bans-and-exemptions) enabled, a 6to4 target
 can also match an original IPv4 source label and entry. An empty array can
 also mean that the lookup could not run. `offline_notices` includes lookup
-errors and warnings for unevaluated ASN and GitHub safelist caches.
+errors and warnings for unevaluated ASN caches.
 `blocked` means incoming traffic is blocked except tracked `ESTABLISHED,RELATED`
 packets in the reply direction. This preserves replies to server-initiated
 requests, subject to the host's other firewall rules. Incoming traffic on
@@ -132,9 +132,9 @@ symlink, cleanup removes the link and leaves its target intact.
 
 `sync --dry-run` checks capacity before reporting proposed CIDR and kernel
 entry counts per family. It is offline by default and requires the existing sync
-lock file. `sync --dry-run --allow-network` explicitly permits feed and GitHub
-metadata requests and ASN resolution but still keeps results in memory and does
-not promote or clean caches, prune temporary entries, or alter enforcement.
+lock file. `sync --dry-run --allow-network` explicitly permits feed requests
+and ASN resolution. Results stay in memory. The command does not promote or
+clean caches, prune temporary entries, or alter enforcement.
 `--allow-network` without `--dry-run` is a usage error. Preview does not enumerate live set
 members, so its exact live delta is unavailable; no last-sync or freshness
 receipt is inferred. Preview output is human-oriented and has no JSON contract.

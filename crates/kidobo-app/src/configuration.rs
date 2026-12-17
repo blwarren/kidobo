@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use kidobo_core::config::{Config, DEFAULT_GITHUB_META_CATEGORIES, FirewallAction, Ipv6Policy};
+use kidobo_core::config::{Config, FirewallAction, Ipv6Policy};
 use kidobo_core::sync::compute_effective_blocklists;
 
 use crate::AppError;
@@ -92,8 +92,6 @@ pub enum ConfigurationEdit {
     SetBasic {
         /// Whether subsequent syncs should enforce IPv6.
         enable_ipv6: bool,
-        /// Whether subsequent syncs include the existing GitHub metadata safelist.
-        include_github_meta: bool,
         /// Requested source URLs; retained URLs keep their stored spelling.
         remote_urls: Vec<String>,
         /// Requested operator exemption identities.
@@ -597,9 +595,6 @@ fn changed_fields(before: &Config, after: &Config) -> Vec<&'static str> {
     if before.ipset.enable_ipv6 != after.ipset.enable_ipv6 {
         fields.push("ipset.enable_ipv6");
     }
-    if before.safe.include_github_meta != after.safe.include_github_meta {
-        fields.push("safe.include_github_meta");
-    }
     if before.remote.urls != after.remote.urls {
         fields.push("remote.urls");
     }
@@ -662,25 +657,6 @@ fn effective_settings(config: &Config, document: &ConfigurationDocument) -> Vec<
             SettingValue::Strings(config.safe.ips.iter().map(ToString::to_string).collect()),
         ),
         (
-            "safe.include_github_meta",
-            SettingValue::Boolean(config.safe.include_github_meta),
-        ),
-        (
-            "safe.github_meta_url",
-            SettingValue::Text(config.safe.github_meta_url.clone()),
-        ),
-        (
-            "safe.github_meta_categories",
-            SettingValue::Strings(config.safe.github_meta_categories.clone().unwrap_or_else(
-                || {
-                    DEFAULT_GITHUB_META_CATEGORIES
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect()
-                },
-            )),
-        ),
-        (
             "remote.urls",
             SettingValue::Strings(config.remote.urls.clone()),
         ),
@@ -735,19 +711,40 @@ fn effective_settings(config: &Config, document: &ConfigurationDocument) -> Vec<
                 "remote.cache_stale_after_secs" => {
                     Some("Compatibility only; this value does not control refresh")
                 }
-                "safe.github_meta_categories"
-                    if config
-                        .safe
-                        .github_meta_categories
-                        .as_ref()
-                        .is_some_and(Vec::is_empty) =>
-                {
-                    Some("An empty category list selects all categories")
-                }
                 _ => None,
             },
         })
+        .chain(legacy_safelist_settings(config))
         .collect()
+}
+
+fn legacy_safelist_settings(config: &Config) -> impl Iterator<Item = ConfigSetting> {
+    let safe = &config.safe;
+    [
+        (
+            "safe.include_github_meta",
+            safe.legacy_include_github_meta.map(SettingValue::Boolean),
+        ),
+        (
+            "safe.github_meta_url",
+            safe.legacy_github_meta_url.clone().map(SettingValue::Text),
+        ),
+        (
+            "safe.github_meta_categories",
+            safe.legacy_github_meta_categories
+                .clone()
+                .map(SettingValue::Strings),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| {
+        Some(ConfigSetting {
+            key,
+            value: value?,
+            origin: SettingOrigin::Explicit,
+            note: Some("Inactive. GitHub metadata safelisting has been removed."),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -1044,7 +1041,13 @@ mod tests {
         ));
         let view = read(&input(), true, &deps).expect("virtual starter");
         assert!(!view.exists);
-        assert!(view.config.safe.include_github_meta);
+        assert!(
+            !view
+                .settings
+                .iter()
+                .any(|setting| setting.key.contains("github"))
+        );
+        assert!(!DEFAULT_CONFIG_TEMPLATE.contains("github"));
         assert_eq!(documents.contents.borrow().as_deref(), None);
         let preview = preview(&documents, DEFAULT_CONFIG_TEMPLATE, true);
         assert!(preview.creates_file());

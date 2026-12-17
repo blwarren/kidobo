@@ -34,7 +34,6 @@ pub mod doctor;
 pub mod enforcement;
 pub mod firewall_migration;
 pub mod flush;
-pub mod github_meta;
 pub mod hash;
 pub mod http_cache;
 pub mod http_client;

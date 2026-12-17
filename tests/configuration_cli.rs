@@ -9,7 +9,7 @@ mod terminal;
 
 use terminal::{Fixture, OutputDestination};
 
-const INLINE_CONFIG: &str = "# preserve this comment\nipset = { set_name = 'custom' }\nsafe = { ips = ['192.0.2.0/24'], include_github_meta = false }\nremote = { urls = ['https://feed.example/list'], timeout_secs = 30 } # preserve inline table\nasn = { banned = [64512] }\n";
+const INLINE_CONFIG: &str = "# preserve this comment\nipset = { set_name = 'custom' }\nsafe = { ips = ['192.0.2.0/24'] }\nremote = { urls = ['https://feed.example/list'], timeout_secs = 30 } # preserve inline table\nasn = { banned = [64512] }\n";
 
 fn saved_config(fixture: &Fixture) -> String {
     read_to_string_with_limit(&fixture.root().join("config/config.toml"), 65_536)
@@ -397,7 +397,7 @@ fn explicit_allow_approval_saves_configuration_without_syncing() {
 
 #[test]
 fn config_show_redacts_sensitive_url_parts_and_reports_origins_and_unused_legacy_value() {
-    let config = "[ipset]\nset_name = 'custom'\n[safe]\ninclude_github_meta = false\n[remote]\nurls = ['https://alice:password-secret@feed.example/list?token=query-secret#fragment-secret']\ncache_stale_after_secs = 123\n[asn]\nbanned = []\n";
+    let config = "[ipset]\nset_name = 'custom'\n[safe]\ninclude_github_meta = false\ngithub_meta_url = 'https://alice:github-secret@meta.example/old?token=meta-token#meta-fragment'\ngithub_meta_categories = ['hooks']\n[remote]\nurls = ['https://alice:password-secret@feed.example/list?token=query-secret#fragment-secret']\ncache_stale_after_secs = 123\n[asn]\nbanned = []\n";
     let fixture = Fixture::new(config, "");
     let output = fixture
         .spawn(&["config", "show"], 80, OutputDestination::Pipe, &[])
@@ -410,9 +410,27 @@ fn config_show_redacts_sensitive_url_parts_and_reports_origins_and_unused_legacy
         "password-secret",
         "query-secret",
         "fragment-secret",
+        "github-secret",
+        "meta-token",
+        "meta-fragment",
     ] {
         assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
     }
+    for key in [
+        "safe.include_github_meta",
+        "safe.github_meta_url",
+        "safe.github_meta_categories",
+    ] {
+        assert!(output.stdout.contains(key), "{rendered}");
+    }
+    assert_eq!(
+        output
+            .stdout
+            .matches("Inactive. GitHub metadata safelisting has been removed.")
+            .count(),
+        3
+    );
+    assert!(output.stdout.contains("REDACTED@meta.example/old"));
     assert!(output.stdout.contains("explicit"));
     assert!(output.stdout.contains("default"));
     assert!(output.stdout.contains("derived"));

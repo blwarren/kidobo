@@ -1830,7 +1830,7 @@ fn scoped_uninstall_protects_outside_cache_before_running_the_current_binary() {
     let fixture = ScopedUninstallFixture::new();
     fs::write(
         fixture.root.join("config/config.toml"),
-        "[ipset]\nset_name='kidobo'\n[safe]\ninclude_github_meta=false\n",
+        "[ipset]\nset_name='kidobo'\n",
     )
     .expect("valid config");
     fs::write(fixture.outside.join("cache/sync.lock"), "").expect("outside lock");

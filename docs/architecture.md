@@ -39,9 +39,7 @@ Within the adapters, `http_client` owns bounded HTTP transport, request timeouts
 same-origin redirects, and the body-size environment override. The adapter and benchmark share
 Reqwest's Rustls configuration with [bundled AWS-LC](development.md#dependency-licenses).
 Both `http_fetch` (conditional request policy) and the source adapters consume its transport types.
-`http_cache` owns remote-feed parsing,
-validation, fallback, and generation persistence; GitHub metadata retains its own admission and cache
-policy. Transport does not depend on either source's cache implementation.
+`http_cache` owns remote-feed parsing, validation, fallback, and generation persistence.
 
 The root package parses arguments, reads confirmations, renders human/TSV/JSON output, maps exit codes,
 and composes production dependencies. `CliIo` supplies injected input, output, error, terminal, and color
@@ -113,7 +111,7 @@ Registration order is provider evaluation order, IDs must be unique, and applica
 versus best-effort policy. Single-target lookup validates all sources and retains only overlapping lines,
 including mapped 6to4 matches when enabled. File lookup indexes the entries for repeated queries.
 Each target's matches are sorted by label, source line and CIDR, then deduplicated. Providers return
-notices for unavailable ASN and GitHub safelist caches through the lookup summary.
+notices for unavailable ASN caches through the lookup summary.
 The CLI sends them to lookup diagnostics or the offline section of `check`.
 
 Lookup emits borrowed matches one target at a time through a fallible callback.
@@ -127,7 +125,6 @@ is checked between target batches, and output errors stop further processing.
 | Temporary IP/CIDR bans | Candidate, required; missing state is empty | Active temporary entries |
 | Remote feeds | Candidate, best effort | Compatible cached entries only |
 | Config safelist | Safelist, required | Included with valid config |
-| GitHub metadata | External safelist, best effort with admission checks | Compatible cache only |
 | ASN bans | Deduplicated permanent and active temporary ASNs, required with stale fallback | Configured and active temporary ASN caches only |
 
 The registries are internal Rust extension points. To add a sync source, define its stable ID,
@@ -170,8 +167,8 @@ The application sync use case explicitly preserves this order:
 5. Carve exemptions within each family. Only when both `ipset.enable_ipv6` and
    `firewall.enable_6to4` are true, also map IPv4 bans and exemptions of prefix
    length `n` to `/(16+n)` under `2002::/16`. Mapped exemptions override explicit
-   IPv6 bans. Apply the same policy to external safelists, then combine and collapse
-   the IPv6 results for capacity checks and enforcement.
+   IPv6 bans. Combine and collapse the IPv6 results for capacity checks and
+   enforcement.
 6. Check each enabled family's capacity, counting a `/0` as two entries.
    Expand each `/0` to two `/1` entries before replacing either set. On nftables,
    inspect table ownership, prepare each family's sealed batch and verify the tools
@@ -260,7 +257,7 @@ starts, SIGINT does not interrupt family replacements, activation, or disabled-f
 flush also continues independent cleanup after SIGINT. If iptables wiring cleanup fails,
 flush preserves that family's ipset and continues cleanup of the other family
 and the source caches. Full and cache-only flush hold the storage lock while
-clearing remote-feed and GitHub metadata caches, ASN prefix files and their
+clearing the remote cache directory, ASN prefix files and their
 snapshot history, and the obsolete blocklist normalization cache. They
 preserve ASN usage history, the lock file, and saved configuration and bans.
 The CLI preserves operational diagnostics and returns 130 when SIGINT accompanies a failure.
@@ -270,14 +267,14 @@ by descendants after their parent exits; output limits apply independently to st
 ## Sync preview
 
 `sync --dry-run` uses the same bounded source loading, temporary-ban cutoff,
-family computation, external safelist admission, and capacity checks as sync.
+family computation, and capacity checks as sync.
 It reports expanded counts without building kernel entry lists. It cannot
 mutate the firewall, promote caches or clean them up. It acquires the existing
 sync lock nonblocking without creating it, so preview cannot overlap a sync
 that holds the same lock.
 
 The default preview selects local and temporary entries and validated cached
-remote-feed, ASN, and GitHub metadata. `--allow-network` is available only with
+remote-feed and ASN data. `--allow-network` is available only with
 `--dry-run`; it permits the existing source loaders to fetch or resolve into
 bounded in-memory results. Both modes stop on a required source failure and
 return no successful partial totals. Neither mode publishes normalized remote
@@ -294,20 +291,19 @@ reserve those inputs or guarantee enforcement success.
 
 ## Remote cache generations
 
-Validated remote-feed and GitHub metadata writes use a private generation adapter. A complete generation is
+Validated remote-feed writes use a private generation adapter. A complete generation is
 written and synced in a sibling staging directory and atomically published under its content SHA-256 ID.
 The application selects it with an atomically replaced and synced `current.json` manifest only after all
 source semantics and both enabled-family capacities pass, and before either set replacement. Remote feeds are stored below
-`v2/remote/<url-hash>/generations/<sha256>/`; GitHub metadata is stored below
-`v2/github-meta/generations/<sha256>/`. Each manifest names a current and optional previous generation.
+`v2/remote/<url-hash>/generations/<sha256>/`. Each manifest names a current and optional previous generation.
 
 Staging checks each member against its reader's size limit. If serialized
 metadata exceeds 512 KiB, drop the ETag, Last-Modified and validator scope
 and serialize again. A remaining size violation is a staging failure.
 Generation readers validate the manifest, generation identifiers, bounded members, and checksums.
-Sync and preview check remote feeds against their configured URLs and GitHub metadata against its
-configured category scope. Offline lookup enumerates cached remote feeds independently of the current
-feed list, so a removed feed can still produce a match. Readers try the current generation, then
+Sync and preview check remote feeds against their configured URLs. Offline lookup enumerates cached
+remote feeds independently of the current feed list, so a removed feed can still produce a match.
+Readers try the current generation, then
 the previous generation, then the legacy flat-file layout. New writes use only v2, while legacy files remain readable and unchanged for compatibility.
 Promotion selects the current and optional previous generations; removing other generations is best effort,
 so extra unselected directories can remain after success. Incomplete or unselected staging directories are
@@ -330,15 +326,6 @@ remote set accepts at most `max(8192, min(4M, 2000000))` CIDRs. URLs are fetched
 in deterministic chunks of at most five workers so memory retains one chunk
 plus the bounded aggregate. Per-feed rejection uses a compatible selected
 cache; aggregate rejection aborts before enforcement.
-
-GitHub metadata is an externally controlled safelist. Fresh and cached batches
-share the same 4,096-entry, IPv4 `/8`, IPv6 `/16`, and one-sixteenth-per-family
-coverage envelope. The application separately rejects an otherwise valid batch
-when it would erase a nonempty enabled family's blocklist after operator exemptions.
-If independently supplied IPv6 coverage remains, a batch that erases all of it
-is also rejected even when mapped 6to4 entries survive. Try admissible data in
-order from the fresh response, current generation, previous generation, then
-compatible legacy cache. Only an admitted fresh response qualifies for promotion.
 
 ## Validation and release
 

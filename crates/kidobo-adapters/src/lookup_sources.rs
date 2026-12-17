@@ -7,7 +7,6 @@ use thiserror::Error;
 use crate::asn::{AsnError, inspect_cache};
 use crate::blocklist_file::{BLOCKLIST_READ_LIMIT, map_invalid_blocklist_line};
 use crate::cached_sources::visit_remote_sources;
-use crate::github_meta::load_cached_github_meta_safelist;
 use crate::limited_io::read_optional_string_with_limit;
 use crate::source_files::parse_cidr_source_line;
 use crate::source_load::SourceLoadError;
@@ -171,42 +170,6 @@ impl OfflineLookupProvider for ConfigSafelistLookupProvider {
     }
 }
 
-/// Offline provider for a validated GitHub metadata cache.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GithubMetaLookupProvider;
-
-impl OfflineLookupProvider for GithubMetaLookupProvider {
-    fn id(&self) -> &'static str {
-        "github-meta-cache"
-    }
-
-    fn append_offline(
-        &self,
-        context: &OfflineLookupContext<'_>,
-        entries: &mut Vec<LookupSourceEntry>,
-        notices: &mut Vec<Notice>,
-    ) -> Result<(), AppError> {
-        let Some(config) = context
-            .config
-            .filter(|config| config.safe.include_github_meta)
-        else {
-            return Ok(());
-        };
-        let Some(networks) = load_cached_github_meta_safelist(
-            &context.paths.remote_cache_dir,
-            &config.safe.github_meta_url,
-            &config.safe.github_meta_category_mode(),
-        ) else {
-            notices.push(Notice::warning(
-                "lookup GitHub meta safelist cache unavailable; GitHub safelist was not evaluated",
-            ));
-            return Ok(());
-        };
-        append_canonical_entries(context, entries, "safelist:github-meta", networks);
-        Ok(())
-    }
-}
-
 /// Offline provider for non-empty configured ASN caches.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AsnCacheLookupProvider;
@@ -250,7 +213,6 @@ pub fn build_offline_lookup_registry() -> Result<OfflineLookupRegistry, AppError
     registry.register(TemporaryBanLookupProvider)?;
     registry.register(RemoteCacheLookupProvider)?;
     registry.register(ConfigSafelistLookupProvider)?;
-    registry.register(GithubMetaLookupProvider)?;
     registry.register(AsnCacheLookupProvider)?;
     Ok(registry)
 }
@@ -404,7 +366,9 @@ mod tests {
         let paths = test_paths(temp.path());
         fs::create_dir_all(paths.cache_dir.join("asn")).expect("cache dir");
         fs::write(paths.cache_dir.join("asn/as64512.iplist"), "192.0.2.0/24\n").expect("cache");
-        let config = Config::from_toml_str("[ipset]\nset_name = 'kidobo'\n[safe]\ninclude_github_meta = false\n[asn]\nbanned = [64512]\n").expect("config");
+        let config =
+            Config::from_toml_str("[ipset]\nset_name = 'kidobo'\n[asn]\nbanned = [64512]\n")
+                .expect("config");
         let temporary = kidobo_core::temporary_bans::TemporaryBans {
             ips: std::collections::BTreeMap::default(),
             asns: [(64512, 101)].into(),
@@ -453,7 +417,6 @@ mod tests {
                 "temporary-bans",
                 "remote-cache",
                 "config-safelist",
-                "github-meta-cache",
                 "asn-cache",
             ]
         );
@@ -709,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_all_configured_safelist_and_cached_asn_sources() {
+    fn loads_static_safelist_and_configured_asn_caches() {
         let temp = TempDir::new().expect("tempdir");
         let paths = test_paths(temp.path());
         let config = Config::from_toml_str(
@@ -718,25 +681,12 @@ mod tests {
              enable_ipv6 = false\n\
              [safe]\n\
              ips = ['10.0.0.0/24', '2001:db8::/64']\n\
-             include_github_meta = true\n\
-             github_meta_categories = ['api']\n\
              [asn]\n\
              banned = [64512, 64513]\n",
         )
         .expect("valid config");
 
-        fs::create_dir_all(&paths.remote_cache_dir).expect("mkdir remote cache");
         fs::create_dir_all(paths.cache_dir.join("asn")).expect("mkdir ASN cache");
-        fs::write(
-            paths.remote_cache_dir.join("github-meta.raw.json"),
-            r#"{"api":["192.0.2.0/24","2001:db8:1::/64"]}"#,
-        )
-        .expect("write GitHub cache");
-        fs::write(
-            paths.remote_cache_dir.join("github-meta.categories.json"),
-            r#"{"mode":"selected","categories":["api"]}"#,
-        )
-        .expect("write GitHub category cache");
         fs::write(
             paths.cache_dir.join("asn/as64512.iplist"),
             "# kidobo-asn-cache-v1\n198.51.100.0/24\n192.0.2.0/24\n2001:db8:2::/64\n",
@@ -769,8 +719,6 @@ mod tests {
                 ("asn:AS64513", "203.0.113.0/24"),
                 ("safelist:config", "10.0.0.0/24"),
                 ("safelist:config", "2001:db8::/64"),
-                ("safelist:github-meta", "192.0.2.0/24"),
-                ("safelist:github-meta", "2001:db8:1::/64"),
             ]
         );
     }
@@ -783,8 +731,7 @@ mod tests {
             "[ipset]\n\
              set_name = 'kidobo'\n\
              [safe]\n\
-             ips = ['192.0.2.0/24']\n\
-             include_github_meta = false\n",
+             ips = ['192.0.2.0/24']\n",
         )
         .expect("valid config");
 
@@ -796,56 +743,12 @@ mod tests {
     }
 
     #[test]
-    fn github_safelist_respects_custom_url_and_selected_categories() {
-        let temp = TempDir::new().expect("tempdir");
-        let paths = test_paths(temp.path());
-        let github_meta_url = "https://example.com/meta.json";
-        let config = Config::from_toml_str(&format!(
-            "[ipset]\n\
-             set_name = 'kidobo'\n\
-             [safe]\n\
-             include_github_meta = true\n\
-             github_meta_url = '{github_meta_url}'\n\
-             github_meta_categories = ['api']\n"
-        ))
-        .expect("valid config");
-        let raw = br#"{"api":["192.0.2.0/24"],"actions":["198.51.100.0/24"]}"#;
-
-        fs::create_dir_all(&paths.remote_cache_dir).expect("mkdir remote cache");
-        fs::write(paths.remote_cache_dir.join("github-meta.raw.json"), raw)
-            .expect("write GitHub cache");
-        fs::write(
-            paths.remote_cache_dir.join("github-meta.meta.json"),
-            format!(
-                r#"{{"url":"{github_meta_url}","etag":null,"last_modified":null,"sha256_raw":"{}"}}"#,
-                sha256_hex(raw)
-            ),
-        )
-        .expect("write GitHub metadata");
-        fs::write(
-            paths.remote_cache_dir.join("github-meta.categories.json"),
-            r#"{"mode":"selected","categories":["api"]}"#,
-        )
-        .expect("write GitHub category cache");
-
-        let entries = load_registry_sources(&paths, Some(&config)).expect("load sources");
-        let rendered = entries
-            .iter()
-            .map(|entry| (entry.source_label.as_ref(), entry.source_line.as_str()))
-            .collect::<Vec<_>>();
-
-        assert_eq!(rendered, vec![("safelist:github-meta", "192.0.2.0/24")]);
-    }
-
-    #[test]
     fn missing_configured_asn_cache_is_not_resolved_or_globbed() {
         let temp = TempDir::new().expect("tempdir");
         let paths = test_paths(temp.path());
         let config = Config::from_toml_str(
             "[ipset]\n\
              set_name = 'kidobo'\n\
-             [safe]\n\
-             include_github_meta = false\n\
              [asn]\n\
              banned = [64512]\n",
         )
@@ -857,36 +760,6 @@ mod tests {
             "203.0.113.0/24\n",
         )
         .expect("write unconfigured ASN cache");
-
-        let entries = load_registry_sources(&paths, Some(&config)).expect("load sources");
-
-        assert_eq!(entries.len(), 0);
-    }
-
-    #[test]
-    fn disabled_github_safelist_cache_is_not_loaded() {
-        let temp = TempDir::new().expect("tempdir");
-        let paths = test_paths(temp.path());
-        let config = Config::from_toml_str(
-            "[ipset]\n\
-             set_name = 'kidobo'\n\
-             [safe]\n\
-             include_github_meta = false\n\
-             github_meta_categories = ['api']\n",
-        )
-        .expect("valid config");
-
-        fs::create_dir_all(&paths.remote_cache_dir).expect("mkdir remote cache");
-        fs::write(
-            paths.remote_cache_dir.join("github-meta.raw.json"),
-            r#"{"api":["192.0.2.0/24"]}"#,
-        )
-        .expect("write GitHub cache");
-        fs::write(
-            paths.remote_cache_dir.join("github-meta.categories.json"),
-            r#"{"mode":"selected","categories":["api"]}"#,
-        )
-        .expect("write GitHub category cache");
 
         let entries = load_registry_sources(&paths, Some(&config)).expect("load sources");
 

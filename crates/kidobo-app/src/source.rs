@@ -18,8 +18,6 @@ pub enum SourceRole {
     Candidate,
     /// Networks are carved out of candidate ranges.
     Safelist,
-    /// Externally controlled networks are carved out only after admission checks.
-    ExternalSafelist,
 }
 
 /// Whether a source failure aborts synchronization.
@@ -29,7 +27,7 @@ pub enum FailurePolicy {
     Required,
     /// Continue with a warning when the source is unavailable. Interruption and aggregate or
     /// preview source budget errors are always fatal. After a cache staging failure, sync can
-    /// continue only if a cached fallback passes admission.
+    /// continue only with a validated cached fallback.
     BestEffort,
 }
 
@@ -134,7 +132,7 @@ pub enum SourceProvenance {
     Network,
     /// Validated cache, including a successful conditional HTTP response.
     Cache,
-    /// Validated cache retained after an unsuccessful refresh or rejected primary batch.
+    /// Validated cache retained after an unsuccessful refresh.
     FallbackCache,
     /// No usable source data was available.
     Unavailable,
@@ -175,17 +173,13 @@ pub trait PendingCachePromotion: Send {
     fn promote(self: Box<Self>) -> std::io::Result<()>;
 }
 
-/// Primary source data, ordered validated fallbacks, and deferred cache selections.
+/// Validated source data and deferred cache selections.
 #[derive(Default)]
 pub struct SyncSourceLoad {
-    /// Preferred batch for this synchronization attempt.
-    pub primary: SyncSourceBatch,
-    /// Previously selected compatible batches, ordered newest first.
-    pub fallback: Vec<SyncSourceBatch>,
+    /// Networks and notices selected by the provider.
+    pub batch: SyncSourceBatch,
     /// Cache manifests selected only after semantic and capacity preflight succeeds.
     pub pending_promotions: Vec<Box<dyn PendingCachePromotion>>,
-    /// Persistence failure that must abort sync if no cached batch passes admission.
-    pub fallback_failure: Option<AppError>,
     /// Load evidence for individual sources, in deterministic evaluation order.
     pub observations: Vec<SourceObservation>,
 }
@@ -193,13 +187,10 @@ pub struct SyncSourceLoad {
 impl SyncSourceLoad {
     #[must_use]
     /// Wraps a source batch that has no deferred cache work.
-    pub fn ready(primary: SyncSourceBatch) -> Self {
+    pub fn ready(batch: SyncSourceBatch) -> Self {
         Self {
-            primary,
-            fallback: Vec::new(),
-            pending_promotions: Vec::new(),
-            fallback_failure: None,
-            observations: Vec::new(),
+            batch,
+            ..Self::default()
         }
     }
 }

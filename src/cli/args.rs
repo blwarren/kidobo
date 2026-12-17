@@ -312,7 +312,7 @@ pub enum Command {
     },
     #[command(
         about = "Best-effort cleanup of kidobo runtime state",
-        long_about = "Remove Kidobo's managed firewall rules, address sets, and all source caches. Both forms clear cached remote feeds, GitHub metadata, and ASN prefixes. Saved bans, temporary bans, configuration, and ASN usage history remain. --cache-only preserves live enforcement.",
+        long_about = "Remove Kidobo's managed firewall rules, address sets, and all source caches. Both forms clear cached remote feeds and ASN prefixes. Saved bans, temporary bans, configuration, and ASN usage history remain. --cache-only preserves live enforcement.",
         after_help = "Examples: sudo kidobo flush --yes\n          kidobo flush --cache-only"
     )]
     Flush {

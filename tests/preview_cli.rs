@@ -184,7 +184,7 @@ fn inventory(root: &Path) -> Vec<InventoryEntry> {
     entries
 }
 
-fn fixture_config(url: Option<&str>, asns: &[u32], include_github: bool) -> String {
+fn fixture_config(url: Option<&str>, asns: &[u32]) -> String {
     let feeds = url.map_or_else(String::new, |url| format!("urls = ['{url}']\n"));
     let asns = asns
         .iter()
@@ -192,7 +192,7 @@ fn fixture_config(url: Option<&str>, asns: &[u32], include_github: bool) -> Stri
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "[ipset]\nset_name = 'kidobo'\nmaxelem = 100\n[safe]\ninclude_github_meta = {include_github}\ngithub_meta_categories = ['api']\n[remote]\n{feeds}timeout_secs = 2\n[asn]\nproviders = ['bgpq4']\nbanned = [{asns}]\ncache_stale_after_secs = 86400\n"
+        "[ipset]\nset_name = 'kidobo'\nmaxelem = 100\n[safe]\n[remote]\n{feeds}timeout_secs = 2\n[asn]\nproviders = ['bgpq4']\nbanned = [{asns}]\ncache_stale_after_secs = 86400\n"
     )
 }
 
@@ -211,6 +211,19 @@ fn write_remote_generation(fixture: &Fixture, url: &str, entries: &str) -> PathB
         ("meta.json", metadata.as_bytes()),
         ("raw", raw),
     ];
+    let store = fixture
+        .root
+        .join("cache/remote/v2/remote")
+        .join(kidobo_adapters::http_cache::url_hash_prefix(url));
+    write_generation(&store, &files);
+    let orphan = store.join("generations/.staging-orphan-42");
+    fs::create_dir_all(&orphan).expect("create orphan cache stage");
+    fs::write(orphan.join("sentinel"), "must remain untouched\n").expect("write stage sentinel");
+    store
+}
+
+// Members are supplied in name order, as in a published v2 generation.
+fn write_generation(store: &Path, files: &[(&str, &[u8])]) {
     let mut hasher = Sha256::new();
     for (name, bytes) in files {
         hasher.update(name.len().to_le_bytes());
@@ -219,24 +232,16 @@ fn write_remote_generation(fixture: &Fixture, url: &str, entries: &str) -> PathB
         hasher.update(bytes);
     }
     let generation = kidobo_adapters::hash::hex_lower(&hasher.finalize());
-    let store = fixture
-        .root
-        .join("cache/remote/v2/remote")
-        .join(kidobo_adapters::http_cache::url_hash_prefix(url));
     let generation_dir = store.join("generations").join(&generation);
     fs::create_dir_all(&generation_dir).expect("create cache generation");
-    fs::write(generation_dir.join("iplist"), entries).expect("write generation iplist");
-    fs::write(generation_dir.join("meta.json"), metadata).expect("write generation metadata");
-    fs::write(generation_dir.join("raw"), raw).expect("write generation raw data");
+    for (name, bytes) in files {
+        fs::write(generation_dir.join(name), bytes).expect("write generation member");
+    }
     fs::write(
         store.join("current.json"),
         serde_json::json!({"version": 2, "current": generation, "previous": null}).to_string(),
     )
     .expect("write current manifest");
-    let orphan = store.join("generations/.staging-orphan-42");
-    fs::create_dir_all(&orphan).expect("create orphan cache stage");
-    fs::write(orphan.join("sentinel"), "must remain untouched\n").expect("write stage sentinel");
-    store
 }
 
 fn write_offline_caches(fixture: &Fixture) {
@@ -252,18 +257,23 @@ fn write_offline_caches(fixture: &Fixture) {
         "203.0.113.128/25\n2001:db8::/64\n",
         Duration::ZERO,
     );
-    fs::write(
-        fixture.root.join("cache/remote/github-meta.raw.json"),
-        r#"{"api":["192.0.2.0/26"]}"#,
-    )
-    .expect("write GitHub cache");
-    fs::write(
-        fixture
-            .root
-            .join("cache/remote/github-meta.categories.json"),
-        r#"{"mode":"selected","categories":["api"]}"#,
-    )
-    .expect("write GitHub category cache");
+    let raw = br#"{"api":["192.0.2.0/26"]}"#;
+    let metadata = serde_json::json!({
+        "url": "https://api.github.com/meta",
+        "sha256_raw": kidobo_adapters::hash::sha256_hex(raw),
+    })
+    .to_string();
+    write_generation(
+        &fixture.root.join("cache/remote/v2/github-meta"),
+        &[
+            (
+                "categories.json",
+                br#"{"mode":"selected","categories":["api"]}"#,
+            ),
+            ("meta.json", metadata.as_bytes()),
+            ("raw.json", raw),
+        ],
+    );
     let expiry = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock after epoch")
@@ -569,7 +579,7 @@ fn preview_rejects_oversized_ipset_timeouts_before_fetch_or_enforcement() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fetch sentinel");
         let address = listener.local_addr().expect("fetch sentinel address");
         let url = format!("http://{address}/feed");
-        let config = fixture_config(Some(&url), &[], false).replace(
+        let config = fixture_config(Some(&url), &[]).replace(
             "maxelem = 100",
             &format!("maxelem = 100\ntimeout = {timeout}"),
         );
@@ -630,10 +640,10 @@ fn allow_network_requires_a_dry_run_and_usage_errors_do_not_call_tools() {
 }
 
 #[test]
-fn offline_preview_uses_validated_local_remote_asn_github_and_temporary_inputs_read_only() {
-    let config = fixture_config(Some(FEED_URL), &[64512], true)
+fn offline_preview_ignores_retired_github_generation_without_changing_any_inputs() {
+    let config = fixture_config(Some(FEED_URL), &[64512])
         .replace("[ipset]", "[firewall]\nenable_6to4 = true\n[ipset]")
-        .replace("[safe]", "[safe]\nips = ['198.51.100.0/27']");
+        .replace("[safe]", "[safe]\nips = ['198.51.100.0/27']\ninclude_github_meta = true\ngithub_meta_categories = ['api']");
     let fixture = Fixture::new(&config, "192.0.2.0/24\n");
     write_offline_caches(&fixture);
     let before = inventory(&fixture.root);
@@ -648,17 +658,16 @@ fn offline_preview_uses_validated_local_remote_asn_github_and_temporary_inputs_r
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // Two local and three remote ranges survive the exemptions. The ASN and active
-    // host add one each, with seven 6to4 mappings plus the ASN's native IPv6 range.
+    // The local /24 stays intact. Three carved remote ranges, one ASN range and
+    // one active host bring IPv4 to six. IPv6 adds the ASN's native range to six mapped sites.
     for expected in [
-        ["IPv4", "7", "7"],
-        ["IPv6", "8", "8"],
+        ["IPv4", "6", "6"],
+        ["IPv6", "7", "7"],
         ["local-blocklist", "Saved", "source"],
         ["temporary-blocklist", "Saved", "source"],
         ["config-safelist", "Saved", "source"],
         [FEED_URL, "Validated", "cache"],
         ["AS64512", "Validated", "cache"],
-        ["github-metadata", "Validated", "cache"],
     ] {
         assert_eq!(
             stdout
@@ -669,6 +678,14 @@ fn offline_preview_uses_validated_local_remote_asn_github_and_temporary_inputs_r
             "expected one preview row {expected:?} in:\n{stdout}"
         );
     }
+    assert!(!stdout.contains("github-metadata"));
+    assert_eq!(
+        stdout
+            .matches("GitHub metadata safelisting has been removed")
+            .count(),
+        1,
+        "{stdout}"
+    );
     assert!(stdout.contains("Source evidence"));
     assert_eq!(stdout.matches("Preview completed in").count(), 1);
     assert_eq!(stdout.matches("Next:").count(), 1);
@@ -694,7 +711,7 @@ fn offline_preview_uses_validated_local_remote_asn_github_and_temporary_inputs_r
 
 #[test]
 fn offline_preview_groups_old_ripe_snapshots_without_duplicate_stale_notices() {
-    let config = fixture_config(None, &[64512, 64513], false).replace("'bgpq4'", "'ripe'");
+    let config = fixture_config(None, &[64512, 64513]).replace("'bgpq4'", "'ripe'");
     let fixture = Fixture::new(&config, "");
     for asn in [64512, 64513] {
         let metadata = serde_json::json!({
@@ -733,7 +750,7 @@ fn offline_preview_groups_old_ripe_snapshots_without_duplicate_stale_notices() {
 
 #[test]
 fn offline_preview_fails_without_required_asn_cache_without_partial_success() {
-    let fixture = Fixture::new(&fixture_config(None, &[64512], false), "203.0.113.0/24\n");
+    let fixture = Fixture::new(&fixture_config(None, &[64512]), "203.0.113.0/24\n");
     let before = inventory(&fixture.root);
     let output = fixture.run(&["sync", "--dry-run"]);
     let after = inventory(&fixture.root);
@@ -756,14 +773,14 @@ fn offline_preview_fails_without_required_asn_cache_without_partial_success() {
 
 #[test]
 fn default_preview_keeps_a_blanket_six_to_four_ban_intact() {
-    let config = fixture_config(None, &[], false)
+    let config = fixture_config(None, &[])
         .replace("maxelem = 100", "maxelem = 1")
         .replace("[safe]", "[safe]\nips = ['203.0.113.7']");
     let fixture = Fixture::new(&config, "192.0.2.0/24\n2002::/16\n");
     let output = fixture.run(&["sync", "--dry-run"]);
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for source in ["remote-feeds", "github-metadata", "asn-bans"] {
+    for source in ["remote-feeds", "asn-bans"] {
         assert!(
             stdout
                 .lines()
@@ -783,7 +800,7 @@ fn default_preview_keeps_a_blanket_six_to_four_ban_intact() {
 
 #[test]
 fn preview_rejects_ipv6_capacity_exceeded_by_six_to_four_entries() {
-    let config = fixture_config(None, &[], false).replace(
+    let config = fixture_config(None, &[]).replace(
         "maxelem = 100",
         "maxelem = 1\n[firewall]\nenable_6to4 = true",
     );
@@ -807,7 +824,7 @@ fn online_preview_uses_only_the_loopback_feed_and_in_memory_bgpq_result() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback-only test feed");
     let address = listener.local_addr().expect("loopback test feed address");
     let url = format!("http://127.0.0.1:{}/feed", address.port());
-    let config = fixture_config(Some(&url), &[64512], false).replace(
+    let config = fixture_config(Some(&url), &[64512]).replace(
         "cache_stale_after_secs = 86400",
         "cache_stale_after_secs = 1",
     );
@@ -879,10 +896,7 @@ fn online_preview_failure_does_not_publish_a_fallback_or_partial_totals() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback-only test feed");
     let address = listener.local_addr().expect("loopback test feed address");
     let url = format!("http://127.0.0.1:{}/feed", address.port());
-    let fixture = Fixture::new(
-        &fixture_config(Some(&url), &[64512], false),
-        "203.0.113.0/24\n",
-    );
+    let fixture = Fixture::new(&fixture_config(Some(&url), &[64512]), "203.0.113.0/24\n");
     write_remote_generation(&fixture, &url, "198.51.100.0/24\n");
     fs::write(
         fixture.root.join("cache/blocklist-normalize.fast-state"),
@@ -921,7 +935,7 @@ fn sigint_during_loopback_preview_leaves_all_files_and_metadata_unchanged() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback-only test feed");
     let address = listener.local_addr().expect("loopback test feed address");
     let url = format!("http://127.0.0.1:{}/feed", address.port());
-    let fixture = Fixture::new(&fixture_config(Some(&url), &[], false), "203.0.113.0/24\n");
+    let fixture = Fixture::new(&fixture_config(Some(&url), &[]), "203.0.113.0/24\n");
     write_remote_generation(&fixture, &url, "198.51.100.0/24\n");
     fs::write(
         fixture.root.join("cache/blocklist-normalize.fast-state"),
@@ -993,7 +1007,7 @@ fn sigint_during_loopback_preview_leaves_all_files_and_metadata_unchanged() {
 
 #[test]
 fn preview_requires_an_existing_uncontended_lock_without_creating_one() {
-    let missing = Fixture::new(&fixture_config(None, &[], false), "");
+    let missing = Fixture::new(&fixture_config(None, &[]), "");
     fs::remove_file(missing.root.join("cache/sync.lock")).expect("remove sync lock");
     let before = inventory(&missing.root);
     let missing_output = missing.run(&["sync", "--dry-run"]);
@@ -1007,7 +1021,7 @@ fn preview_requires_an_existing_uncontended_lock_without_creating_one() {
     assert_eq!(before, inventory(&missing.root));
     assert_eq!(missing.log(), "");
 
-    let contended = Fixture::new(&fixture_config(None, &[], false), "");
+    let contended = Fixture::new(&fixture_config(None, &[]), "");
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)

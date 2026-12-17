@@ -30,12 +30,6 @@ pub const IPSET_TIMEOUT_SECS_MAX: u32 = 2_147_483;
 pub const DEFAULT_REMOTE_TIMEOUT_SECS: u32 = 30;
 /// Default age after which an ASN cache is eligible for refresh.
 pub const DEFAULT_ASN_CACHE_STALE_AFTER_SECS: u32 = 24 * 60 * 60;
-/// Whether GitHub metadata networks are included by default.
-pub const DEFAULT_INCLUDE_GITHUB_META: bool = true;
-/// GitHub metadata categories included when no explicit category list is configured.
-pub const DEFAULT_GITHUB_META_CATEGORIES: [&str; 4] = ["api", "git", "hooks", "packages"];
-/// Default GitHub metadata API endpoint.
-pub const DEFAULT_GITHUB_META_URL: &str = "https://api.github.com/meta";
 /// Maximum accepted remote request timeout.
 pub const REMOTE_TIMEOUT_SECS_MAX: u32 = 3600;
 /// Maximum accepted ASN cache refresh interval.
@@ -233,17 +227,17 @@ pub enum FirewallAction {
     Reject,
 }
 
-/// Safelist and GitHub metadata configuration.
+/// Operator exemptions and explicitly supplied legacy settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafeConfig {
     /// Explicit CIDRs that must be removed from effective blocklists.
     pub ips: Vec<CanonicalCidr>,
-    /// Whether GitHub metadata CIDRs participate in safelisting.
-    pub include_github_meta: bool,
-    /// Configured GitHub metadata endpoint.
-    pub github_meta_url: String,
-    /// Category selection; `None` uses defaults and an empty list selects all categories.
-    pub github_meta_categories: Option<Vec<String>>,
+    /// Retired switch retained for upgrade warnings and configuration display.
+    pub legacy_include_github_meta: Option<bool>,
+    /// Retired URL retained for configuration display only.
+    pub legacy_github_meta_url: Option<String>,
+    /// Retired categories retained for configuration display only.
+    pub legacy_github_meta_categories: Option<Vec<String>>,
 }
 
 /// Remote blocklist configuration.
@@ -284,29 +278,6 @@ pub struct AsnConfig {
     pub providers: Vec<AsnProvider>,
     /// Age after which cached ASN prefixes should be refreshed.
     pub cache_stale_after_secs: AsnCacheStaleAfterSecs,
-}
-
-/// Interpreted GitHub metadata category selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GithubMetaCategoryMode {
-    /// Use Kidobo's documented default category set.
-    Default,
-    /// Accept every network category returned by the endpoint.
-    All,
-    /// Accept only the listed category names.
-    Explicit(Vec<String>),
-}
-
-impl SafeConfig {
-    #[must_use]
-    /// Resolves the compatibility-sensitive optional category representation.
-    pub fn github_meta_category_mode(&self) -> GithubMetaCategoryMode {
-        match &self.github_meta_categories {
-            None => GithubMetaCategoryMode::Default,
-            Some(values) if values.is_empty() => GithubMetaCategoryMode::All,
-            Some(values) => GithubMetaCategoryMode::Explicit(values.clone()),
-        }
-    }
 }
 
 /// Error produced while parsing or validating configuration text.
@@ -515,18 +486,15 @@ fn parse_safe(raw: RawSafeConfig) -> Result<SafeConfig, ConfigError> {
         }
     }
 
-    let include_github_meta = raw
-        .include_github_meta
-        .unwrap_or(DEFAULT_INCLUDE_GITHUB_META);
-
-    let github_meta_url = match raw.github_meta_url {
-        Some(value) => {
+    // Validate retired keys for older configurations without supplying active defaults.
+    let github_meta_url = raw
+        .github_meta_url
+        .map(|value| {
             let parsed = non_empty(&value, "safe.github_meta_url")?;
             validate_http_url(parsed, "safe.github_meta_url")?;
-            parsed.to_owned()
-        }
-        None => DEFAULT_GITHUB_META_URL.to_string(),
-    };
+            Ok::<_, ConfigError>(parsed.to_owned())
+        })
+        .transpose()?;
 
     let github_meta_categories = match raw.github_meta_categories {
         None => None,
@@ -541,9 +509,9 @@ fn parse_safe(raw: RawSafeConfig) -> Result<SafeConfig, ConfigError> {
 
     Ok(SafeConfig {
         ips,
-        include_github_meta,
-        github_meta_url,
-        github_meta_categories,
+        legacy_include_github_meta: raw.include_github_meta,
+        legacy_github_meta_url: github_meta_url,
+        legacy_github_meta_categories: github_meta_categories,
     })
 }
 
@@ -629,7 +597,7 @@ mod tests {
 
     use super::{
         AsnCacheStaleAfterSecs, AsnProvider, Config, ConfigError, FirewallAction, FirewallBackend,
-        GithubMetaCategoryMode, HashsizePow2, MaxElem, RemoteTimeoutSecs,
+        HashsizePow2, MaxElem, RemoteTimeoutSecs,
     };
     use crate::config_validation::validate_ipset_set_name;
 
@@ -668,12 +636,9 @@ mod tests {
         assert_eq!(config.ipset.maxelem.get(), 500_000);
         assert_eq!(config.ipset.timeout, 0);
         assert_eq!(config.safe.ips.len(), 0);
-        assert!(config.safe.include_github_meta);
-        assert_eq!(config.safe.github_meta_url, "https://api.github.com/meta");
-        assert_eq!(
-            config.safe.github_meta_category_mode(),
-            GithubMetaCategoryMode::Default
-        );
+        assert_eq!(config.safe.legacy_include_github_meta, None);
+        assert_eq!(config.safe.legacy_github_meta_url, None);
+        assert_eq!(config.safe.legacy_github_meta_categories, None);
         assert_eq!(config.remote.urls, Vec::<String>::new());
         assert_eq!(config.remote.timeout_secs.get(), 30);
         assert_eq!(config.asn.banned.len(), 0);
@@ -724,9 +689,12 @@ mod tests {
             config.safe.ips,
             vec![CanonicalCidr::V4(Ipv4Cidr::from_parts(0x0a00_0001, 32))]
         );
-        assert_eq!(config.safe.github_meta_url, "https://example.com/meta");
         assert_eq!(
-            config.safe.github_meta_categories,
+            config.safe.legacy_github_meta_url.as_deref(),
+            Some("https://example.com/meta")
+        );
+        assert_eq!(
+            config.safe.legacy_github_meta_categories,
             Some(vec!["api".to_string(), "hooks".to_string()])
         );
         assert_eq!(config.remote.urls, ["https://example.com/list.txt"]);
@@ -911,16 +879,13 @@ mod tests {
     }
 
     #[test]
-    fn safe_empty_categories_means_all() {
+    fn legacy_empty_categories_are_accepted() {
         let config = Config::from_toml_str(
             "[ipset]\nset_name='kidobo'\n[safe]\ngithub_meta_categories=[]\n",
         )
         .expect("parse");
 
-        assert_eq!(
-            config.safe.github_meta_category_mode(),
-            GithubMetaCategoryMode::All
-        );
+        assert_eq!(config.safe.legacy_github_meta_categories, Some(Vec::new()));
     }
 
     #[test]
@@ -937,16 +902,15 @@ mod tests {
     }
 
     #[test]
-    fn safe_explicit_categories_are_preserved() {
-        let config = Config::from_toml_str(
-            "[ipset]\nset_name='kidobo'\n[safe]\ngithub_meta_categories=['api','hooks']\n",
-        )
-        .expect("parse");
-
-        assert_eq!(
-            config.safe.github_meta_category_mode(),
-            GithubMetaCategoryMode::Explicit(vec!["api".to_string(), "hooks".to_string()])
-        );
+    fn legacy_safelist_keys_still_require_their_original_types() {
+        for invalid in [
+            "include_github_meta='true'",
+            "github_meta_categories='api'",
+            "github_meta_url=false",
+        ] {
+            let text = format!("[ipset]\nset_name='kidobo'\n[safe]\n{invalid}\n");
+            Config::from_toml_str(&text).expect_err("invalid legacy setting");
+        }
     }
 
     #[test]
@@ -1334,7 +1298,10 @@ mod tests {
             config.safe.ips,
             vec![CanonicalCidr::V4(Ipv4Cidr::from_parts(0x0a00_0001, 32))]
         );
-        assert_eq!(config.safe.github_meta_url, "https://example.com/meta");
+        assert_eq!(
+            config.safe.legacy_github_meta_url.as_deref(),
+            Some("https://example.com/meta")
+        );
         assert_eq!(
             config.remote.urls,
             vec!["https://example.com/list.txt".to_string()]
@@ -1356,8 +1323,11 @@ mod tests {
 
         assert_eq!(config.ipset.set_name, "kidobo");
         assert!(!config.ipset.enable_ipv6);
-        assert!(!config.safe.include_github_meta);
-        assert_eq!(config.safe.github_meta_url, "https://example.com/meta");
+        assert_eq!(config.safe.legacy_include_github_meta, Some(false));
+        assert_eq!(
+            config.safe.legacy_github_meta_url.as_deref(),
+            Some("https://example.com/meta")
+        );
         assert_eq!(
             config.remote.urls,
             vec!["https://example.com/list.txt".to_string()]

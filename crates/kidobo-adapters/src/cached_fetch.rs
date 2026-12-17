@@ -52,29 +52,6 @@ pub(crate) fn parse_json_lossy<T: DeserializeOwned>(
     }
 }
 
-#[must_use]
-/// Reads bounded optional bytes and validates an optional SHA-256 checksum.
-///
-/// Missing, unreadable, or mismatched cache data is logged and returned as `None`.
-pub fn read_validated_bytes_lossy(
-    path: &Path,
-    read_limit: usize,
-    description: &str,
-    expected_sha256: Option<&str>,
-    mismatch_subject: &str,
-    ignored_label: &str,
-) -> Option<Vec<u8>> {
-    let bytes = read_optional_bytes_lossy(path, read_limit, description)?;
-
-    if expected_sha256.is_some_and(|expected| {
-        !cache_hash_matches(&bytes, expected, path, mismatch_subject, ignored_label)
-    }) {
-        return None;
-    }
-
-    Some(bytes)
-}
-
 pub(crate) fn cache_hash_matches(
     bytes: &[u8],
     expected_sha256: &str,
@@ -99,42 +76,11 @@ mod tests {
     use serde::Deserialize;
     use tempfile::TempDir;
 
-    use super::{read_optional_bytes_lossy, read_optional_json_lossy, read_validated_bytes_lossy};
+    use super::{read_optional_bytes_lossy, read_optional_json_lossy};
 
     #[derive(Debug, Deserialize, PartialEq, Eq)]
     struct SampleJson {
         value: String,
-    }
-
-    #[test]
-    fn validated_cache_accepts_matching_or_absent_hash_and_rejects_mismatch() {
-        let temp = TempDir::new().expect("tempdir");
-        let path = temp.path().join("raw.json");
-        fs::write(&path, b"raw-body").expect("write raw");
-
-        for expected_hash in [
-            None,
-            Some(crate::hash::sha256_hex(b"raw-body")),
-            Some("not-the-right-hash".into()),
-        ] {
-            let result = read_validated_bytes_lossy(
-                &path,
-                1024,
-                "raw cache file",
-                expected_hash.as_deref(),
-                "raw cache",
-                "body",
-            );
-
-            assert_eq!(
-                result,
-                if expected_hash.as_deref() == Some("not-the-right-hash") {
-                    None
-                } else {
-                    Some(b"raw-body".to_vec())
-                }
-            );
-        }
     }
 
     #[test]
