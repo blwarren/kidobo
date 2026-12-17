@@ -1,6 +1,7 @@
 //! Family-separated parsing, interval arithmetic, collapse, and safelist subtraction.
 
 use std::net::IpAddr;
+use std::ops::{Add, Sub};
 
 pub use crate::network_types::{CanonicalCidr, FamilyCidrs, Ipv4Cidr, Ipv6Cidr};
 use crate::network_types::{ipv4_host_mask, ipv6_host_mask};
@@ -8,16 +9,13 @@ use crate::network_types::{ipv4_host_mask, ipv6_host_mask};
 use crate::network_types::{ipv4_mask, ipv6_mask};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct IntervalU32 {
-    pub start: u32,
-    pub end: u32,
+pub(crate) struct Interval<T> {
+    pub start: T,
+    pub end: T,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct IntervalU128 {
-    pub start: u128,
-    pub end: u128,
-}
+pub(crate) type IntervalU32 = Interval<u32>;
+pub(crate) type IntervalU128 = Interval<u128>;
 
 impl From<Ipv4Cidr> for IntervalU32 {
     fn from(cidr: Ipv4Cidr) -> Self {
@@ -174,7 +172,7 @@ pub fn subtract_safelist_ipv4(candidates: &[Ipv4Cidr], safelist: &[Ipv4Cidr]) ->
             .collect::<Vec<_>>(),
     );
 
-    let carved = subtract_intervals_u32_merged(candidate_intervals, &safe_intervals);
+    let carved = subtract_intervals_merged(candidate_intervals, &safe_intervals);
     intervals_to_ipv4_cidrs_from_merged(&carved)
 }
 
@@ -196,7 +194,7 @@ pub fn subtract_safelist_ipv6(candidates: &[Ipv6Cidr], safelist: &[Ipv6Cidr]) ->
             .collect::<Vec<_>>(),
     );
 
-    let carved = subtract_intervals_u128_merged(candidate_intervals, &safe_intervals);
+    let carved = subtract_intervals_merged(candidate_intervals, &safe_intervals);
     intervals_to_ipv6_cidrs_from_merged(&carved)
 }
 
@@ -418,125 +416,42 @@ pub(crate) fn merge_intervals_u128_owned(mut intervals: Vec<IntervalU128>) -> Ve
     })
 }
 
-fn subtract_intervals_u32_merged(
-    base: Vec<IntervalU32>,
-    carve: &[IntervalU32],
-) -> Vec<IntervalU32> {
+// Both inputs contain sorted, merged intervals with inclusive endpoints.
+// A carve that reaches the end of one base interval may overlap the next.
+// Inlining this sweep slowed IPv4 subtraction in the core_perf benchmarks.
+#[inline(never)]
+fn subtract_intervals_merged<T>(base: Vec<Interval<T>>, carve: &[Interval<T>]) -> Vec<Interval<T>>
+where
+    T: Copy + Ord + From<u8> + Add<Output = T> + Sub<Output = T>,
+{
     if base.is_empty() || carve.is_empty() {
         return base;
     }
 
+    let one = T::from(1);
     let mut result = Vec::with_capacity(base.len());
-    let mut carve_idx = 0_usize;
+    let mut remaining = carve;
 
-    for base_interval in base {
-        while carve
-            .get(carve_idx)
-            .is_some_and(|interval| interval.end < base_interval.start)
-        {
-            carve_idx += 1;
-        }
-
-        let mut next_start = base_interval.start;
-        let mut idx = carve_idx;
-        let mut fully_carved = false;
-
-        while let Some(&carve_interval) = carve.get(idx) {
-            if carve_interval.start > base_interval.end {
+    'base: for mut interval in base {
+        while let Some((cut, rest)) = remaining.split_first() {
+            if cut.start > interval.end {
                 break;
             }
-
-            if carve_interval.end < next_start {
-                idx += 1;
-                continue;
-            }
-
-            if carve_interval.start > next_start {
-                result.push(IntervalU32 {
-                    start: next_start,
-                    end: carve_interval.start - 1,
+            if cut.start > interval.start {
+                result.push(Interval {
+                    start: interval.start,
+                    end: cut.start - one,
                 });
             }
-
-            if carve_interval.end >= base_interval.end {
-                fully_carved = true;
-                break;
+            if cut.end >= interval.end {
+                continue 'base;
             }
-
-            next_start = carve_interval.end + 1;
-            idx += 1;
-        }
-
-        if !fully_carved && next_start <= base_interval.end {
-            result.push(IntervalU32 {
-                start: next_start,
-                end: base_interval.end,
-            });
-        }
-
-        carve_idx = idx;
-    }
-
-    result
-}
-
-fn subtract_intervals_u128_merged(
-    base: Vec<IntervalU128>,
-    carve: &[IntervalU128],
-) -> Vec<IntervalU128> {
-    if base.is_empty() || carve.is_empty() {
-        return base;
-    }
-
-    let mut result = Vec::with_capacity(base.len());
-    let mut carve_idx = 0_usize;
-
-    for base_interval in base {
-        while carve
-            .get(carve_idx)
-            .is_some_and(|interval| interval.end < base_interval.start)
-        {
-            carve_idx += 1;
-        }
-
-        let mut next_start = base_interval.start;
-        let mut idx = carve_idx;
-        let mut fully_carved = false;
-
-        while let Some(&carve_interval) = carve.get(idx) {
-            if carve_interval.start > base_interval.end {
-                break;
+            if cut.end >= interval.start {
+                interval.start = cut.end + one;
             }
-
-            if carve_interval.end < next_start {
-                idx += 1;
-                continue;
-            }
-
-            if carve_interval.start > next_start {
-                result.push(IntervalU128 {
-                    start: next_start,
-                    end: carve_interval.start - 1,
-                });
-            }
-
-            if carve_interval.end >= base_interval.end {
-                fully_carved = true;
-                break;
-            }
-
-            next_start = carve_interval.end + 1;
-            idx += 1;
+            remaining = rest;
         }
-
-        if !fully_carved && next_start <= base_interval.end {
-            result.push(IntervalU128 {
-                start: next_start,
-                end: base_interval.end,
-            });
-        }
-
-        carve_idx = idx;
+        result.push(interval);
     }
 
     result
