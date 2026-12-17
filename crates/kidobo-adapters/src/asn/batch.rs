@@ -42,8 +42,9 @@ impl Session<'_> {
     ) -> Result<(), AppError> {
         let start = Instant::now();
         let result = self.process(asns.into_iter(), accept, &mut before_spawn);
-        if self.resolver.is_some() {
-            self.usage.finish(self.dir, self.persist, start.elapsed());
+        if self.mode.resolver().is_some() {
+            self.usage
+                .finish(self.dir, self.mode.persists(), start.elapsed());
         }
         result
     }
@@ -55,7 +56,8 @@ impl Session<'_> {
         before_spawn: &mut impl FnMut() -> std::io::Result<()>,
     ) -> Result<(), AppError> {
         let primary = self
-            .resolver
+            .mode
+            .resolver()
             .filter(|_| self.providers.first() == Some(&Ripe));
         let mut group = Vec::new();
         while let Some(asn) = asns.next() {

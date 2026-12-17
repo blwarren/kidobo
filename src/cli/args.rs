@@ -509,6 +509,20 @@ mod tests {
                     .expect_err("conflicting target and file");
             assert_eq!(conflicting.kind(), ErrorKind::ArgumentConflict, "{command}");
         }
+        for command in ["ban", "unban"] {
+            for input in [&["203.0.113.7"][..], &["--file", "targets.txt"]] {
+                let args = ["kidobo", command]
+                    .into_iter()
+                    .chain(input.iter().copied())
+                    .chain(["--asn", "AS64496"]);
+                let conflict = Cli::try_parse_from(args).expect_err("conflicting ASN input");
+                assert_eq!(
+                    conflict.kind(),
+                    ErrorKind::ArgumentConflict,
+                    "{command} {input:?}"
+                );
+            }
+        }
     }
 
     #[test]

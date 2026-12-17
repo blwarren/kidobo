@@ -10,11 +10,9 @@ use crate::AppError;
 use crate::paths::{ConfigRequirement, PathResolutionInput};
 use crate::ports::{ConfigRepository, FirewallTransactionLock, LockManager, PathResolver};
 use crate::source::{
-    Notice, SourceFailureDisposition, SourceRole, SyncSourceContext, SyncSourceRegistry,
-    classify_source_failure,
-};
-use crate::source::{
-    PendingCachePromotion, SourceObservation, SourceProvenance, SyncSourceBatch, SyncSourceLoad,
+    Notice, PendingCachePromotion, SourceFailureDisposition, SourceObservation, SourceProvenance,
+    SourceRole, SyncSourceBatch, SyncSourceContext, SyncSourceDescriptor, SyncSourceLoad,
+    SyncSourceRegistry, classify_source_failure,
 };
 use crate::temporary_bans::{Clock, TemporaryBanRepository, kernel_timeout_notice};
 
@@ -244,6 +242,54 @@ pub struct SourceSummary {
     pub loaded: bool,
     /// Evidence for each contributing feed, ASN, or local provider.
     pub observations: Vec<SourceObservation>,
+}
+
+impl SourceSummary {
+    pub(crate) fn from_batch(
+        descriptor: SyncSourceDescriptor,
+        batch: &SyncSourceBatch,
+        mut observations: Vec<SourceObservation>,
+    ) -> Self {
+        if observations.is_empty() {
+            observations.push(SourceObservation {
+                label: descriptor.id.to_owned(),
+                provenance: SourceProvenance::Local,
+            });
+        }
+        Self {
+            id: descriptor.id,
+            role: descriptor.role,
+            entries: batch.networks.len(),
+            loaded: true,
+            observations,
+        }
+    }
+
+    pub(crate) fn from_failure(
+        descriptor: SyncSourceDescriptor,
+        error: AppError,
+    ) -> Result<(Self, Notice), AppError> {
+        if classify_source_failure(descriptor.failure_policy, &error)
+            != SourceFailureDisposition::Degraded
+        {
+            return Err(error);
+        }
+        let summary = Self {
+            id: descriptor.id,
+            role: descriptor.role,
+            entries: 0,
+            loaded: false,
+            observations: vec![SourceObservation {
+                label: descriptor.id.to_owned(),
+                provenance: SourceProvenance::Unavailable,
+            }],
+        };
+        let notice = Notice::warning(format!(
+            "source provider `{}` failed softly: {error}",
+            descriptor.id
+        ));
+        Ok((summary, notice))
+    }
 }
 
 /// Successful synchronization result.
@@ -606,38 +652,20 @@ fn load_sources(
                     fallback,
                     pending_promotions: loaded_promotions,
                     fallback_failure,
-                    mut observations,
+                    observations,
                 } = loaded;
-                if observations.is_empty() {
-                    observations.push(SourceObservation {
-                        label: descriptor.id.to_string(),
-                        provenance: SourceProvenance::Local,
-                    });
-                }
-                let entry_count = primary.networks.len();
                 let summary_index = summaries.len();
+                summaries.push(SourceSummary::from_batch(
+                    descriptor,
+                    &primary,
+                    observations,
+                ));
                 for notice in &primary.notices {
                     observer.notice(notice);
                 }
-                match descriptor.role {
-                    SourceRole::Candidate => {
-                        primary.append_to(&mut candidates);
-                        pending_promotions.extend(loaded_promotions.into_iter().map(|promotion| {
-                            PendingPromotion {
-                                provider: descriptor.id,
-                                promotion,
-                            }
-                        }));
-                    }
-                    SourceRole::Safelist => {
-                        primary.append_to(&mut safelist);
-                        pending_promotions.extend(loaded_promotions.into_iter().map(|promotion| {
-                            PendingPromotion {
-                                provider: descriptor.id,
-                                promotion,
-                            }
-                        }));
-                    }
+                let destination = match descriptor.role {
+                    SourceRole::Candidate => &mut candidates,
+                    SourceRole::Safelist => &mut safelist,
                     SourceRole::ExternalSafelist => {
                         external_safelists.push(LoadedExternalSafelist {
                             provider: descriptor.id,
@@ -647,36 +675,22 @@ fn load_sources(
                             summary_index,
                             fallback_failure,
                         });
+                        continue;
                     }
-                }
-                summaries.push(SourceSummary {
-                    id: descriptor.id,
-                    role: descriptor.role,
-                    entries: entry_count,
-                    loaded: true,
-                    observations,
-                });
+                };
+                primary.append_to(destination);
+                pending_promotions.extend(loaded_promotions.into_iter().map(|promotion| {
+                    PendingPromotion {
+                        provider: descriptor.id,
+                        promotion,
+                    }
+                }));
             }
-            Err(error)
-                if classify_source_failure(descriptor.failure_policy, &error)
-                    == SourceFailureDisposition::Degraded =>
-            {
-                observer.notice(&Notice::warning(format!(
-                    "source provider `{}` failed softly: {error}",
-                    descriptor.id
-                )));
-                summaries.push(SourceSummary {
-                    id: descriptor.id,
-                    role: descriptor.role,
-                    entries: 0,
-                    loaded: false,
-                    observations: vec![SourceObservation {
-                        label: descriptor.id.to_string(),
-                        provenance: SourceProvenance::Unavailable,
-                    }],
-                });
+            Err(error) => {
+                let (summary, notice) = SourceSummary::from_failure(descriptor, error)?;
+                observer.notice(&notice);
+                summaries.push(summary);
             }
-            Err(error) => return Err(error),
         }
     }
 
@@ -856,9 +870,9 @@ mod tests {
     use crate::paths::{ConfigRequirement, PathResolutionInput, ResolvedPaths};
     use crate::ports::{ConfigRepository, LockGuard, LockManager, PathResolver};
     use crate::source::{
-        FailurePolicy, Notice, PendingCachePromotion, SourceRole, SyncSourceBatch,
-        SyncSourceContext, SyncSourceDescriptor, SyncSourceLoad, SyncSourceProvider,
-        SyncSourceRegistry,
+        FailurePolicy, Notice, PendingCachePromotion, SourceObservation, SourceProvenance,
+        SourceRole, SyncSourceBatch, SyncSourceContext, SyncSourceDescriptor, SyncSourceLoad,
+        SyncSourceProvider, SyncSourceRegistry,
     };
     use crate::temporary_bans::{Clock, TemporaryBanReader, TemporaryBanRepository};
 
@@ -2179,6 +2193,14 @@ mod tests {
 
         assert_eq!(outcome.ipv4_entries, 1);
         assert_eq!(outcome.ipv6_entries, 2);
+        assert_eq!(outcome.sources[0].entries, 2);
+        assert_eq!(
+            outcome.sources[0].observations,
+            [SourceObservation {
+                label: "candidate".into(),
+                provenance: SourceProvenance::Local,
+            }]
+        );
         let replacements = enforcement.replacements.lock().expect("replacements");
         assert_eq!(
             replacements[0],
@@ -2280,6 +2302,14 @@ mod tests {
         .expect("soft failure");
 
         assert!(!outcome.sources[0].loaded);
+        assert_eq!(outcome.sources[0].entries, 0);
+        assert_eq!(
+            outcome.sources[0].observations,
+            [SourceObservation {
+                label: "optional".into(),
+                provenance: SourceProvenance::Unavailable,
+            }]
+        );
         assert!(
             observer
                 .notices
@@ -2602,42 +2632,47 @@ mod tests {
 
     #[test]
     fn cache_promotion_failure_precedes_both_family_replacements() {
-        let ledger = Ledger::default();
-        let mut sources = SyncSourceRegistry::new();
-        sources
-            .register(DeferredSource {
+        for (id, role) in [
+            ("deferred-candidate", SourceRole::Candidate),
+            ("deferred-safelist", SourceRole::Safelist),
+        ] {
+            let ledger = Ledger::default();
+            let mut sources = SyncSourceRegistry::new();
+            sources
+                .register(DeferredSource {
+                    ledger: Arc::clone(&ledger),
+                    descriptor: SyncSourceDescriptor {
+                        id,
+                        role,
+                        failure_policy: FailurePolicy::Required,
+                    },
+                    primary: vec![cidr("192.0.2.0/24"), cidr("2001:db8::/64")],
+                    fallback: Vec::new(),
+                    fail_promotion: true,
+                })
+                .expect("register source");
+            let enforcement = FakeEnforcement {
                 ledger: Arc::clone(&ledger),
-                descriptor: SyncSourceDescriptor {
-                    id: "deferred-candidate",
-                    role: SourceRole::Candidate,
-                    failure_policy: FailurePolicy::Required,
-                },
-                primary: vec![cidr("192.0.2.0/24"), cidr("2001:db8::/64")],
-                fallback: Vec::new(),
-                fail_promotion: true,
-            })
-            .expect("register source");
-        let enforcement = FakeEnforcement {
-            ledger: Arc::clone(&ledger),
-            fail_at: None,
-            replacements: Mutex::new(Vec::new()),
-        };
+                fail_at: None,
+                replacements: Mutex::new(Vec::new()),
+            };
 
-        let error = execute_with(
-            &ledger,
-            config(true, 10),
-            &sources,
-            &enforcement,
-            &RecordingObserver::default(),
-        )
-        .expect_err("promotion must fail");
+            let error = execute_with(
+                &ledger,
+                config(true, 10),
+                &sources,
+                &enforcement,
+                &RecordingObserver::default(),
+            )
+            .expect_err("promotion must fail");
 
-        assert!(matches!(error, AppError::CachePromotion { .. }));
-        assert!(events(&ledger).iter().any(|event| event == "promote"));
-        assert_eq!(
-            enforcement.replacements.lock().expect("replacements").len(),
-            0
-        );
+            assert!(matches!(error, AppError::CachePromotion { provider, .. } if provider == id));
+            assert!(events(&ledger).iter().any(|event| event == "promote"));
+            assert_eq!(
+                enforcement.replacements.lock().expect("replacements").len(),
+                0
+            );
+        }
     }
 
     #[test]

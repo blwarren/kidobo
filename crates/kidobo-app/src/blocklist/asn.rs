@@ -44,6 +44,16 @@ pub struct AsnBanOutcome {
     pub temporary_changes: Vec<BanChange>,
 }
 
+impl AsnBanOutcome {
+    /// Whether the request changed saved bans, including local duplicate removal.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        !self.added.is_empty()
+            || self.removed_duplicate_entries > 0
+            || self.temporary_changes.iter().any(BanChange::changed)
+    }
+}
+
 /// Result of an ASN unban configuration and cache cleanup.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AsnUnbanOutcome {
@@ -53,6 +63,14 @@ pub struct AsnUnbanOutcome {
     pub deleted_cache_files: usize,
     /// Best-effort cache cleanup notices.
     pub notices: Vec<Notice>,
+}
+
+impl AsnUnbanOutcome {
+    /// Whether a saved ASN ban was removed. Cache cleanup alone leaves bans unchanged.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        !self.removed.is_empty()
+    }
 }
 
 /// Inputs for one locked batch of ASN resolutions.

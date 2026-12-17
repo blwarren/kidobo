@@ -9,7 +9,7 @@ use kidobo_app::blocklist::{
     AsnCacheRemover, AsnConfigEditor, AsnConfigUpdate, AsnPrefixLoader, AsnPrefixRequest,
 };
 
-use crate::asn::{Providers, Session, delete_asn_cache_file};
+use crate::asn::{Providers, ResolutionMode, Session, delete_asn_cache_file};
 use crate::config_edit::update_asn_bans;
 
 /// File operations shared by ban and unban.
@@ -31,8 +31,7 @@ impl AsnPrefixLoader for BanAsnResolver {
             request.cache_dir,
             request.config,
             request.cancellation,
-            Some(&resolver),
-            true,
+            ResolutionMode::Persist(&resolver),
         )
         .run(request.asns.iter().copied(), |asn, loaded| {
             notices.extend(loaded.notices);

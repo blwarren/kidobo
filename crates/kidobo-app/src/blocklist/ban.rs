@@ -41,6 +41,19 @@ pub enum BanOutcome {
     EmptyFile,
 }
 
+impl BanOutcome {
+    /// Whether the request changed any saved IP or CIDR ban.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        match self {
+            Self::Applied(changes) | Self::TemporaryApplied { changes, .. } => {
+                changes.iter().any(BanChange::changed)
+            }
+            Self::InvalidTargets(_) | Self::EmptyFile => false,
+        }
+    }
+}
+
 /// Ports required to add IP and CIDR bans.
 pub struct BanDependencies<'a> {
     /// Cooperative cancellation outside a started mutation.

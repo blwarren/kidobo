@@ -237,14 +237,34 @@ enum RipeState {
     Suspended(String),
 }
 
-/// One ordered ASN batch. Offline callers supply no provider capability.
+/// Permissions for one ASN batch. Only mutating commands can publish data.
+#[derive(Clone, Copy)]
+pub(crate) enum ResolutionMode<'a> {
+    Offline,
+    Preview(&'a dyn AsnPrefixResolver),
+    Persist(&'a dyn AsnPrefixResolver),
+}
+
+impl<'a> ResolutionMode<'a> {
+    fn resolver(self) -> Option<&'a dyn AsnPrefixResolver> {
+        match self {
+            Self::Offline => None,
+            Self::Preview(resolver) | Self::Persist(resolver) => Some(resolver),
+        }
+    }
+
+    fn persists(self) -> bool {
+        matches!(self, Self::Persist(_))
+    }
+}
+
+/// One ordered ASN batch.
 pub(crate) struct Session<'a> {
     dir: &'a Path,
     providers: &'a [AsnProvider],
     interval: u64,
-    resolver: Option<&'a dyn AsnPrefixResolver>,
+    mode: ResolutionMode<'a>,
     cancellation: &'a dyn Cancellation,
-    persist: bool,
     clock: fn() -> u64,
     usage: Usage,
     ripe: RipeState,
@@ -255,16 +275,14 @@ impl<'a> Session<'a> {
         dir: &'a Path,
         config: &'a Config,
         cancellation: &'a dyn Cancellation,
-        resolver: Option<&'a dyn AsnPrefixResolver>,
-        persist: bool,
+        mode: ResolutionMode<'a>,
     ) -> Self {
         Self {
             dir,
             providers: &config.asn.providers,
             interval: u64::from(config.asn.cache_stale_after_secs.get()),
-            resolver,
+            mode,
             cancellation,
-            persist,
             clock: now,
             usage: Usage::default(),
             ripe: RipeState::Initial,
@@ -406,7 +424,7 @@ impl Session<'_> {
         let source = cached.as_ref().map(CacheEntry::source);
         let (providers, interval, cancellation) =
             (self.providers, self.interval, self.cancellation);
-        let fetch = self.resolver.map(|resolver| {
+        let fetch = self.mode.resolver().map(|resolver| {
             let session = &mut *self;
             move |provider, backup| {
                 if provider == AsnProvider::Ripe {
@@ -451,7 +469,7 @@ impl Session<'_> {
                 warn_if_excluded(asn, provider, providers, &mut notices);
                 self.usage.hit(provider, stale);
                 log::debug!("AS{asn} cache provider={provider} stale={stale}");
-                let source = if stale && self.resolver.is_some() {
+                let source = if stale && self.mode.resolver().is_some() {
                     SourceProvenance::FallbackCache
                 } else {
                     SourceProvenance::Cache
@@ -473,7 +491,7 @@ impl Session<'_> {
                 if cancellation.is_cancelled() {
                     return Err(AsnError::Interrupted);
                 }
-                entry.publish(&asn_cache_file(self.dir, asn), self.persist)?;
+                entry.publish(&asn_cache_file(self.dir, asn), self.mode.persists())?;
                 (entry, SourceProvenance::Network, None)
             }
         };

@@ -61,6 +61,19 @@ pub enum BanChange {
     },
 }
 
+impl BanChange {
+    /// Whether this target changed a saved ban or its deadline.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        match self {
+            Self::Added(_) | Self::TemporaryAdded { .. } | Self::TemporaryRescheduled { .. } => {
+                true
+            }
+            Self::AlreadyPresent(_) | Self::AlreadyPermanent(_) => false,
+        }
+    }
+}
+
 /// Persistence boundary for the operator-managed local blocklist.
 pub trait BlocklistRepository {
     /// Loads and parses the blocklist at `path`.

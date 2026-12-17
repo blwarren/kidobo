@@ -504,6 +504,41 @@ fn lookup_preserves_a_non_unicode_root_path() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn ban_lookup_and_unban_preserve_non_unicode_target_file_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = create_lookup_root("");
+    let targets = root.path().join(OsStr::from_bytes(b"targets-\xff"));
+    fs::write(&targets, "203.0.113.0/24\n").expect("write targets");
+    let run = |args: &[&str]| {
+        let output = kidobo_with_root_command(root.path(), args)
+            .arg("--file")
+            .arg(&targets)
+            .output()
+            .expect("run file command");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("CLI output")
+    };
+    let blocklist = root.path().join("data/blocklist.txt");
+    run(&["ban", "--no-apply"]);
+    assert_eq!(
+        read_to_string_with_limit(&blocklist, BLOCKLIST_READ_LIMIT).expect("saved ban"),
+        "203.0.113.0/24\n"
+    );
+    let lookup = run(&["lookup", "--format", "tsv"]);
+    assert!(
+        lookup
+            .lines()
+            .any(|line| line == "203.0.113.0/24\tinternal:blocklist\t203.0.113.0/24"),
+        "{lookup}"
+    );
+    run(&["unban", "--no-apply"]);
+    assert_eq!(fs::metadata(blocklist).expect("updated blocklist").len(), 0);
+}
+
 #[test]
 fn lookup_tsv_single_no_match_preserves_empty_legacy_output() {
     let root = create_lookup_root("");

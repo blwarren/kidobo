@@ -10,8 +10,7 @@ use crate::AppError;
 use crate::paths::{ConfigRequirement, PathResolutionInput};
 use crate::ports::{Cancellation, ConfigRepository, LockGuard, PathResolver};
 use crate::source::{
-    Notice, SourceFailureDisposition, SourceObservation, SourceProvenance, SourceRole,
-    SyncSourceBatch, SyncSourceContext, SyncSourceDescriptor, classify_source_failure,
+    Notice, SourceObservation, SourceRole, SyncSourceBatch, SyncSourceContext, SyncSourceDescriptor,
 };
 use crate::sync::{
     EnforcementPlan, SourceSummary, SyncEntryCounts, compute_operator_baseline,
@@ -263,16 +262,15 @@ fn load_sources(
                 let PreviewSourceLoad {
                     mut primary,
                     fallback,
-                    mut observations,
+                    observations,
                 } = batch;
-                if observations.is_empty() {
-                    observations.push(SourceObservation {
-                        label: descriptor.id.to_string(),
-                        provenance: SourceProvenance::Local,
-                    });
-                }
+                let summary_index = loaded.summaries.len();
+                loaded.summaries.push(SourceSummary::from_batch(
+                    descriptor,
+                    &primary,
+                    observations,
+                ));
                 loaded.notices.append(&mut primary.notices);
-                let entries = primary.networks.len();
                 match descriptor.role {
                     SourceRole::Candidate => primary.append_to(&mut loaded.candidates),
                     SourceRole::Safelist => primary.append_to(&mut loaded.safelist),
@@ -281,38 +279,16 @@ fn load_sources(
                             provider: descriptor.id,
                             primary,
                             fallback,
-                            summary_index: loaded.summaries.len(),
+                            summary_index,
                         });
                     }
                 }
-                loaded.summaries.push(SourceSummary {
-                    id: descriptor.id,
-                    role: descriptor.role,
-                    entries,
-                    loaded: true,
-                    observations,
-                });
             }
-            Err(error)
-                if classify_source_failure(descriptor.failure_policy, &error)
-                    == SourceFailureDisposition::Degraded =>
-            {
-                loaded.notices.push(Notice::warning(format!(
-                    "source provider `{}` failed softly: {error}",
-                    descriptor.id
-                )));
-                loaded.summaries.push(SourceSummary {
-                    id: descriptor.id,
-                    role: descriptor.role,
-                    entries: 0,
-                    loaded: false,
-                    observations: vec![SourceObservation {
-                        label: descriptor.id.to_string(),
-                        provenance: SourceProvenance::Unavailable,
-                    }],
-                });
+            Err(error) => {
+                let (summary, notice) = SourceSummary::from_failure(descriptor, error)?;
+                loaded.notices.push(notice);
+                loaded.summaries.push(summary);
             }
-            Err(error) => return Err(error),
         }
     }
     Ok(loaded)
@@ -355,7 +331,7 @@ mod tests {
 
     use super::*;
     use crate::paths::ResolvedPaths;
-    use crate::source::FailurePolicy;
+    use crate::source::{FailurePolicy, SourceProvenance};
 
     type Events = Arc<Mutex<Vec<String>>>;
 

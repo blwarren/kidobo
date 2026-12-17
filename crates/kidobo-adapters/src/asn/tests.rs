@@ -9,7 +9,7 @@ use tempfile::TempDir;
 
 use super::{
     Answer, AsnError, AsnPrefixResolver, Bgpq4AsnPrefixResolver, CachedAsnPrefixes, FetchError,
-    Session, cache::ASN_CACHE_FILE_READ_LIMIT, delete_asn_cache_file,
+    ResolutionMode, Session, cache::ASN_CACHE_FILE_READ_LIMIT, delete_asn_cache_file,
 };
 use crate::command_runner::{
     CommandExecutor, CommandRequest, CommandResult, CommandRunnerError, ProcessStatus,
@@ -23,19 +23,13 @@ use kidobo_app::ports::{Cancellation, NoCancellation};
 use kidobo_core::config::AsnProvider::{self, Bgpq4, Ripe};
 use std::path::Path;
 
-fn one<'a>(
-    dir: &'a Path,
-    interval: Duration,
-    resolver: Option<&'a dyn AsnPrefixResolver>,
-    persist: bool,
-) -> Session<'a> {
+fn one<'a>(dir: &'a Path, interval: Duration, mode: ResolutionMode<'a>) -> Session<'a> {
     Session {
         dir,
         providers: &[Bgpq4],
         interval: interval.as_secs(),
-        resolver,
+        mode,
         cancellation: &NoCancellation,
-        persist,
         clock: super::now,
         usage: super::Usage::default(),
         ripe: super::RipeState::Initial,
@@ -47,7 +41,7 @@ fn load_asn_prefixes_with_cache(
     interval: Duration,
     resolver: &dyn AsnPrefixResolver,
 ) -> Result<CachedAsnPrefixes, AsnError> {
-    one(dir, interval, Some(resolver), true).load(asn)
+    one(dir, interval, ResolutionMode::Persist(resolver)).load(asn)
 }
 fn read_asn_for_preview(
     asn: u32,
@@ -55,7 +49,8 @@ fn read_asn_for_preview(
     interval: Duration,
     resolver: Option<&dyn AsnPrefixResolver>,
 ) -> Result<CachedAsnPrefixes, AsnError> {
-    one(dir, interval, resolver, false).load(asn)
+    let mode = resolver.map_or(ResolutionMode::Offline, ResolutionMode::Preview);
+    one(dir, interval, mode).load(asn)
 }
 
 struct MockResolver {
@@ -885,7 +880,11 @@ fn priority_cache_and_snapshot_schedule_are_shared_with_preview() {
         (Ripe, Ok(routes(Some(DUMP)))),
         (Bgpq4, Ok(routes(None))),
     ]);
-    let mut session = one(tmp.path(), Duration::from_secs(60), Some(&providers), true);
+    let mut session = one(
+        tmp.path(),
+        Duration::from_secs(60),
+        ResolutionMode::Persist(&providers),
+    );
     session.providers = &[Ripe, Bgpq4];
     session.clock = || DUMP + 5;
     let load = session.load(64512).expect("RIPE alone");
@@ -912,7 +911,7 @@ fn priority_cache_and_snapshot_schedule_are_shared_with_preview() {
     assert!(second.contains(&format!(r#""fetched_at":{}"#, DUMP + 8 * 3600)));
     assert!(second.contains(r#""query_time":1797408000"#));
     session.providers = &[Bgpq4, Ripe];
-    session.persist = false;
+    session.mode = ResolutionMode::Preview(&providers);
     let load = session
         .load(64512)
         .expect("new order refreshes immediately");
@@ -935,7 +934,11 @@ fn backup_replaces_whole_batch_and_retains_ripe_regression_guard() {
         (Bgpq4, Err(FetchError::Other("missing".into()))),
         (Ripe, Ok(routes(Some(DUMP)))),
     ]);
-    let mut session = one(tmp.path(), Duration::from_hours(24), Some(&providers), true);
+    let mut session = one(
+        tmp.path(),
+        Duration::from_hours(24),
+        ResolutionMode::Persist(&providers),
+    );
     session.providers = &[Ripe, Bgpq4];
     session.clock = || DUMP;
     session.load(64512).expect("first");
@@ -981,14 +984,19 @@ fn legacy_cache_is_inspectable_but_never_enforced_with_ripe_only() {
     let prefixes = super::inspect_cache(64512, dir, Some(&config), &mut notices).expect("read");
     assert_eq!(prefixes.expect("cache").len(), 1);
     assert!(notices[0].message.contains("disabled provider bgpq4"));
-    let offline = Session::new(dir, &config, &NoCancellation, None, false)
+    let offline = Session::new(dir, &config, &NoCancellation, ResolutionMode::Offline)
         .load(64512)
         .expect("inspect");
     assert_eq!(offline.notices, notices);
     let providers = Script::from([(Ripe, Err(FetchError::Other("offline".into())))]);
-    let err = Session::new(dir, &config, &NoCancellation, Some(&providers), true)
-        .load(64512)
-        .expect_err("disabled data must not be used");
+    let err = Session::new(
+        dir,
+        &config,
+        &NoCancellation,
+        ResolutionMode::Persist(&providers),
+    )
+    .load(64512)
+    .expect_err("disabled data must not be used");
     assert!(err.to_string().contains("ripe: offline"));
 }
 
@@ -1006,9 +1014,14 @@ fn rate_limit_skips_ripe_for_rest_of_batch_and_records_actual_calls_even_on_fail
         (Bgpq4, Err(FetchError::Other("failed".into()))),
     ]);
     let mut accepted = vec![];
-    Session::new(tmp.path(), &config, &NoCancellation, Some(&providers), true)
-        .run([64512, 64513], |asn, _| accepted.push(asn))
-        .expect_err("required second ASN");
+    Session::new(
+        tmp.path(),
+        &config,
+        &NoCancellation,
+        ResolutionMode::Persist(&providers),
+    )
+    .run([64512, 64513], |asn, _| accepted.push(asn))
+    .expect_err("required second ASN");
     assert_eq!(accepted, [64512]);
     let totals = super::usage::summary(tmp.path()).expect("usage");
     assert_eq!(totals[&Ripe].last_30_days.requests, 1);
@@ -1039,8 +1052,13 @@ fn interrupted_resolution_records_usage_without_fallback_or_cache_publication() 
     let resolver = Interrupt(AtomicBool::new(false));
     let config =
         kidobo_core::config::Config::from_toml_str("[ipset]\nset_name='kidobo'").expect("defaults");
-    let result = Session::new(tmp.path(), &config, &resolver.0, Some(&resolver), true)
-        .run([64512], |_, _| panic!("no result"));
+    let result = Session::new(
+        tmp.path(),
+        &config,
+        &resolver.0,
+        ResolutionMode::Persist(&resolver),
+    )
+    .run([64512], |_, _| panic!("no result"));
     assert!(matches!(result, Err(kidobo_app::AppError::Interrupted)));
     assert!(!tmp.path().join("as64512.iplist").exists());
     assert_eq!(
@@ -1055,7 +1073,11 @@ fn interrupted_resolution_records_usage_without_fallback_or_cache_publication() 
 fn corrupt_provenance_counts_and_default_routes_are_not_usable() {
     let tmp = TempDir::new().expect("cache");
     let resolver = Script::from([(Ripe, Ok(routes(Some(DUMP))))]);
-    let mut session = one(tmp.path(), Duration::ZERO, Some(&resolver), true);
+    let mut session = one(
+        tmp.path(),
+        Duration::ZERO,
+        ResolutionMode::Persist(&resolver),
+    );
     session.providers = &[Ripe];
     session.clock = || DUMP;
     session.load(64512).expect("refresh");

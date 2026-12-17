@@ -1,5 +1,5 @@
 use std::fmt;
-use std::path::Path;
+use std::path::PathBuf;
 
 use log::warn;
 
@@ -21,35 +21,51 @@ use kidobo_app::blocklist::{
     UnbanApplyDependencies, UnbanDecision, UnbanPreparationDependencies, UnbanRequest,
 };
 
-pub fn run_ban_command(
-    target: Option<&str>,
-    file: Option<&Path>,
-    asn: Option<&[String]>,
+pub(super) enum BlocklistCommandInput {
+    Networks(BlocklistInput),
+    Asns(Vec<String>),
+}
+
+impl BlocklistCommandInput {
+    pub(super) fn from_args(
+        target: Option<String>,
+        file: Option<PathBuf>,
+        asn: Option<Vec<String>>,
+    ) -> Result<Self, KidoboError> {
+        match (target, file, asn) {
+            (Some(target), None, None) => Ok(Self::Networks(BlocklistInput::Single(target))),
+            (None, Some(path), None) => Ok(Self::Networks(BlocklistInput::File(path))),
+            (None, None, Some(tokens)) => Ok(Self::Asns(tokens)),
+            _ => Err(KidoboError::Usage {
+                message: "provide exactly one IP/CIDR, --file or --asn".to_owned(),
+            }),
+        }
+    }
+}
+
+pub(super) fn run_ban_command(
+    input: BlocklistCommandInput,
     duration: Option<BanDuration>,
     io: &mut CliIo<'_>,
 ) -> Result<SourceChange, KidoboError> {
     let paths = path_resolution_input_from_process(None);
-    if let Some(tokens) = asn {
-        let outcome = blocklist::execute_ban_asn(
-            &AsnBanRequest {
-                paths,
-                tokens: tokens.to_vec(),
-                duration,
-            },
-            &asn_ban_dependencies(),
-        )?;
-        let changed = if duration.is_some() {
-            changes_saved(&outcome.temporary_changes)
-        } else {
-            !outcome.added.is_empty() || outcome.removed_duplicate_entries > 0
-        };
-        return Ok(SourceChange {
-            changed,
-            output: render_asn_ban(&outcome, duration, io),
-        });
-    }
-
-    let input = command_input(target, file)?;
+    let input = match input {
+        BlocklistCommandInput::Networks(input) => input,
+        BlocklistCommandInput::Asns(tokens) => {
+            let outcome = blocklist::execute_ban_asn(
+                &AsnBanRequest {
+                    paths,
+                    tokens,
+                    duration,
+                },
+                &asn_ban_dependencies(),
+            )?;
+            return Ok(SourceChange {
+                changed: outcome.changed(),
+                output: render_asn_ban(&outcome, duration, io),
+            });
+        }
+    };
     let outcome = blocklist::execute_ban(
         &BanRequest {
             paths,
@@ -58,51 +74,42 @@ pub fn run_ban_command(
         },
         &ban_dependencies(),
     )?;
-    let (changes, notices) = match outcome {
-        BanOutcome::Applied(changes) => (changes, Vec::new()),
-        BanOutcome::TemporaryApplied { changes, notices } => (changes, notices),
-        BanOutcome::InvalidTargets(targets) => {
-            return report_invalid_targets(&targets, io);
+    let output = match &outcome {
+        BanOutcome::Applied(changes) => render_ban_changes(changes, duration, io),
+        BanOutcome::TemporaryApplied { changes, notices } => {
+            for notice in notices {
+                warn!("{}", notice.message);
+            }
+            render_ban_changes(changes, duration, io)
         }
-        BanOutcome::EmptyFile => {
-            return Ok(SourceChange {
-                changed: false,
-                output: output(io, format_args!("no blocklist targets loaded from file")),
-            });
-        }
+        BanOutcome::InvalidTargets(targets) => return report_invalid_targets(targets, io),
+        BanOutcome::EmptyFile => output(io, format_args!("no blocklist targets loaded from file")),
     };
-    for notice in notices {
-        warn!("{}", notice.message);
-    }
     Ok(SourceChange {
-        changed: changes_saved(&changes),
-        output: render_ban_changes(&changes, duration, io),
+        changed: outcome.changed(),
+        output,
     })
 }
 
-pub fn run_unban_command(
-    target: Option<&str>,
-    file: Option<&Path>,
-    asn: Option<&[String]>,
+pub(super) fn run_unban_command(
+    input: BlocklistCommandInput,
     yes: bool,
     io: &mut CliIo<'_>,
 ) -> Result<SourceChange, KidoboError> {
     let paths = path_resolution_input_from_process(None);
-    if let Some(tokens) = asn {
-        let outcome = blocklist::execute_unban_asn(
-            &AsnUnbanRequest {
-                paths,
-                tokens: tokens.to_vec(),
-            },
-            &asn_unban_dependencies(),
-        )?;
-        return Ok(SourceChange {
-            changed: !outcome.removed.is_empty(),
-            output: render_asn_unban(&outcome, io),
-        });
-    }
-
-    let input = command_input(target, file)?;
+    let input = match input {
+        BlocklistCommandInput::Networks(input) => input,
+        BlocklistCommandInput::Asns(tokens) => {
+            let outcome = blocklist::execute_unban_asn(
+                &AsnUnbanRequest { paths, tokens },
+                &asn_unban_dependencies(),
+            )?;
+            return Ok(SourceChange {
+                changed: outcome.changed(),
+                output: render_asn_unban(&outcome, io),
+            });
+        }
+    };
     let file_mode = matches!(input, BlocklistInput::File(_));
     let request = UnbanRequest { paths, input };
     let preparation = blocklist::prepare_unban(&request, &unban_preparation_dependencies())?;
@@ -143,7 +150,7 @@ pub fn run_unban_command(
         &unban_apply_dependencies(),
     )?;
     Ok(SourceChange {
-        changed: outcome.total_removed() != 0,
+        changed: outcome.changed(),
         output: preview_output.and_then(|()| render_unban_outcome(&outcome, file_mode, io)),
     })
 }
@@ -243,7 +250,7 @@ fn render_unban_outcome(
     file_mode: bool,
     io: &mut CliIo<'_>,
 ) -> Result<(), KidoboError> {
-    if outcome.total_removed() == 0 {
+    if !outcome.changed() {
         if file_mode {
             let action = if outcome.had_partial_matches {
                 "were removed for"
@@ -334,16 +341,6 @@ fn asn_unban_dependencies() -> AsnUnbanDependencies<'static> {
         temporary_bans: &FileTemporaryBanRepository,
         config_editor: &SystemAsnOperations,
         cache_remover: &SystemAsnOperations,
-    }
-}
-
-fn command_input(target: Option<&str>, file: Option<&Path>) -> Result<BlocklistInput, AppError> {
-    match (target, file) {
-        (Some(target), None) => Ok(BlocklistInput::Single(target.to_string())),
-        (None, Some(path)) => Ok(BlocklistInput::File(path.to_path_buf())),
-        _ => Err(AppError::BlocklistTargetParse {
-            input: String::new(),
-        }),
     }
 }
 
@@ -442,17 +439,6 @@ fn output(io: &mut CliIo<'_>, arguments: fmt::Arguments<'_>) -> Result<(), Kidob
     io.presentation()
         .paragraph(io.stdout, &arguments.to_string())?;
     Ok(())
-}
-
-fn changes_saved(changes: &[BanChange]) -> bool {
-    changes.iter().any(|change| {
-        matches!(
-            change,
-            BanChange::Added(_)
-                | BanChange::TemporaryAdded { .. }
-                | BanChange::TemporaryRescheduled { .. }
-        )
-    })
 }
 
 fn format_asn_list(asns: &[u32]) -> String {

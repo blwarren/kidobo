@@ -13,7 +13,7 @@ use kidobo_app::source::{
 };
 use kidobo_core::url_redaction::redact_http_url;
 
-use crate::asn::{AsnPrefixResolver, Providers, Session};
+use crate::asn::{Providers, ResolutionMode, Session};
 use crate::blocklist_file::load_blocklist_networks;
 use crate::builtin_sources::BuiltinSource;
 use crate::github_meta::read_github_meta_for_preview;
@@ -291,29 +291,26 @@ fn asns(
     let resolver = context
         .allow_network
         .then(|| Providers::new(config, context.sync.env, user_agent));
-    let resolver = resolver
+    let mode = resolver
         .as_ref()
-        .map(|resolver| -> &dyn AsnPrefixResolver { resolver });
+        .map_or(ResolutionMode::Offline, |r| ResolutionMode::Preview(r));
     let mut networks = BTreeSet::new();
     let mut observations = Vec::new();
     let mut notices = Vec::new();
     let dir = context.sync.paths.cache_dir.join("asn");
-    Session::new(&dir, config, context.sync.cancellation, resolver, false).run(
-        asns,
-        |asn, loaded| {
-            notices.extend(loaded.notices);
-            observations.push(SourceObservation {
-                label: format!("AS{asn}"),
-                provenance: loaded.source,
-            });
-            if let Some(reason) = loaded.stale_reason {
-                notices.push(Notice::warning(format!(
-                    "Preview uses stale cached ASN prefixes for AS{asn} ({reason})"
-                )));
-            }
-            networks.extend(loaded.prefixes);
-        },
-    )?;
+    Session::new(&dir, config, context.sync.cancellation, mode).run(asns, |asn, loaded| {
+        notices.extend(loaded.notices);
+        observations.push(SourceObservation {
+            label: format!("AS{asn}"),
+            provenance: loaded.source,
+        });
+        if let Some(reason) = loaded.stale_reason {
+            notices.push(Notice::warning(format!(
+                "Preview uses stale cached ASN prefixes for AS{asn} ({reason})"
+            )));
+        }
+        networks.extend(loaded.prefixes);
+    })?;
     context.sync.cancellation.check()?;
     Ok(PreviewSourceLoad {
         primary: SyncSourceBatch {

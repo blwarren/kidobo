@@ -355,6 +355,7 @@ fn temporary_asn_batch_samples_one_deadline_after_validation_and_preserves_ip_ba
         &fixture.ban_dependencies(),
     )
     .expect("temporary ban");
+    assert!(outcome.changed());
     assert_eq!(
         fixture.state.borrow().asns,
         BTreeMap::from([(64496, 4720), (64497, 4720)])
@@ -398,6 +399,7 @@ fn already_permanent_asn_cannot_be_downgraded_and_does_not_save_temporary_state(
         &fixture.ban_dependencies(),
     )
     .expect("permanent ban retained");
+    assert!(!outcome.changed());
     assert_eq!(
         outcome.temporary_changes,
         [BanChange::AlreadyPermanent("AS64496".to_owned())]
@@ -427,6 +429,7 @@ fn repeating_temporary_asn_ban_replaces_deadline_with_a_shorter_one() {
         &fixture.ban_dependencies(),
     )
     .expect("reschedule");
+    assert!(outcome.changed());
     assert_eq!(fixture.state.borrow().asns[&64496], 4720);
     assert!(first_deadline > fixture.state.borrow().asns[&64496]);
     assert_eq!(

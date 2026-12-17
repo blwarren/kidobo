@@ -16,7 +16,7 @@ use kidobo_app::source::{
 };
 use kidobo_core::network::CanonicalCidr;
 
-use crate::asn::{AsnPrefixResolver, Providers, Session};
+use crate::asn::{AsnPrefixResolver, Providers, ResolutionMode, Session};
 use crate::blocklist_file::load_blocklist_networks;
 use crate::builtin_sources::BuiltinSource;
 use crate::cache_generation::StagedGeneration;
@@ -256,8 +256,7 @@ fn load_asn_bans(
         &cache_dir,
         context.config,
         context.cancellation,
-        Some(resolver),
-        true,
+        ResolutionMode::Persist(resolver),
     )
     .run(asns, |asn, loaded| {
         notices.extend(loaded.notices);

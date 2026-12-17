@@ -724,6 +724,14 @@ fn default_preview_keeps_a_blanket_six_to_four_ban_intact() {
     let output = fixture.run(&["sync", "--dry-run"]);
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
+    for source in ["remote-feeds", "github-metadata", "asn-bans"] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.split_whitespace().eq([source, "Disabled"])),
+            "{stdout}"
+        );
+    }
     for family in ["IPv4", "IPv6"] {
         assert!(
             stdout

@@ -116,6 +116,12 @@ pub struct UnbanOutcome {
 }
 
 impl UnbanOutcome {
+    /// Whether any exact or approved partial matches were removed.
+    #[must_use]
+    pub fn changed(&self) -> bool {
+        self.total_removed() != 0
+    }
+
     #[must_use]
     /// Returns the total number of blocklist entries removed.
     pub fn total_removed(&self) -> usize {

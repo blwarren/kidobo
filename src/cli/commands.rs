@@ -1,11 +1,9 @@
-use std::path::PathBuf;
-
 use clap::CommandFactory;
 use log::warn;
 
 use crate::cli::CliIo;
 use crate::cli::args::{Command, LookupFormat};
-use crate::cli::blocklist::{run_ban_command, run_unban_command};
+use crate::cli::blocklist::{BlocklistCommandInput, run_ban_command, run_unban_command};
 use crate::cli::doctor::run_doctor_command;
 use crate::cli::flush::{run_flush_command, run_flush_preflight};
 use crate::cli::init::run_init_command;
@@ -66,7 +64,18 @@ pub fn dispatch_with(command: Command, io: &mut CliIo<'_>) -> Result<(), KidoboE
         Command::Flush {
             cache_only, yes, ..
         } => run_flush_command(cache_only, yes, io),
-        Command::Lookup { ip, file, format } => run_lookup_command(ip, file, format, io),
+        Command::Lookup { ip, file, format } => {
+            let input = match (ip, file) {
+                (Some(target), None) => LookupInput::Single(target),
+                (None, Some(path)) => LookupInput::File(path),
+                _ => {
+                    return Err(KidoboError::Usage {
+                        message: "provide exactly one IP/CIDR or --file".to_owned(),
+                    });
+                }
+            };
+            run_lookup_command(input, format, io)
+        }
         Command::Ban {
             target,
             file,
@@ -74,13 +83,8 @@ pub fn dispatch_with(command: Command, io: &mut CliIo<'_>) -> Result<(), KidoboE
             duration,
             application,
         } => {
-            let change = run_ban_command(
-                target.as_deref(),
-                file.as_deref(),
-                asn.as_deref(),
-                duration,
-                io,
-            )?;
+            let input = BlocklistCommandInput::from_args(target, file, asn)?;
+            let change = run_ban_command(input, duration, io)?;
             super::mutation::finish_change(application.mode(), change, io, &mut |io| {
                 run_sync_command(false, io)
             })
@@ -92,8 +96,8 @@ pub fn dispatch_with(command: Command, io: &mut CliIo<'_>) -> Result<(), KidoboE
             yes,
             application,
         } => {
-            let change =
-                run_unban_command(target.as_deref(), file.as_deref(), asn.as_deref(), yes, io)?;
+            let input = BlocklistCommandInput::from_args(target, file, asn)?;
+            let change = run_unban_command(input, yes, io)?;
             super::mutation::finish_change(application.mode(), change, io, &mut |io| {
                 run_sync_command(false, io)
             })
@@ -119,16 +123,10 @@ fn write_completions(
 }
 
 fn run_lookup_command(
-    ip: Option<String>,
-    file: Option<PathBuf>,
+    input: LookupInput,
     format: LookupFormat,
     io: &mut CliIo<'_>,
 ) -> Result<(), KidoboError> {
-    let input = match (ip, file) {
-        (Some(target), None) => LookupInput::Single(target),
-        (None, Some(path)) => LookupInput::File(path),
-        _ => return Ok(()),
-    };
     let mut renderer = LookupRenderer {
         format,
         view: io.presentation(),

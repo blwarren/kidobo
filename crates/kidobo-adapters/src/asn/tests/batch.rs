@@ -7,8 +7,8 @@ use kidobo_app::source::SourceProvenance;
 
 use super::super::{ripe::RipeError, usage};
 use super::{
-    Answer, AsnPrefixResolver, AsnProvider, Bgpq4, Cancellation, DUMP, FetchError, Ripe, Session,
-    TempDir, one, routes, snapshot,
+    Answer, AsnPrefixResolver, AsnProvider, Bgpq4, Cancellation, DUMP, FetchError, ResolutionMode,
+    Ripe, Session, TempDir, one, routes, snapshot,
 };
 
 struct Resolver<F>(F);
@@ -30,7 +30,11 @@ where
 }
 
 fn batch<'a>(root: &'a TempDir, resolver: &'a dyn AsnPrefixResolver) -> Session<'a> {
-    let mut session = one(root.path(), Duration::from_hours(24), Some(resolver), true);
+    let mut session = one(
+        root.path(),
+        Duration::from_hours(24),
+        ResolutionMode::Persist(resolver),
+    );
     session.providers = &[Ripe, Bgpq4];
     session.clock = || DUMP + 1;
     session
@@ -92,7 +96,7 @@ fn fresh_entries_skip_network_and_empty_origins_fall_back_during_read_only_previ
         _ => panic!("unexpected {provider} request for {asn}"),
     });
     let mut session = batch(&root, &resolver);
-    session.persist = false;
+    session.mode = ResolutionMode::Preview(&resolver);
     let mut cached = Vec::new();
     let mut notices = Vec::new();
     session
