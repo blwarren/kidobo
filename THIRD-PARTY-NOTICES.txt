@@ -22,7 +22,7 @@ clap_complete v4.6.12 — MIT OR Apache-2.0 (using MIT)
 clap_lex v1.1.2 — MIT OR Apache-2.0 (using MIT)
 colorchoice v1.0.6 — MIT OR Apache-2.0 (using MIT)
 const-oid v0.10.3 — Apache-2.0 OR MIT (using MIT)
-cpufeatures v0.3.1 — MIT OR Apache-2.0 (using MIT)
+cpufeatures v0.3.2 — MIT OR Apache-2.0 (using MIT)
 crypto-common v0.2.2 — MIT OR Apache-2.0 (using MIT)
 ctrlc v3.5.4 — MIT OR Apache-2.0 (using MIT)
 digest v0.11.3 — MIT OR Apache-2.0 (using MIT)
@@ -1152,7 +1152,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 const-oid v0.10.3/LICENSE-MIT
-cpufeatures v0.3.1/LICENSE-MIT
+cpufeatures v0.3.2/LICENSE-MIT
 
 Copyright (c) 2020-2026 The RustCrypto Project Developers
 
