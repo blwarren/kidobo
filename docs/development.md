@@ -92,15 +92,16 @@ checks does not establish that the aggregate recipe ran.
 
 ### Lint coverage
 
-Every package uses `[lints] workspace = true` to inherit the shared policy in `Cargo.toml`.
+Every package uses `[lints] workspace = true` to inherit the shared policy in [Cargo.toml](../Cargo.toml).
 This covers libraries, the binary, integration tests, and benchmarks. The policy forbids unsafe
 code and denies dead code, `clippy::all`, and uses of `dbg!`, `todo!`, and `unimplemented!`.
 `just lint` runs Clippy with the committed lockfile and denies all warnings, including
-`clippy::pedantic`. The workspace also denies `allow_attributes_without_reason`,
-`assertions_on_result_states`, `cargo_common_metadata`, `wildcard_dependencies`,
-`collection_is_never_read`, `needless_collect`, and `needless_pass_by_ref_mut`.
-Use bounded readers for files and HTTP responses. Clippy rejects
-whole-response `bytes()` and `text()` calls on both Reqwest response types.
+`clippy::pedantic`. Keep mutations outside debug assertions, handle errors instead of
+discarding them with `.ok()`, and return errors to the caller so cleanup runs before exit.
+
+Use bounded readers for files and HTTP responses. [clippy.toml](../clippy.toml) disallows
+`std::fs::read`, `std::fs::read_to_string`, `std::io::read_to_string`, and whole-response
+`bytes()` and `text()` calls on both Reqwest response types.
 
 The same recipe runs ShellCheck on the installer and release scripts, including the changelog
 tools. It enables `check-extra-masked-returns` to catch commands whose output is used after
