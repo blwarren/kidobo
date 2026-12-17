@@ -58,19 +58,22 @@ fn run_flush_with(
         if io.interactive() {
             let view = io.presentation();
             view.heading(io.stdout, "Remove Kidobo enforcement")?;
-            view.paragraph(io.stdout, "Full flush removes managed firewall rules, address sets, and remote cache. Saved bans and configuration remain.")?;
+            view.paragraph(io.stdout, "Full flush removes managed firewall rules, sets, and all source caches, including ASN prefixes. Saved bans, configuration, and ASN usage history remain.")?;
             view.paragraph(
                 io.stdout,
                 "An enabled sync timer may recreate enforcement on its next run.",
             )?;
-            if !confirm(io, "Remove the managed firewall state and remote cache?")? {
+            if !confirm(
+                io,
+                "Remove the managed firewall state and all source caches?",
+            )? {
                 view.paragraph(io.stdout, "Flush cancelled; no cleanup was started.")?;
                 return Ok(());
             }
         } else {
             writeln!(
                 io.stderr,
-                "Warning: full flush removes Kidobo's managed firewall rules, address sets, and remote cache. Use --yes to acknowledge this in scripts."
+                "Warning: full flush removes Kidobo's managed firewall rules, address sets, and all source caches, including ASN prefixes. Use --yes to acknowledge this in scripts."
             )?;
         }
     }
@@ -182,7 +185,8 @@ mod tests {
             result.expect("declined flush");
             assert_eq!(calls, 0);
             assert!(stdout.contains("Flush cancelled; no cleanup was started."));
-            assert!(stdout.contains("Saved bans and configuration remain."));
+            let text = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(text.contains("Saved bans, configuration, and ASN usage history remain."));
         }
     }
 

@@ -1,4 +1,4 @@
-//! Descriptor-based protection for configuration and remote cache storage.
+//! Descriptor-based protection for configuration and cache storage.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -42,24 +42,34 @@ pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<bool> {
 }
 
 #[cfg(unix)]
-pub(crate) fn open_parent_directory(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
+fn open_parent_directory(path: &Path) -> io::Result<File> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
+    open_directory(parent)
+}
+
+#[cfg(unix)]
+pub(crate) fn open_directory(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
     OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
-        .open(parent)
+        .open(path)
+}
+
+#[cfg(unix)]
+pub(crate) fn pinned_path(directory: &File) -> std::path::PathBuf {
+    use std::os::fd::AsRawFd;
+    std::path::PathBuf::from(format!("/dev/fd/{}", directory.as_raw_fd()))
 }
 
 #[cfg(unix)]
 pub(crate) fn ensure_private_dir_at(parent: &File, name: &std::ffi::OsStr) -> io::Result<bool> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let path = std::path::PathBuf::from(format!("/dev/fd/{}", parent.as_raw_fd())).join(name);
+    use std::os::unix::fs::DirBuilderExt;
+    let path = pinned_path(parent).join(name);
     let mut builder = fs::DirBuilder::new();
     builder.mode(0o700);
     match builder.create(&path) {
@@ -67,16 +77,7 @@ pub(crate) fn ensure_private_dir_at(parent: &File, name: &std::ffi::OsStr) -> io
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    options.custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW);
-    let directory = options.open(&path)?;
-    if !directory.metadata()?.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "remote cache must be a directory",
-        ));
-    }
+    let directory = open_directory(&path)?;
     set_mode(&directory, 0o700)
 }
 

@@ -1,10 +1,11 @@
 //! Filesystem and firewall implementation of the flush application port.
 
 use std::fs;
+use std::io;
 use std::path::Path;
 
 use kidobo_app::flush::{
-    CleanupMode, CleanupSet, FirewallFamily as AppFirewallFamily, FlushBackend,
+    CacheCleanup, CleanupMode, CleanupSet, FirewallFamily as AppFirewallFamily, FlushBackend,
 };
 use kidobo_app::paths::PathResolutionInput;
 use kidobo_app::sync::ManagedSetSpec;
@@ -104,52 +105,70 @@ where
         destroy_managed_ipset(&self.runner, &spec.set_name, &spec.set_type, spec.family)
     }
 
-    fn clear_remote_cache(&self, path: &Path) -> std::io::Result<()> {
-        clear_remote_cache_dir(path)
+    fn clear_caches(&self, root: &Path) -> io::Result<CacheCleanup> {
+        #[cfg(unix)]
+        {
+            let parent = crate::private_fs::open_directory(root)?;
+            Ok(clear_pinned_caches(&parent))
+        }
+        #[cfg(not(unix))]
+        Ok(clear_cache_contents(root, || {
+            crate::private_fs::ensure_private_dir(&root.join("remote"))
+        }))
     }
 }
 
-fn clear_remote_cache_dir(remote_cache_dir: &Path) -> Result<(), std::io::Error> {
-    #[cfg(unix)]
-    {
-        let parent = pin_cache_parent(remote_cache_dir)?;
-        let name = remote_cache_dir.file_name().ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "remote cache must have a child directory name",
-            )
-        })?;
-        clear_pinned_cache_dir(&parent, name)
+#[cfg(unix)]
+fn clear_pinned_caches(parent: &fs::File) -> CacheCleanup {
+    // Keep all removals relative to the same directory, even if its pathname changes.
+    clear_cache_contents(&crate::private_fs::pinned_path(parent), || {
+        crate::private_fs::ensure_private_dir_at(parent, "remote".as_ref())
+    })
+}
+
+fn clear_cache_contents(
+    root: &Path,
+    recreate_remote: impl FnOnce() -> io::Result<bool>,
+) -> CacheCleanup {
+    CacheCleanup {
+        remote: allow_missing(fs::remove_dir_all(root.join("remote")))
+            .and_then(|()| recreate_remote().map(|_| ())),
+        asn: clear_asn_cache(&root.join("asn")),
+        legacy: allow_missing(fs::remove_file(root.join("blocklist-normalize.fast-state"))),
     }
-    #[cfg(not(unix))]
-    clear_cache_path(remote_cache_dir)
 }
 
-#[cfg(unix)]
-fn pin_cache_parent(remote_cache_dir: &Path) -> std::io::Result<fs::File> {
-    crate::private_fs::open_parent_directory(remote_cache_dir)
+fn allow_missing(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
-#[cfg(unix)]
-fn clear_pinned_cache_dir(parent: &fs::File, name: &std::ffi::OsStr) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    // The live directory descriptor stays pinned if an attacker renames its pathname.
-    let path = std::path::PathBuf::from(format!("/dev/fd/{}", parent.as_raw_fd())).join(name);
-    remove_cache_path(&path)?;
-    crate::private_fs::ensure_private_dir_at(parent, name).map(|_| ())
-}
-
-#[cfg(not(unix))]
-fn clear_cache_path(remote_cache_dir: &Path) -> std::io::Result<()> {
-    remove_cache_path(remote_cache_dir)?;
-    crate::private_fs::ensure_private_dir(remote_cache_dir).map(|_| ())
-}
-
-fn remove_cache_path(remote_cache_dir: &Path) -> std::io::Result<()> {
-    match fs::remove_dir_all(remote_cache_dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+fn clear_asn_cache(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
+        Ok(meta) if meta.is_symlink() => return fs::remove_file(path),
+        Ok(_) => {}
+    }
+    #[cfg(unix)]
+    let directory = crate::private_fs::open_directory(path)?;
+    #[cfg(unix)]
+    let path = crate::private_fs::pinned_path(&directory);
+
+    // Keep the original usage file in place, including on a partial cleanup failure.
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_file() && entry.file_name() == crate::asn::usage::USAGE_FILE {
+            continue;
+        }
+        if kind.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
     }
     Ok(())
 }
@@ -162,7 +181,7 @@ mod tests {
     use kidobo_app::flush::FlushBackend;
     use tempfile::TempDir;
 
-    use super::{CommandFlushBackend, clear_remote_cache_dir};
+    use super::{CommandFlushBackend, SystemFlushBackend};
     use crate::command_runner::{CommandResult, CommandRunnerError, ProcessStatus};
     use crate::ipset::IpsetCommandRunner;
     use crate::iptables::FirewallCommandRunner;
@@ -243,7 +262,11 @@ mod tests {
         fs::create_dir_all(&cache).expect("mkdir");
         fs::write(cache.join("old.iplist"), "old").expect("write");
 
-        clear_remote_cache_dir(&cache).expect("clear");
+        SystemFlushBackend::default()
+            .clear_caches(temp.path())
+            .expect("root")
+            .remote
+            .expect("clear");
 
         assert!(cache.is_dir());
         assert_eq!(fs::read_dir(cache).expect("read dir").count(), 0);
@@ -264,7 +287,7 @@ mod tests {
             stderr: String::new(),
         }));
         let error = backend
-            .clear_remote_cache(&parent.join("remote"))
+            .clear_caches(&parent)
             .expect_err("symlinked cache parent must fail closed");
         assert!(error.raw_os_error().is_some());
         assert_eq!(
@@ -284,13 +307,23 @@ mod tests {
         for directory in [&parent, &outside] {
             fs::create_dir_all(directory.join("remote")).expect("cache directory");
             fs::write(directory.join("remote/sentinel"), "preserve").expect("cache sentinel");
+            fs::create_dir(directory.join("asn")).expect("ASN directory");
+            fs::write(directory.join("asn/as64512.iplist"), "preserve").expect("prefixes");
+            fs::write(directory.join("blocklist-normalize.fast-state"), "preserve")
+                .expect("legacy cache");
         }
-        let descriptor = super::pin_cache_parent(&parent.join("remote")).expect("pin parent");
+        let descriptor = crate::private_fs::open_directory(&parent).expect("pin parent");
         let moved = temp.path().join("moved-cache");
         fs::rename(&parent, &moved).expect("move pinned parent");
         std::os::unix::fs::symlink(&outside, &parent).expect("replace parent");
-        super::clear_pinned_cache_dir(&descriptor, std::ffi::OsStr::new("remote"))
-            .expect("clear pinned cache");
+        let cleanup = super::clear_pinned_caches(&descriptor);
+        cleanup.remote.expect("clear pinned cache");
+        cleanup.asn.expect("clear pinned ASN cache");
+        cleanup.legacy.expect("clear pinned legacy cache");
+        for file in ["asn/as64512.iplist", "blocklist-normalize.fast-state"] {
+            assert!(!moved.join(file).exists());
+            assert!(outside.join(file).is_file());
+        }
         assert!(!moved.join("remote/sentinel").exists());
         assert!(moved.join("remote").is_dir());
         assert_eq!(
@@ -308,10 +341,26 @@ mod tests {
         fs::create_dir(&outside).expect("outside directory");
         fs::write(outside.join("sentinel"), "preserve").expect("outside sentinel");
         let remote = temp.path().join("remote");
+        let asn = temp.path().join("asn");
         std::os::unix::fs::symlink(&outside, &remote).expect("remote symlink");
-        clear_remote_cache_dir(&remote).expect("unlink remote symlink");
+        std::os::unix::fs::symlink(&outside, &asn).expect("ASN symlink");
+        let cleanup = SystemFlushBackend::default()
+            .clear_caches(temp.path())
+            .expect("root");
+        cleanup.remote.expect("unlink remote symlink");
+        cleanup.asn.expect("unlink ASN symlink");
+        assert!(!asn.is_symlink());
         assert!(!remote.is_symlink());
         assert!(remote.is_dir());
+        fs::create_dir_all(&asn).expect("ASN directory");
+        let nested_link = asn.join("old");
+        std::os::unix::fs::symlink(&outside, &nested_link).expect("nested link");
+        SystemFlushBackend::default()
+            .clear_caches(temp.path())
+            .expect("root")
+            .asn
+            .expect("clear nested link");
+        assert!(!nested_link.is_symlink());
         assert_eq!(
             crate::limited_io::read_to_string_with_limit(&outside.join("sentinel"), 1024)
                 .expect("outside survived"),

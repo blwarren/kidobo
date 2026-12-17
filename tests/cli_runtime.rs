@@ -270,6 +270,141 @@ esac
     script_path
 }
 
+#[cfg(unix)]
+#[test]
+fn flush_clears_all_source_data_but_keeps_history_lock_and_saved_bans() {
+    use std::os::unix::fs::MetadataExt;
+
+    for args in [["flush", "--cache-only"], ["flush", "--yes"]] {
+        let config = "[ipset]\nset_name='kidobo'\n[asn]\nbanned=[64512]\n";
+        let root = create_root(config, "203.0.113.7\n");
+        let fake = write_fake_sudo_script(&root);
+        let cache = root.path().join("cache");
+        let lock = cache.join("sync.lock");
+        let usage = cache.join("asn/usage.json");
+        let history = r#"{"version":1,"days":{}}"#;
+        fs::create_dir_all(cache.join("asn")).expect("ASN directory");
+        fs::write(&usage, history).expect("usage");
+        let usage_inode = fs::metadata(&usage).expect("history").ino();
+        let lock_file = fs::File::create(&lock).expect("original lock");
+        let files = [
+            "remote/v2/github/current",
+            "remote/v2/remote/old/staging/payload",
+            "remote/old.iplist",
+            "asn/as64512.iplist",
+            "asn/as64513.iplist",
+            "asn/.as64512.iplist.tmp",
+            "blocklist-normalize.fast-state",
+        ];
+        for file in files {
+            let path = cache.join(file);
+            fs::create_dir_all(path.parent().expect("parent")).expect("cache directory");
+            fs::write(path, "203.0.113.0/24\n").expect("old cache");
+        }
+        for _ in 0..2 {
+            let output = kidobo_with_root_command(root.path(), &args)
+                .env("PATH", path_with_bin_prefix(fake.parent().expect("bin")))
+                .output()
+                .expect("flush");
+            assert!(output.status.success(), "{output:?}");
+            for file in files {
+                assert!(!cache.join(file).exists(), "{args:?} retained {file}");
+            }
+            let stdout = String::from_utf8(output.stdout).expect("cleanup summary");
+            assert!(stdout.contains("[PASS] Remote source cache"), "{stdout}");
+            assert!(stdout.contains("[PASS] ASN cache"), "{stdout}");
+            assert_eq!(
+                fs::metadata(&lock).expect("lock").ino(),
+                lock_file.metadata().expect("original lock").ino()
+            );
+            assert_eq!(fs::metadata(&usage).expect("usage").ino(), usage_inode);
+            assert_eq!(
+                read_to_string_with_limit(&usage, 1024).expect("history"),
+                history
+            );
+            assert_eq!(
+                read_to_string_with_limit(&root.path().join("config/config.toml"), 1024)
+                    .expect("config"),
+                config
+            );
+            assert_eq!(
+                read_to_string_with_limit(&root.path().join("data/blocklist.txt"), 1024)
+                    .expect("local ban"),
+                "203.0.113.7\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn cache_only_flush_reports_independent_failures_and_finishes_other_cleanup() {
+    for (broken, label, working) in [
+        ("remote", "Remote source cache", "asn"),
+        ("asn", "ASN cache", "remote"),
+    ] {
+        let root = TempDir::new().expect("root");
+        let cache = root.path().join("cache");
+        fs::create_dir_all(cache.join(working)).expect("cache directory");
+        let cached = cache.join(working).join("as64512.iplist");
+        fs::write(&cached, "203.0.113.0/24\n").expect("cached source");
+        fs::write(cache.join(broken), "not a directory").expect("invalid cache");
+        let legacy = cache.join("blocklist-normalize.fast-state");
+        fs::create_dir(&legacy).expect("invalid legacy file");
+
+        let output = run_kidobo_with_root(root.path(), &["flush", "--cache-only"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!cached.exists());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(&format!("[FAIL] {label}")), "{stdout}");
+        assert!(stdout.contains("[FAIL] Legacy blocklist cache"), "{stdout}");
+        assert!(
+            stdout.contains("1 cleanup step completed; 2 incomplete."),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("Next:"));
+    }
+}
+
+#[test]
+fn sync_after_flush_requires_new_asn_prefixes_before_replacing_either_set() {
+    let root = create_sync_root(
+        "[ipset]\nset_name='kidobo'\nenable_ipv6=true\n[safe]\ninclude_github_meta=false\n[asn]\nproviders=['bgpq4']\nbanned=[64512]\n",
+    );
+    let bin = write_fake_sudo_script(&root);
+    let resolver = write_fake_bgpq4_script(&root);
+    let restore = root.path().join("restore.log");
+    let sync = || {
+        kidobo_with_root_command(root.path(), &["sync"])
+            .env("PATH", path_with_bin_prefix(bin.parent().expect("bin")))
+            .env("KIDOBO_TEST_RESTORE_LOG", &restore)
+            .output()
+            .expect("sync")
+    };
+    let prefixes = root.path().join("cache/asn/as64512.iplist");
+    fs::create_dir_all(prefixes.parent().expect("ASN directory")).expect("cache");
+    fs::write(&prefixes, "198.51.100.0/24\n").expect("fresh old data");
+    let flushed = run_kidobo_with_root(root.path(), &["flush", "--cache-only"]);
+    assert!(flushed.status.success(), "{flushed:?}");
+    fs::write(resolver, "#!/bin/sh\nexit 1\n").expect("offline resolver");
+    let failed = sync();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("64512"),
+        "{failed:?}"
+    );
+    assert!(!restore.exists());
+    assert!(!prefixes.exists());
+
+    write_fake_bgpq4_script(&root);
+    let recovered = sync();
+    assert!(recovered.status.success(), "{recovered:?}");
+    let restored = read_to_string_with_limit(&restore, 65_536).expect("restored sets");
+    assert!(restored.contains("203.0.113.0/24"), "{restored}");
+    assert!(restored.contains("2001:db8::/64"), "{restored}");
+    assert!(!restored.contains("198.51.100.0/24"));
+    assert!(prefixes.is_file());
+}
+
 #[test]
 fn flush_cache_only_succeeds_without_config_and_never_invokes_sudo() {
     let root = TempDir::new().expect("tempdir");

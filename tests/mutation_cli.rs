@@ -12,7 +12,7 @@ use terminal::{Fixture, OutputDestination};
 
 const CONFIG: &str = "[ipset]\nset_name = 'kidobo'\n[safe]\ninclude_github_meta = false\n";
 const APPLY_PROMPT: &str = "Apply to the firewall now? [y/N]: ";
-const FLUSH_PROMPT: &str = "Remove the managed firewall state and remote cache? [y/N]: ";
+const FLUSH_PROMPT: &str = "Remove the managed firewall state and all source caches? [y/N]: ";
 
 fn source(fixture: &Fixture) -> String {
     read_to_string_with_limit(&fixture.root().join("data/blocklist.txt"), 16 * 1024 * 1024)
@@ -511,7 +511,7 @@ fn apply_flag_conflicts_are_usage_errors_without_mutation() {
 
 #[test]
 fn flush_terminal_decline_preserves_cache_and_runs_no_system_commands() {
-    let fixture = Fixture::new(CONFIG, "");
+    let fixture = asn_fixture(&[398_324], "");
     let cached = fixture.root().join("cache/remote/feed.iplist");
     fs::write(&cached, "203.0.113.0/24\n").expect("cached feed");
 
@@ -524,7 +524,8 @@ fn flush_terminal_decline_preserves_cache_and_runs_no_system_commands() {
     assert!(
         output
             .stdout
-            .contains("Full flush removes managed firewall rules, address sets, and remote cache.")
+            .split_whitespace().collect::<Vec<_>>().join(" ")
+            .contains("Full flush removes managed firewall rules, sets, and all source caches, including ASN prefixes.")
     );
     assert!(
         output
@@ -532,6 +533,7 @@ fn flush_terminal_decline_preserves_cache_and_runs_no_system_commands() {
             .contains("An enabled sync timer may recreate enforcement")
     );
     assert!(output.stdout.contains("cancelled"), "{output:?}");
+    assert!(fixture.root().join("cache/asn/as398324.iplist").is_file());
     assert_eq!(
         read_to_string_with_limit(&cached, 1024).expect("preserved cached feed"),
         "203.0.113.0/24\n"
@@ -580,9 +582,11 @@ fn cache_only_flush_needs_no_confirmation_and_flush_help_describes_removal() {
         .wait();
     assert_eq!(help.status.code(), Some(0), "{help:?}");
     assert!(
-        help.stdout
-            .contains("Remove Kidobo's managed firewall rules, address sets, and remote cache.")
+        help.stdout.contains(
+            "Remove Kidobo's managed firewall rules, address sets, and all source caches."
+        )
     );
+    assert!(help.stdout.contains("ASN prefixes"));
     assert!(help.stdout.contains("--yes"));
     assert_eq!(fixture.tool_log(), "");
 }

@@ -27,7 +27,7 @@ impl AsnPrefixLoader for BanAsnResolver {
     ) -> Result<Vec<Notice>, AppError> {
         let resolver = Providers::new(request.config, request.env, self.0);
         let mut notices = Vec::new();
-        Session::new(
+        let snapshot_warning = Session::new(
             request.cache_dir,
             request.config,
             request.cancellation,
@@ -42,6 +42,7 @@ impl AsnPrefixLoader for BanAsnResolver {
             }
             accept(loaded.prefixes);
         })?;
+        notices.extend(snapshot_warning);
         Ok(notices)
     }
 }

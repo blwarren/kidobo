@@ -90,7 +90,7 @@ Atomic replacement applies per set.
 | `remote.cache_stale_after_secs` | No active default | Legacy integer from `1` through `604800`, accepted and validated for existing configurations but no longer used to decide refresh behavior. |
 | `asn.banned` | `[]` | Array of integer ASN values from `1` through `4294967295`; duplicates are removed. |
 | `asn.providers` | `["ripe", "bgpq4"]` | Ordered array of one or both lowercase provider names. Empty lists, duplicates and unknown names are errors. |
-| `asn.cache_stale_after_secs` | `86400` | Integer from `1` through `604800`; age after which a cached ASN prefix list is eligible for refresh. |
+| `asn.cache_stale_after_secs` | `86400` | Refresh interval in seconds from `1` through `604800`, measured from successful retrieval. A RIPE snapshot more than 24 hours old triggers a refresh on the next online run even with a longer interval. |
 
 Set `providers = ["bgpq4"]` under `[asn]` to use only IRR registrations, or
 `providers = ["ripe"]` to use only RIS observations. Change the priority with

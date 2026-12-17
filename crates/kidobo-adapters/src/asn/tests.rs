@@ -401,6 +401,7 @@ fn invalid_cache_line_triggers_refresh() {
         loaded,
         CachedAsnPrefixes {
             notices: vec![],
+            old_snapshot: false,
             prefixes: vec![CanonicalCidr::V4(
                 Ipv4Cidr::new(std::net::Ipv4Addr::from(0xc633_6400_u32), 24)
                     .expect("valid test CIDR")
@@ -873,6 +874,51 @@ fn routes(snapshot: Option<u64>) -> Answer {
 const DUMP: u64 = 1_797_408_000;
 
 #[test]
+fn old_snapshot_forces_refresh_even_after_a_recent_successful_fetch() {
+    for hours in [24, 168] {
+        let tmp = TempDir::new().expect("cache");
+        let resolver = Script::from([
+            (Ripe, Ok(routes(Some(DUMP)))),
+            (Ripe, Ok(routes(Some(DUMP)))),
+            (Ripe, Ok(routes(Some(DUMP + 86_400)))),
+        ]);
+        let mut session = one(
+            tmp.path(),
+            Duration::from_hours(hours),
+            ResolutionMode::Persist(&resolver),
+        );
+        session.providers = &[Ripe];
+        session.clock = || DUMP + 6 * 3600;
+        session
+            .load(64512)
+            .expect("download six hours after snapshot");
+        session.clock = || DUMP + 86_399;
+        assert_eq!(
+            session.load(64512).expect("before boundary").source,
+            SourceProvenance::Cache
+        );
+        session.clock = || DUMP + 86_400;
+        assert_eq!(
+            session.load(64512).expect("exactly one day").source,
+            SourceProvenance::Cache
+        );
+        session.clock = || DUMP + 86_401;
+        let delayed = session.load(64512).expect("RIPE still delayed");
+        assert_eq!(delayed.source, SourceProvenance::Network);
+        assert!(delayed.old_snapshot);
+        assert_eq!(delayed.prefixes, routes(Some(DUMP)).prefixes);
+        let updated = session.load(64512).expect("next run retries immediately");
+        assert_eq!(updated.source, SourceProvenance::Network);
+        assert!(!updated.old_snapshot);
+        assert_eq!(updated.notices, []);
+        assert_eq!(
+            session.load(64512).expect("new snapshot cached").source,
+            SourceProvenance::Cache
+        );
+    }
+}
+
+#[test]
 fn priority_cache_and_snapshot_schedule_are_shared_with_preview() {
     let tmp = TempDir::new().expect("cache");
     let providers = Script::from([
@@ -968,7 +1014,7 @@ fn backup_replaces_whole_batch_and_retains_ripe_regression_guard() {
     assert_eq!(before, snapshot(tmp.path()));
     let load = session.load(64512).expect("same snapshot revalidated");
     assert_eq!(load.prefixes, routes(Some(DUMP)).prefixes);
-    assert!(load.notices[0].message.contains("more than 24 hours"));
+    assert!(load.old_snapshot);
 }
 
 #[test]

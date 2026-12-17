@@ -25,7 +25,7 @@ Options:
   --init            Provision missing files after installing the binary.
                     At host paths, requires running systemd and starts the
                     sync timer, which can apply saved settings immediately.
-  --uninstall       Flush managed firewall rules, sets, and remote cache using
+  --uninstall       Flush managed firewall rules, sets, and source caches using
                     the installed configuration, then delete the binary, saved
                     configuration, bans, caches, and managed systemd units.
   -h, --help        Show this help.
@@ -428,7 +428,7 @@ run_config_aware_flush() {
     fi
 
     echo "Uninstall stopped because config-aware flush failed. The installer skipped removal of the binary, configuration, saved bans, and units." >&2
-    echo "Firewall rules or remote cache contents may already have changed. Review the flush output before retrying." >&2
+    echo "Firewall rules or source caches, including ASN prefixes, may already have been removed. Review the flush output before retrying." >&2
     return 1
 }
 

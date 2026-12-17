@@ -120,6 +120,58 @@ fn fresh_entries_skip_network_and_empty_origins_fall_back_during_read_only_previ
 }
 
 #[test]
+fn online_preview_refreshes_old_snapshots_and_warns_only_for_selected_old_data() {
+    let root = TempDir::new().expect("root");
+    let seed = Resolver(|_, asn| {
+        Ok(routes(Some(if asn == 64513 {
+            DUMP
+        } else {
+            DUMP - 28_800
+        })))
+    });
+    batch(&root, &seed)
+        .run(64512..=64515, |_, _| {})
+        .expect("seed");
+    let before = snapshot(root.path());
+    let resolver = Resolver(|provider, asn| match (provider, asn) {
+        (Ripe, 64512 | 64514) => Ok(routes(Some(DUMP + 57_600))),
+        (_, 64515) => Err(FetchError::Other("timeout".into())),
+        _ => panic!("unexpected {provider} request for {asn}"),
+    });
+    let mut preview = batch(&root, &resolver);
+    preview.clock = || DUMP + 57_601;
+    preview.mode = ResolutionMode::Preview(&resolver);
+    let mut sources = Vec::new();
+    let warning = preview
+        .run(64512..=64515, |asn, loaded| {
+            assert_eq!(loaded.notices, []);
+            if asn == 64515 {
+                assert_eq!(
+                    loaded.stale_reason.as_deref(),
+                    Some("ripe: timeout; bgpq4: timeout")
+                );
+            }
+            sources.push(loaded.source);
+        })
+        .expect("preview")
+        .expect("single old snapshot");
+    assert_eq!(
+        sources,
+        [
+            SourceProvenance::Network,
+            SourceProvenance::Cache,
+            SourceProvenance::Network,
+            SourceProvenance::FallbackCache,
+        ]
+    );
+    assert_eq!(
+        warning.message,
+        "AS64515 RIPE snapshot is more than 24 hours old"
+    );
+    assert_eq!(snapshot(root.path()), before);
+}
+
+#[test]
 fn suspension_keeps_in_flight_answers_and_stops_further_ripe_requests() {
     for error in [
         RipeError::Http(reqwest::StatusCode::TOO_MANY_REQUESTS),

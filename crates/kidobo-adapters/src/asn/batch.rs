@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Instant;
 
 use kidobo_app::AppError;
+use kidobo_app::source::Notice;
 use kidobo_core::config::AsnProvider::Ripe;
 
 use super::{
@@ -26,12 +27,35 @@ fn load_error(error: AsnError) -> AppError {
 }
 
 impl Session<'_> {
+    /// Deliver results in order and return one age warning for the selected snapshots.
     pub(crate) fn run(
         self,
         asns: impl IntoIterator<Item = u32>,
-        accept: impl FnMut(u32, CachedAsnPrefixes),
-    ) -> Result<(), AppError> {
-        self.run_with(asns, accept, || Ok(()))
+        mut accept: impl FnMut(u32, CachedAsnPrefixes),
+    ) -> Result<Option<Notice>, AppError> {
+        let mut count = 0_usize;
+        let mut last_asn = 0;
+        self.run_with(
+            asns,
+            |asn, loaded| {
+                if loaded.old_snapshot {
+                    log::debug!("AS{asn} RIPE snapshot is more than 24 hours old");
+                    count += 1;
+                    last_asn = asn;
+                }
+                accept(asn, loaded);
+            },
+            || Ok(()),
+        )?;
+        Ok(match count {
+            0 => None,
+            1 => Some(Notice::warning(format!(
+                "AS{last_asn} RIPE snapshot is more than 24 hours old"
+            ))),
+            _ => Some(Notice::warning(format!(
+                "{count} ASNs are using RIPE snapshots more than 24 hours old"
+            ))),
+        })
     }
 
     pub(super) fn run_with(

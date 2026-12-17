@@ -239,17 +239,7 @@ pub enum AppError {
         source: Box<dyn std::error::Error + Send + Sync>,
     },
 
-    /// Cache-only flush could not clear the remote cache.
-    #[error("failed to clear remote cache at {path}: {source}")]
-    FlushCacheIo {
-        /// Remote cache path.
-        path: PathBuf,
-        /// Filesystem diagnostic.
-        #[source]
-        source: std::io::Error,
-    },
-
-    /// One or more required full-flush cleanup operations failed.
+    /// One or more required flush cleanup operations failed.
     #[error("flush cleanup incomplete ({failures} {noun}): {details}", noun = if *failures == 1 { "failure" } else { "failures" })]
     FlushIncomplete {
         /// Number of incomplete operations.

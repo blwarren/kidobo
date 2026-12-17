@@ -130,9 +130,9 @@ privilege. Read-only commands do not change permissions. See
 [configuration permissions](configuration.md#private-configuration-and-caches)
 for upgrade guidance.
 
-Remote-cache cleanup rejects a symlinked cache parent and deletes from a pinned
-directory context. A symlink at the final remote-cache path is unlinked without
-removing its target.
+Cache cleanup rejects a symlinked cache root and uses an open directory
+descriptor to keep deletions within that root. If `remote` or `asn` is a
+symlink, cleanup removes the link and leaves its target intact.
 
 `sync --dry-run` checks capacity before reporting proposed CIDR and kernel
 entry counts per family. It is offline by default and requires the existing sync
@@ -150,12 +150,15 @@ Full `flush` asks for confirmation on an interactive terminal. Declining exits
 successfully without cleanup. `flush --yes` skips that prompt; noninteractive
 full flush remains available and warns about the removal unless `--yes` is
 provided. `flush --cache-only` remains confirmation-free and preserves live
-enforcement. Full flush and host uninstall check the selected backend's tools
+enforcement. Both forms clear [source caches](operations.md#remove-managed-enforcement),
+including ASN prefixes, while preserving ASN usage history and saved bans.
+Full flush and host uninstall check the selected backend's tools
 and any tools needed to clean up an interrupted switch. On iptables this includes
 `ip6tables` even for IPv4-only configurations. Native cleanup requires `nft`
 and can require [legacy discovery tools](operations.md#switch-firewall-backends).
-If cleanup fails, [uninstall stops](operations.md#uninstall-safely) even though
-live rules and remote cache contents may already have changed.
+If cleanup fails, uninstall stops before removing installed artifacts. Live
+rules or source caches may already have been removed. See
+[Uninstall safely](operations.md#uninstall-safely).
 
 ## Machine-readable lookup output
 

@@ -693,6 +693,45 @@ fn offline_preview_uses_validated_local_remote_asn_github_and_temporary_inputs_r
 }
 
 #[test]
+fn offline_preview_groups_old_ripe_snapshots_without_duplicate_stale_notices() {
+    let config = fixture_config(None, &[64512, 64513], false).replace("'bgpq4'", "'ripe'");
+    let fixture = Fixture::new(&config, "");
+    for asn in [64512, 64513] {
+        let metadata = serde_json::json!({
+            "asn": asn, "provider": "ripe", "providers": ["ripe"],
+            "fetched_at": 86400, "v4": 1, "v6": 0,
+            "ripe": {
+                "query_time": 57600, "latest_time": 57600, "earliest_time": 0,
+                "cached": false, "version": "1.0", "data_call_status": "supported"
+            }
+        });
+        fs::write(
+            fixture.root.join(format!("cache/asn/as{asn}.iplist")),
+            format!("# kidobo-asn-cache-v2 {metadata}\n203.0.113.0/24\n"),
+        )
+        .expect("RIPE cache");
+    }
+    let before = inventory(&fixture.root);
+    let output = fixture.run(&["sync", "--dry-run", "--log-level", "debug"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stdout.matches("[WARN]").count(), 1, "{stdout}");
+    assert!(
+        stdout.contains("2 ASNs are using RIPE snapshots more than 24 hours old"),
+        "{stdout}"
+    );
+    for asn in [64512, 64513] {
+        assert!(
+            stderr.contains(&format!("AS{asn} RIPE snapshot is more than 24 hours old")),
+            "{stderr}"
+        );
+    }
+    assert_eq!(inventory(&fixture.root), before);
+    assert_eq!(fixture.log(), "");
+}
+
+#[test]
 fn offline_preview_fails_without_required_asn_cache_without_partial_success() {
     let fixture = Fixture::new(&fixture_config(None, &[64512], false), "203.0.113.0/24\n");
     let before = inventory(&fixture.root);

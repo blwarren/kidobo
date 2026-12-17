@@ -252,7 +252,7 @@ fn load_asn_bans(
             provenance: SourceProvenance::Disabled,
         });
     }
-    Session::new(
+    let snapshot_warning = Session::new(
         &cache_dir,
         context.config,
         context.cancellation,
@@ -271,6 +271,7 @@ fn load_asn_bans(
         });
         networks.extend(loaded.prefixes);
     })?;
+    notices.extend(snapshot_warning);
     networks.sort_unstable();
     networks.dedup();
     Ok(SyncSourceLoad {

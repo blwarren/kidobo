@@ -87,6 +87,17 @@ impl From<&ManagedSetSpec> for CleanupSet {
     }
 }
 
+/// Independent results from cleaning one locked cache root.
+#[derive(Debug)]
+pub struct CacheCleanup {
+    /// Remote feeds and GitHub metadata.
+    pub remote: std::io::Result<()>,
+    /// ASN prefixes and snapshots, preserving request history.
+    pub asn: std::io::Result<()>,
+    /// Obsolete blocklist normalization state.
+    pub legacy: std::io::Result<()>,
+}
+
 /// Adapter boundary for Kidobo-owned firewall, ipset, and cache cleanup.
 pub trait FlushBackend {
     /// Verifies that the tools required for full cleanup can run before removing managed state.
@@ -123,12 +134,12 @@ pub trait FlushBackend {
     /// Returns a diagnostic if the receipt cannot be removed.
     fn finish_cleanup(&self) -> Result<(), String>;
 
-    /// Clears cached remote source data.
+    /// Clears all source caches without replacing the lock or ASN usage history.
     ///
     /// # Errors
     ///
-    /// Returns a diagnostic when the cache directory cannot be cleared.
-    fn clear_remote_cache(&self, path: &Path) -> std::io::Result<()>;
+    /// Returns an error if the cache root cannot be opened safely.
+    fn clear_caches(&self, root: &Path) -> std::io::Result<CacheCleanup>;
 }
 
 /// Ports required by the flush workflow.
@@ -176,7 +187,7 @@ pub fn preflight(
 ///
 /// # Errors
 ///
-/// Returns an error when paths, locking, or required configuration loading fails. Individual full
+/// Returns an error when paths, locking, or required configuration loading fails. Individual
 /// cleanup failures are recorded in the returned [`FlushOutcome`].
 pub fn execute(
     request: &FlushRequest,
@@ -191,25 +202,16 @@ pub fn execute(
     let paths = dependencies.paths.resolve(&request.paths, requirement)?;
     let _lock = dependencies.locks.acquire(&paths.lock_file)?;
 
+    let mut outcome = FlushOutcome::default();
     if request.cache_only {
         dependencies.cancellation.check()?;
-        dependencies
-            .backend
-            .clear_remote_cache(&paths.remote_cache_dir)
-            .map_err(|source| AppError::FlushCacheIo {
-                path: paths.remote_cache_dir,
-                source,
-            })?;
-        return Ok(FlushOutcome {
-            completed: vec!["remote cache".to_string()],
-            failed: Vec::new(),
-        });
+        clear_caches(&mut outcome, dependencies.backend, &paths.cache_dir);
+        return Ok(outcome);
     }
 
     let config = dependencies.configs.load(&paths.config_file)?;
     dependencies.cancellation.check()?;
     let firewall_lock = dependencies.firewall_lock.acquire_firewall()?;
-    let mut outcome = FlushOutcome::default();
     let plan = EnforcementPlan::from_config(&config);
     let backend = plan.backend;
     if let Err(reason) = dependencies
@@ -267,20 +269,41 @@ pub fn execute(
         });
     }
     drop(firewall_lock);
-    attempt(
-        &mut outcome,
-        "remote cache",
-        dependencies
-            .backend
-            .clear_remote_cache(&paths.remote_cache_dir)
-            .map_err(|reason| {
-                format!(
-                    "failed to clear remote cache at {}: {reason}",
-                    paths.remote_cache_dir.display()
-                )
-            }),
-    );
+    clear_caches(&mut outcome, dependencies.backend, &paths.cache_dir);
     Ok(outcome)
+}
+
+fn clear_caches(outcome: &mut FlushOutcome, backend: &dyn FlushBackend, root: &Path) {
+    let results = match backend.clear_caches(root) {
+        Ok(results) => results,
+        Err(error) => {
+            outcome.failed.push(CleanupFailure {
+                operation: "Source caches".into(),
+                reason: format!("failed to open cache root at {}: {error}", root.display()),
+            });
+            return;
+        }
+    };
+    for (label, name, result) in [
+        ("Remote source cache", "remote", results.remote),
+        ("ASN cache", "asn", results.asn),
+    ] {
+        attempt(
+            outcome,
+            label,
+            result
+                .map_err(|error| format!("failed to clear {}: {error}", root.join(name).display())),
+        );
+    }
+    if let Err(error) = results.legacy {
+        outcome.failed.push(CleanupFailure {
+            operation: "Legacy blocklist cache".into(),
+            reason: format!(
+                "failed to remove legacy blocklist cache in {}: {error}",
+                root.display()
+            ),
+        });
+    }
 }
 
 fn attempt(outcome: &mut FlushOutcome, operation: impl Into<String>, result: Result<(), String>) {
@@ -421,8 +444,13 @@ mod tests {
             self.run("finish")
         }
 
-        fn clear_remote_cache(&self, _path: &Path) -> std::io::Result<()> {
-            self.run("cache").map_err(std::io::Error::other)
+        fn clear_caches(&self, root: &Path) -> std::io::Result<super::CacheCleanup> {
+            assert_eq!(root, paths().cache_dir);
+            Ok(super::CacheCleanup {
+                remote: self.run("remote").map_err(std::io::Error::other),
+                asn: self.run("asn").map_err(std::io::Error::other),
+                legacy: Ok(()),
+            })
         }
     }
 
@@ -454,13 +482,14 @@ mod tests {
         }
     }
 
-    const CLEANUP_EVENTS: [&str; 6] = [
+    const CLEANUP_EVENTS: [&str; 7] = [
         "firewall:Ipv4",
         "firewall:Ipv6",
         "ipset:kidobo",
         "ipset:kidobo-v6",
         "finish",
-        "cache",
+        "remote",
+        "asn",
     ];
 
     #[test]
@@ -518,8 +547,8 @@ mod tests {
                 completed.push(format!("ipset `{name}`"));
             }
             events.push("finish".to_string());
-            events.push("cache".to_string());
-            completed.push("remote cache".to_string());
+            events.extend(["remote".to_string(), "asn".to_string()]);
+            completed.extend(["Remote source cache".to_string(), "ASN cache".to_string()]);
             assert_eq!(*backend.events.lock().expect("events"), events);
             assert_eq!(outcome.completed, completed);
             assert_eq!(outcome.failed, Vec::<super::CleanupFailure>::new());
@@ -529,7 +558,7 @@ mod tests {
     fn assert_failed_cleanup(outcome: &FlushOutcome, backend: &Backend) {
         assert_eq!(
             *backend.events.lock().expect("events"),
-            ["firewall:Ipv4", "firewall:Ipv6", "cache"]
+            ["firewall:Ipv4", "firewall:Ipv6", "remote", "asn"]
         );
         assert_eq!(outcome.completed, [] as [String; 0]);
         assert_eq!(
@@ -542,9 +571,10 @@ mod tests {
                 ("IPv4 firewall", "firewall:Ipv4 failed"),
                 ("IPv6 firewall", "firewall:Ipv6 failed"),
                 (
-                    "remote cache",
-                    "failed to clear remote cache at /root/cache/remote: cache failed"
+                    "Remote source cache",
+                    "failed to clear /root/cache/remote: remote failed"
                 ),
+                ("ASN cache", "failed to clear /root/cache/asn: asn failed"),
             ]
         );
     }
@@ -584,7 +614,7 @@ mod tests {
         ));
         assert_eq!(
             *backend.events.lock().expect("events"),
-            ["firewall:Ipv4", "firewall:Ipv6", "cache"]
+            ["firewall:Ipv4", "firewall:Ipv6", "remote", "asn"]
         );
     }
 
@@ -616,7 +646,8 @@ mod tests {
                 "IPv6 firewall",
                 "ipset `kidobo`",
                 "ipset `kidobo-v6`",
-                "remote cache"
+                "Remote source cache",
+                "ASN cache"
             ]
         );
     }
@@ -642,7 +673,13 @@ mod tests {
 
         assert_eq!(
             *backend.events.lock().expect("events"),
-            ["firewall:Ipv4", "firewall:Ipv6", "ipset:kidobo-v6", "cache"]
+            [
+                "firewall:Ipv4",
+                "firewall:Ipv6",
+                "ipset:kidobo-v6",
+                "remote",
+                "asn"
+            ]
         );
         assert_eq!(outcome.failed.len(), 1);
         assert_eq!(outcome.failed[0].operation, "IPv4 firewall");
@@ -688,7 +725,7 @@ mod tests {
             },
         )
         .expect("cache flush");
-        assert_eq!(*backend.events.lock().expect("events"), ["cache"]);
+        assert_eq!(*backend.events.lock().expect("events"), ["remote", "asn"]);
     }
 
     #[test]
@@ -736,7 +773,7 @@ mod tests {
         assert_eq!(outcome.failure_details(), "nft:Ipv4 failed");
         assert_eq!(
             *backend.events.lock().expect("events"),
-            ["nft prerequisites", "nft:Ipv4", "nft:Ipv6", "cache"]
+            ["nft prerequisites", "nft:Ipv4", "nft:Ipv6", "remote", "asn"]
         );
     }
 }

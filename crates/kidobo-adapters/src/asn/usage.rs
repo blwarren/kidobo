@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::limited_io::{read_optional_string_with_limit, write_private_string_atomic_with_limit};
 
+pub(crate) const USAGE_FILE: &str = "usage.json";
 const USAGE_LIMIT: usize = 64 * 1024;
 const RIPE_ADVISORY: u64 = 1_000;
 
@@ -184,7 +185,7 @@ impl Usage {
                 }
                 Err(error) => warn!(
                     "Cannot update ASN usage statistics at {}: {error}",
-                    cache_dir.join("usage.json").display()
+                    cache_dir.join(USAGE_FILE).display()
                 ),
             }
         }
@@ -192,7 +193,7 @@ impl Usage {
 
     fn read(cache_dir: &Path, now: Date) -> io::Result<Self> {
         let Some(contents) =
-            read_optional_string_with_limit(&cache_dir.join("usage.json"), USAGE_LIMIT)?
+            read_optional_string_with_limit(&cache_dir.join(USAGE_FILE), USAGE_LIMIT)?
         else {
             return Ok(Self::default());
         };
@@ -245,12 +246,8 @@ impl Usage {
         }
         fs::create_dir_all(cache_dir)?;
         let contents = serde_json::to_string(&history)?;
-        write_private_string_atomic_with_limit(
-            &cache_dir.join("usage.json"),
-            &contents,
-            USAGE_LIMIT,
-        )
-        .map_err(crate::limited_io::AtomicWriteError::into_io_error)?;
+        write_private_string_atomic_with_limit(&cache_dir.join(USAGE_FILE), &contents, USAGE_LIMIT)
+            .map_err(crate::limited_io::AtomicWriteError::into_io_error)?;
         Ok(advisories)
     }
 }

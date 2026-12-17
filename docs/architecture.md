@@ -95,6 +95,13 @@ Version 2 stores JSON in a comment above the CIDRs. The header binds the ASN,
 provider order, selected provider, fetch time and family counts to the list.
 RIPE results retain snapshot times and response diagnostics. A bgpq4 refresh
 retains the previous RIS timestamp to detect regressions when RIPE recovers.
+The shared cache eligibility check uses the configured retrieval interval and
+the earliest possible next RIS dump. A RIPE result with a snapshot more than
+24 hours old is ineligible for reuse before trying providers in priority order.
+A bgpq4 result uses its fetch time for freshness. Its saved RIS timestamp is
+used only for regression checks. A valid old RIPE result can still be selected
+and will be retried online. The adapter reports snapshot age once per batch,
+and degraded-source accounting continues to follow fallback provenance.
 Preview validates the same serialized size without publishing. The separate
 usage file is updated once per mutating batch under the storage lock, even
 on a handled failure. Accounting errors never affect admission.
@@ -252,7 +259,10 @@ Sync checks cancellation before promotions and immediately before entering enfor
 starts, SIGINT does not interrupt family replacements, activation, or disabled-family cleanup. Full
 flush also continues independent cleanup after SIGINT. If iptables wiring cleanup fails,
 flush preserves that family's ipset and continues cleanup of the other family
-and the remote cache.
+and the source caches. Full and cache-only flush hold the storage lock while
+clearing remote-feed and GitHub metadata caches, ASN prefix files and their
+snapshot history, and the obsolete blocklist normalization cache. They
+preserve ASN usage history, the lock file, and saved configuration and bans.
 The CLI preserves operational diagnostics and returns 130 when SIGINT accompanies a failure.
 Subprocess supervision covers both child exit and pipe EOF under one deadline, including pipes inherited
 by descendants after their parent exits; output limits apply independently to stdout and stderr.

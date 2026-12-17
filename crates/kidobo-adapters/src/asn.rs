@@ -227,6 +227,7 @@ impl AsnPrefixResolver for Providers<'_> {
 pub(crate) struct CachedAsnPrefixes {
     pub prefixes: Vec<CanonicalCidr>,
     pub stale_reason: Option<String>,
+    pub old_snapshot: bool,
     pub source: SourceProvenance,
     pub notices: Vec<Notice>,
 }
@@ -495,14 +496,8 @@ impl Session<'_> {
                 (entry, SourceProvenance::Network, None)
             }
         };
-        if let Some(snapshot) = entry.source().snapshot
-            && at.saturating_sub(snapshot) > 86400
-        {
-            notices.push(Notice::warning(format!(
-                "AS{asn} RIPE snapshot is more than 24 hours old"
-            )));
-        }
         Ok(CachedAsnPrefixes {
+            old_snapshot: entry.source().old_snapshot((self.clock)()),
             prefixes: entry.prefixes,
             stale_reason,
             source,

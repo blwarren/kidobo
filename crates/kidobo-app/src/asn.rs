@@ -16,6 +16,13 @@ pub struct CachedSource<'a> {
 }
 
 impl CachedSource<'_> {
+    /// A recent retrieval can still contain a RIS snapshot older than a day.
+    #[must_use]
+    pub fn old_snapshot(&self, now: u64) -> bool {
+        self.snapshot
+            .is_some_and(|snapshot| now.saturating_sub(snapshot) > 86_400)
+    }
+
     fn wait_for_dump(&self, providers: &[AsnProvider], now: u64) -> bool {
         self.order == providers
             && self.fetched_at <= now
@@ -27,6 +34,9 @@ impl CachedSource<'_> {
     /// Whether selection will reuse this entry without contacting any provider.
     #[must_use]
     pub fn reusable(&self, providers: &[AsnProvider], now: u64, interval: u64) -> bool {
+        if self.old_snapshot(now) {
+            return false;
+        }
         let fresh = self.order == providers
             && now
                 .checked_sub(self.fetched_at)

@@ -475,10 +475,24 @@ Kidobo runs bgpq4 lookups one at a time.
 The default refresh interval is 24 hours from successful retrieval, including
 backup results. RIS snapshots are scheduled at 00:00, 08:00 and 16:00 UTC.
 Publication can lag. With a shorter interval, Kidobo avoids repeating a RIPE
-request before the next possible snapshot. It warns on snapshots over 24 hours
-old and rejects a regression. The API's JSON `expiry` does not control refresh.
-Changing the provider list forces an online refresh. Offline inspection can
-still show a disabled provider's cached prefixes with a warning.
+request before the next possible snapshot. Kidobo bases refresh on retrieval
+and snapshot times independently of the API's JSON `expiry` value.
+
+If the cached prefixes came from RIPE and their snapshot is more than 24 hours
+old, the next online resolution tries providers in the configured order, even
+after a recent fetch or with a longer refresh interval. A valid old snapshot
+can still supply prefixes and remains eligible for retry on subsequent online
+runs. Kidobo warns once per batch, naming the ASN when one is affected or
+reporting the count when several are affected. Use `--log-level debug` for
+individual details. Snapshot age alone leaves the sync degraded-source count
+unchanged. Online preview follows the same refresh rules and keeps its results
+in memory.
+
+Kidobo rejects RIPE snapshots older than the last recorded snapshot. A bgpq4
+refresh follows the configured retrieval interval and can retain the RIPE
+timestamp for that regression check. Changing the provider list forces an
+online refresh. Offline inspection can still show a disabled provider's
+cached prefixes with a warning.
 
 Inspect `/var/cache/kidobo/asn/as213412.iplist` for the selected provider,
 fetch time and snapshot metadata. Fetch and snapshot times are Unix seconds.
@@ -620,9 +634,9 @@ suggestions, including shell names after `kidobo completions`.
 
 ## Remove managed enforcement
 
-`sudo kidobo flush` removes managed firewall rules, address sets, and remote cache.
+`sudo kidobo flush` removes managed firewall rules, address sets, and source caches.
 Full cleanup checks the configured backend's tools before removing rules or clearing
-cache. The iptables backend requires `ipset`, `iptables`, and `ip6tables`
+caches. The iptables backend requires `ipset`, `iptables`, and `ip6tables`
 even when IPv6 is disabled. Native cleanup requires `nft` and may also need
 [iptables discovery and cleanup tools](#switch-firewall-backends).
 An interrupted switch can require both tool sets. Full flush also checks
@@ -634,14 +648,22 @@ family. Full flush reports incomplete cleanup. A sync with IPv6 disabled warns
 if it cannot safely remove the old IPv6 set. Check the configured set names
 and the reported mismatch before retrying.
 
-Both forms of flush clear the remote-feed and GitHub metadata caches. ASN
-prefix caches are stored separately and survive a flush. Cache-only flush
-has no firewall-tool prerequisite.
-Full flush preserves configuration and saved bans. It also leaves scheduling active:
-the next timer-driven sync can recreate enforcement. To keep enforcement
-removed, [disable scheduling](#scheduling), wait for active syncs to finish,
-then flush. To restore enforcement, run `sudo kidobo sync` and re-enable the
-timer if you want automatic runs.
+Both forms of flush clear the remote-feed and GitHub metadata caches, all ASN
+prefix caches including legacy files and saved snapshot history, and the
+obsolete blocklist normalization cache. Both preserve `asn/usage.json` for
+`doctor` and the daily RIPE request warning, `sync.lock`, configuration, and
+saved bans. Cache-only flush has no firewall-tool prerequisite.
+
+After a flush, sync must resolve each required ASN online. If the providers
+cannot supply usable prefixes, sync stops before replacing either set. Offline
+`lookup` cannot match those ASN prefixes until the cache is rebuilt. An
+offline preview also fails when a required ASN cache is missing. Use
+`sync --dry-run --allow-network` to preview with online results in memory.
+
+Full flush leaves scheduling active, so the next timer-driven sync can recreate
+enforcement. To keep enforcement removed, [disable scheduling](#scheduling),
+wait for active syncs to finish, then flush. To restore enforcement, run
+`sudo kidobo sync` and re-enable the timer if you want automatic runs.
 
 Full `flush` prints what it will remove and asks for confirmation in an
 interactive terminal. Declining exits successfully without starting cleanup.
@@ -703,9 +725,9 @@ asks for confirmation and preserves live enforcement.
   IPv4 transaction preserves its previous state. Inspect the diagnostic,
   correct the cause, and rerun `sync`.
 - **Cleanup failure:** `sudo kidobo flush` attempts managed firewall and
-  remote-cache cleanup and returns `1` if required cleanup remains incomplete.
+  source-cache cleanup and returns `1` if required cleanup remains incomplete.
   Independent cleanup steps continue after a failure. Some rules, sets, or
-  remote cache files may already be gone. Inspect `sudo kidobo status` and
+  source caches may already be gone. Inspect `sudo kidobo status` and
   the cleanup diagnostics before retrying [uninstall](#uninstall-safely) or flush.
 
 Exit status is `0` for success, help, version, or a declined confirmation; `1`
@@ -744,11 +766,11 @@ remain visible. Standalone interactive `kidobo flush` still asks for confirmatio
 
 A missing binary, invalid configuration, held lock, or failed flush stops
 the installer before it removes the binary, units, configuration, or saved
-bans. A failed flush can still remove some live enforcement and clear the
-remote cache. On failure or HUP, INT, or TERM before artifact removal, the
-installer tries to restore any enablement it changed and restart a previously
-active timer. It reports restoration failures. Check scheduling and live
-enforcement before retrying.
+bans. A failed flush can already have removed live enforcement or source
+caches, including ASN prefixes needed to restore enforcement. On failure or
+HUP, INT, or TERM before artifact removal, the installer tries to restore
+any enablement it changed and restart a previously active timer. It reports
+restoration failures. Check scheduling and live enforcement before retrying.
 
 With `KIDOBO_ROOT`, uninstall skips host systemd operations and removes the
 runtime files and two managed unit files under the selected root. The flush

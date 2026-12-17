@@ -298,19 +298,24 @@ fn asns(
     let mut observations = Vec::new();
     let mut notices = Vec::new();
     let dir = context.sync.paths.cache_dir.join("asn");
-    Session::new(&dir, config, context.sync.cancellation, mode).run(asns, |asn, loaded| {
-        notices.extend(loaded.notices);
-        observations.push(SourceObservation {
-            label: format!("AS{asn}"),
-            provenance: loaded.source,
-        });
-        if let Some(reason) = loaded.stale_reason {
-            notices.push(Notice::warning(format!(
-                "Preview uses stale cached ASN prefixes for AS{asn} ({reason})"
-            )));
-        }
-        networks.extend(loaded.prefixes);
-    })?;
+    let snapshot_warning =
+        Session::new(&dir, config, context.sync.cancellation, mode).run(asns, |asn, loaded| {
+            notices.extend(loaded.notices);
+            observations.push(SourceObservation {
+                label: format!("AS{asn}"),
+                provenance: loaded.source,
+            });
+            // The batch warning already accounts for an old snapshot in an offline preview.
+            if let Some(reason) = loaded.stale_reason
+                && (context.allow_network || !loaded.old_snapshot)
+            {
+                notices.push(Notice::warning(format!(
+                    "Preview uses stale cached ASN prefixes for AS{asn} ({reason})"
+                )));
+            }
+            networks.extend(loaded.prefixes);
+        })?;
+    notices.extend(snapshot_warning);
     context.sync.cancellation.check()?;
     Ok(PreviewSourceLoad {
         primary: SyncSourceBatch {

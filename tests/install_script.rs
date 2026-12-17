@@ -457,9 +457,9 @@ fn terminal_uninstall_retains_saved_state_and_restores_timer_when_flush_clears_c
         "{output:?}"
     );
     assert!(
-        output
-            .stderr
-            .contains("Firewall rules or remote cache contents may already have changed"),
+        output.stderr.contains(
+            "Firewall rules or source caches, including ASN prefixes, may already have been removed"
+        ),
         "{output:?}"
     );
     let events = fixture.events();
