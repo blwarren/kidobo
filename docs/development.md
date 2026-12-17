@@ -142,17 +142,18 @@ Review the actual crate contents because SPDX metadata can omit bundled terms.
 
 ### Reviewing updates
 
-1. Follow the [release-age policy](dependency-release-age.md). If `just update` stops
-   at `just deny`, review the proposed lockfile before continuing. Identify the exact
-   crate directories from `cargo metadata --locked --format-version 1` and compare
-   upstream source, notices and copyright headers, including bundled native code.
+1. Follow the [release-age policy](dependency-release-age.md). `just update` runs
+   `just licenses-refresh` before `just deny` and `just test`. Review the lockfile diff.
+   Use `cargo metadata --locked --format-version 1` to locate the exact crate directories
+   and compare upstream source, notices and copyright headers, including bundled native code.
 2. For added, changed or removed AWS-LC license or notice files, stop until the terms have
    been explicitly reviewed. Verify each affected file with `sha256sum` and manually update
-   [licenses/aws-lc.toml](../licenses/aws-lc.toml) only after approval.
-3. Run `just licenses-refresh` and review the diff of
-   [THIRD-PARTY-NOTICES.txt](../THIRD-PARTY-NOTICES.txt). The recipe cannot approve new
-   AWS-LC hashes. Resolve missing or ambiguous texts before proceeding. Check in the reviewed
-   notices alongside the dependency changes. Rerun `just deny`, `just test` and `just ci`.
+   [licenses/aws-lc.toml](../licenses/aws-lc.toml) only after approval. Refreshing notices
+   cannot approve new AWS-LC hashes.
+3. If the refresh failed or you changed dependencies outside `just update`, resolve any missing
+   or ambiguous license texts, then run `just licenses-refresh`, `just deny` and `just test`.
+4. Review the diff of [THIRD-PARTY-NOTICES.txt](../THIRD-PARTY-NOTICES.txt), run `just ci`
+   and check in the reviewed notices alongside the dependency changes.
 
 The release inventory follows the binary's normal Cargo dependencies for
 `x86_64-unknown-linux-musl`, excluding build tools, proc macros and dev dependencies.

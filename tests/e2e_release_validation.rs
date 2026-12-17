@@ -315,10 +315,11 @@ fn scoped_recipes_select_every_application_target_without_e2e() {
     assert!(has(invocation(&commands, "cargo", "doc"), "--no-deps"));
     assert_eq!(fixture.text("rustdoc"), "-D warnings\n");
     assert_release_shellcheck(&commands);
-    assert_application_correctness_and_dependencies(&commands);
+    assert_dependency_checks(&commands);
+    assert_application_correctness(&commands);
 }
 
-fn assert_application_correctness_and_dependencies(commands: &[Vec<String>]) {
+fn assert_dependency_checks(commands: &[Vec<String>]) {
     assert_eq!(
         invocation(commands, "cargo", "deny"),
         [
@@ -337,6 +338,9 @@ fn assert_application_correctness_and_dependencies(commands: &[Vec<String>]) {
         invocation(commands, "python3", "scripts/licenses.py"),
         ["python3", "scripts/licenses.py"]
     );
+}
+
+fn assert_application_correctness(commands: &[Vec<String>]) {
     assert_eq!(invocation(commands, "cargo", "audit"), ["cargo", "audit"]);
     let tests = invocation(commands, "cargo", "test");
     assert!(has(tests, "--workspace"));
@@ -396,7 +400,19 @@ fn scoped_checks_propagate_each_gate_failure_without_later_work() {
 }
 
 #[test]
-fn update_stops_before_tests_when_notices_need_review() {
+fn update_refreshes_notices_before_checking_and_testing() {
+    let fixture = Fixture::new();
+    let output = fixture.recipe("update");
+    assert!(output.status.success(), "{output:?}");
+    let commands = fixture.commands();
+    assert_eq!(commands[1][..3], ["cargo", "cooldown", "update"]);
+    assert_eq!(commands[3], ["python3", "scripts/licenses.py", "--refresh"]);
+    assert_dependency_checks(&commands[4..6]);
+    assert_eq!(commands[6][..2], ["cargo", "test"]);
+}
+
+#[test]
+fn update_stops_before_tests_when_notice_refresh_fails() {
     let fixture = Fixture::new();
     let output = fixture
         .command("just")
@@ -410,7 +426,7 @@ fn update_stops_before_tests_when_notices_need_review() {
     assert_eq!(commands[0][..2], ["cargo", "install"]);
     assert_eq!(commands[1][..3], ["cargo", "cooldown", "update"]);
     assert_eq!(commands[2][..2], ["cargo", "deny"]);
-    assert_eq!(commands[3], ["python3", "scripts/licenses.py"]);
+    assert_eq!(commands[3], ["python3", "scripts/licenses.py", "--refresh"]);
 }
 
 #[test]

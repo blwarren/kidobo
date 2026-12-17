@@ -2,8 +2,8 @@
 default:
     @just --list
 
-# Apply the publish-age cooldown and check dependency policy before testing.
-update: _install-cooldown && deny test
+# Update dependencies with the cooldown, refresh notices, check policy, and test.
+update: _install-cooldown && licenses-refresh deny test
     @cargo cooldown update --verbose
 
 # Build the release binary.

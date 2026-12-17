@@ -48,7 +48,7 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just e2e-published [tag]` (test a published release with iptables; default latest)
 - `just e2e-clean RUN_ID` (clean recorded VMs for one run)
 - `just rustdoc` (workspace documentation with warnings denied)
-- `just update` (apply the pinned cooldown tool, run `just deny`, then run non-E2E tests)
+- `just update` (apply the cooldown, refresh third-party notices, run `just deny`, then run non-E2E tests)
 - `just deny` (check advisories, bans, licenses, sources, AWS-LC and release notices)
 - `just licenses-refresh` (regenerate [third-party notices for review](../docs/development.md#dependency-licenses))
 - `just udeps` (manual dependency-usage audit, enables unstable dependency tracking only for this command)

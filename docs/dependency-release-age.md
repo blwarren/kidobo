@@ -25,12 +25,13 @@ just update
 ```
 
 This installs the pinned `cargo-cooldown` tool, updates dependencies using
-[cooldown.toml](../cooldown.toml), checks [dependency policy and notices](development.md#dependency-licenses)
-with `just deny`, then runs the non-E2E workspace tests. Run
+[cooldown.toml](../cooldown.toml), refreshes third-party notices, checks
+[dependency policy and notices](development.md#dependency-licenses) with `just deny`,
+then runs the non-E2E workspace tests. Run
 `just test --include-e2e` as well when an update affects the E2E system. The
 configuration sets a seven-day minimum registry publish age, denies incompatible
 publish ages, and uses the existing lockfile as the version floor. Inspect the
-resulting manifest and lockfile diff before accepting an update. Check registry
+manifest, lockfile and notice changes before accepting an update. Check registry
 timestamps for newly locked optional packages too. The updater can miss versions
 outside the active dependency graph.
 
