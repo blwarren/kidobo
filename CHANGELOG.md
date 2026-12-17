@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+
+## [0.18.2] - 2026-12-17
+
 ### Changed
 
 - Both forms of `flush` now clear cached ASN prefixes and snapshot history along
