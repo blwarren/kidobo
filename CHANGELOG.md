@@ -722,4 +722,3 @@
 ### Added
 
 - Initial public release of `kidobo` CLI.
-

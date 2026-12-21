@@ -10,19 +10,7 @@ for required_command in docker readelf mktemp; do
     fi
 done
 
-if [[ ! -x "${binary}" ]]; then
-    echo "release compatibility binary is missing or not executable: ${binary}" >&2
-    exit 1
-fi
-
-if readelf -l "${binary}" | grep -Fq 'Requesting program interpreter'; then
-    echo "release binary has an ELF interpreter and is not static" >&2
-    exit 1
-fi
-if readelf -d "${binary}" 2>/dev/null | grep -Fq '(NEEDED)'; then
-    echo "release binary has dynamic NEEDED libraries and is not static" >&2
-    exit 1
-fi
+bash "$(dirname "${BASH_SOURCE[0]}")/check-static-elf.sh" "$binary"
 
 binary_directory="$(cd "$(dirname "${binary}")" && pwd -P)"
 binary_name="$(basename "${binary}")"

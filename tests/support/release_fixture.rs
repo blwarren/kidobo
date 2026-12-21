@@ -210,13 +210,15 @@ impl ReleaseFixture {
         fs::write(repo.join("CHANGELOG.md"), "# Changelog\n").expect("write changelog");
         fs::write(repo.join(".gitignore"), "/target\n").expect("write gitignore");
         fs::copy(publisher_path(), repo.join("publish-release.sh")).expect("copy publisher");
-        fs::create_dir_all(repo.join("scripts")).expect("mkdir scripts");
+        fs::create_dir_all(repo.join("scripts/changelog")).expect("mkdir scripts");
         fs::write(
             repo.join("scripts/licenses.py"),
             "import os\nif os.getenv('KIDOBO_TEST_FAIL_LICENSES'): raise SystemExit(43)\n",
         )
         .expect("write fixture license check");
         for script in [
+            "scripts/changelog/generate.sh",
+            "scripts/check-static-elf.sh",
             "scripts/package-release.sh",
             "scripts/verify-release-assets.sh",
         ] {

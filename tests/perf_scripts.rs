@@ -112,6 +112,8 @@ fn regression_checker_requires_fresh_complete_comparisons() {
         ("invalid-mean", Some("could not parse estimates for first")),
         ("wrong-field", Some("could not parse estimates for first")),
         ("slow", Some("FAIL first:")),
+        ("find", Some("incomplete listing")),
+        ("sort", Some("incomplete listing")),
     ] {
         let temp = TempDir::new().expect("tempdir");
         let target = temp.path().join("custom-target");
@@ -134,6 +136,21 @@ fn regression_checker_requires_fresh_complete_comparisons() {
             }
         }
         let fake_bin = temp.path().join("bin");
+        if matches!(scenario, "find" | "sort") {
+            write_executable(
+                &fake_bin.join(scenario),
+                r#"#!/bin/bash
+if [[ "$*" == *-prune* ]]; then exec /usr/bin/find "$@"; fi
+if [[ "$0" == */sort ]]; then cat >/dev/null; fi
+case "$*" in
+  *-print0*|*-z*) printf '%s\0' "$CARGO_TARGET_DIR/criterion/first/main/estimates.json" ;;
+  *) echo "$CARGO_TARGET_DIR/criterion/first/main/estimates.json" ;;
+esac
+echo 'incomplete listing' >&2
+exit 42
+"#,
+            );
+        }
         write_executable(
             &fake_bin.join("cargo"),
             r#"#!/bin/bash

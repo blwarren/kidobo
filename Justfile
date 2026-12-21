@@ -42,9 +42,20 @@ format-check:
 test-fast:
     @cargo test --locked --quiet -p kidobo-core -p kidobo-app -p kidobo --lib
 
-# Check staged whitespace and run fast Rust checks when staged files affect Rust.
+# Check staged and unstaged whitespace, then run fast checks for staged Rust changes.
 commit-check:
-    @./scripts/check-commit.sh
+    #!/usr/bin/env bash
+    set -euo pipefail
+    git diff --cached --check
+    git diff --check
+    # Treat renames as deletion plus addition, including renames away from Rust.
+    status=0
+    git diff --cached --quiet --no-renames -- '*.rs' Cargo.toml '*/Cargo.toml' Cargo.lock 'rust-toolchain*' '.cargo/*' Justfile || status=$?
+    case "$status" in
+      0) exit 0 ;;
+      1) exec just format-check test-fast ;;
+      *) exit "$status" ;;
+    esac
 
 # Check workspace dependencies, reviewed AWS-LC licenses and release notices.
 deny:
@@ -148,22 +159,15 @@ publish-release version *args:
     @./scripts/publish-release.sh "$@"
 
 # Normalize release notes, regenerate the changelog, and verify the diff.
-release-notes-check: _release-notes-format _release-notes-generate
+release-notes-check:
     #!/usr/bin/env bash
     set -euo pipefail
+    ./scripts/changelog/generate.sh
     if ! git diff --quiet -- CHANGELOG.md release-notes; then
       printf '[release-notes] Release notes and/or CHANGELOG.md were rewritten; stage updates and rerun.\n'
       git --no-pager diff -- CHANGELOG.md release-notes
       exit 1
     fi
-
-# Normalize release-note files.
-_release-notes-format:
-    @./scripts/changelog/format-release-notes.sh
-
-# Regenerate CHANGELOG.md.
-_release-notes-generate:
-    @./scripts/changelog/generate.sh
 
 # Install cargo-deny for CI and release validation.
 _install-deny:

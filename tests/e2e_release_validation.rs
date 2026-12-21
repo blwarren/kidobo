@@ -18,7 +18,7 @@ const RELEASE_SHELL_SCRIPTS: [&str; 8] = [
     "scripts/verify-release-assets.sh",
     "scripts/check-release-compat.sh",
     "scripts/release-validation.sh",
-    "scripts/changelog/format-release-notes.sh",
+    "scripts/check-static-elf.sh",
     "scripts/changelog/generate.sh",
 ];
 

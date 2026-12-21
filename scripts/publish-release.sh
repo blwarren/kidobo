@@ -351,7 +351,7 @@ fi
 printf '%s %s\n' "${release_tag}" "${release_date}" >> release-notes/dates.tsv
 
 echo "[release] regenerating release notes and changelog"
-just _release-notes-format _release-notes-generate
+./scripts/changelog/generate.sh
 git add Cargo.toml Cargo.lock README.md CHANGELOG.md release-notes
 validated_tree="$(git write-tree)"
 

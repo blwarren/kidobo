@@ -89,6 +89,47 @@ fn release_build_stops_before_cargo_when_compiler_lookup_fails() {
 }
 
 #[test]
+fn release_documents_preserve_modes_and_unchanged_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let helper = "scripts/changelog/generate.sh";
+    let generator = root.join(helper);
+    fs::create_dir_all(generator.parent().unwrap()).unwrap();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(helper),
+        &generator,
+    )
+    .unwrap();
+    fs::create_dir(root.join("release-notes")).unwrap();
+    let note = root.join("release-notes/unreleased.md");
+    let changelog = root.join("CHANGELOG.md");
+    fs::write(&note, "\n- Example  \n").unwrap();
+    fs::write(&changelog, "old\n").unwrap();
+    for file in [&note, &changelog] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let generate = || {
+        assert_success(
+            &Command::new(&generator).output().unwrap(),
+            "regenerate documents",
+        );
+        [&note, &changelog].map(|file| {
+            let metadata = file.metadata().unwrap();
+            assert_eq!(metadata.mode() & 0o777, 0o640);
+            metadata.ino()
+        })
+    };
+    let first = generate();
+    assert_eq!(read_to_string_with_limit(&note, 1024), "- Example\n");
+    assert_eq!(
+        read_to_string_with_limit(&changelog, 1024),
+        "# Changelog\n\n## [Unreleased]\n\n- Example\n"
+    );
+    assert_eq!(generate(), first);
+}
+
+#[test]
 fn failed_release_note_listing_preserves_the_previous_changelog() {
     let temp = TempDir::new().expect("tempdir");
     let generator = Path::new("scripts/changelog/generate.sh");
@@ -324,6 +365,43 @@ fi
                     "{command:?}: {options:?}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn failed_elf_inspection_stops_compatibility_and_packaging() {
+    let tmp = TempDir::new().unwrap();
+    let bin = tmp.path().join("bin");
+    let binary = tmp.path().join("kidobo");
+    write_executable(&binary, "#!/bin/bash\nexit 99\n");
+    write_executable(&bin.join("docker"), "#!/bin/bash\nexit 99\n");
+    write_executable(&bin.join("python3"), "#!/bin/bash\nexit 99\n");
+    write_executable(
+        &bin.join("readelf"),
+        "#!/bin/bash\nif [[ $1 == \"$FAIL\" ]]; then exit 42; fi\n",
+    );
+    for flag in ["-l", "-d"] {
+        for package in [false, true] {
+            let mut command = if package {
+                let mut cmd = Command::new("scripts/package-release.sh");
+                cmd.arg(&binary).arg("v1.2.3").arg(tmp.path());
+                cmd
+            } else {
+                let mut cmd = Command::new(compatibility_script_path());
+                cmd.arg(&binary);
+                cmd
+            };
+            let output = command
+                .env("FAIL", flag)
+                .env("PATH", path_with_prefix(&bin))
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(42),
+                "{package} {flag}: {output:?}"
+            );
         }
     }
 }
