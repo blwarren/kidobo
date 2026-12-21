@@ -218,6 +218,7 @@ impl ReleaseFixture {
         .expect("write fixture license check");
         for script in [
             "scripts/changelog/generate.sh",
+            "scripts/install-tools.sh",
             "scripts/release-validation.sh",
             "scripts/test-targets.sh",
             "scripts/lint-shell.sh",
@@ -311,10 +312,12 @@ exec "${KIDOBO_TEST_REAL_GIT}" "$@"
 set -euo pipefail
 tool=${0##*/}
 case "$tool" in
-  cargo) set -- "$1" ;;
+  cargo)
+    if [[ "$1" == install ]]; then set -- "install $5"; else set -- "$1"; fi ;;
   rustfmt) set -- format ;;
   just-base) tool=just ;;
 esac
+if [[ "$tool" == just && "$1" == setup ]]; then set -- "$*"; fi
 for gate in "$@"; do
   printf '%s %s\n' "$tool" "$gate" >> "$KIDOBO_TEST_EVENT_LOG"
   if [[ "$gate" == "${KIDOBO_TEST_FAIL_GATE:-}" ]]; then exit 44; fi

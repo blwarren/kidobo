@@ -106,6 +106,17 @@ fn publisher_reruns_all_gates_after_a_failed_matrix() {
     assert!(stdout.contains("running required distro lifecycle matrix"));
     assert!(stdout.contains("PASSED (required targets; advisory coverage separate)"));
     let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
+    for step in [
+        "cargo install cargo-deny",
+        "cargo install cargo-audit",
+        "just setup coverage",
+    ] {
+        assert_eq!(
+            events.lines().filter(|line| *line == step).count(),
+            2,
+            "{step}"
+        );
+    }
     for gate in [
         "format-check",
         "lint",
@@ -240,6 +251,9 @@ command() {
         assert!(!events.contains(&format!("just {gate}\n")));
     }
     for gate in [
+        "cargo install cargo-deny",
+        "cargo install cargo-audit",
+        "just setup coverage",
         "rustfmt format",
         "cargo clippy",
         "just deny",
@@ -262,9 +276,9 @@ command() {
 fn publisher_warns_and_continues_when_code_coverage_fails() {
     for (skip_e2e, failure) in [
         (false, "coverage"),
-        (false, "_install-coverage"),
+        (false, "setup coverage"),
         (true, "llvm-cov"),
-        (true, "_install-coverage"),
+        (true, "setup coverage"),
     ] {
         let fixture = e2e_fixture();
         let mut command = if skip_e2e {
@@ -277,7 +291,7 @@ fn publisher_warns_and_continues_when_code_coverage_fails() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("warning: code coverage"));
         assert!(fixture.gh_release_dir.join("published").exists());
         let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
-        if failure == "_install-coverage" {
+        if failure == "setup coverage" {
             assert!(!events.contains("cargo llvm-cov\n"));
             assert!(!events.contains("just coverage\n"));
         } else {
@@ -290,7 +304,8 @@ fn publisher_warns_and_continues_when_code_coverage_fails() {
 fn skipping_e2e_still_blocks_publication_on_other_gate_failures() {
     for gate in [
         "clippy",
-        "_install-deny",
+        "install cargo-deny",
+        "install cargo-audit",
         "doc",
         "release-notes-check",
         "_exercise-built",

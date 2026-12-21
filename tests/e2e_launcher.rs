@@ -72,8 +72,17 @@ case "$1" in
         echo active > "$FIXTURE/state"
         cd "$6"
         shift 6
+        # tmux consumes a final semicolon unless the caller escapes it.
+        pane=()
+        for arg; do
+            case "$arg" in
+                *'\;') pane+=("${arg%'\;'};") ;;
+                *';') exit 98 ;;
+                *) pane+=("$arg") ;;
+            esac
+        done
         set +e
-        KIDOBO_E2E_RESULTS_DIR="$FIXTURE/stale-server-results" "$@"
+        KIDOBO_E2E_RESULTS_DIR="$FIXTURE/stale-server-results" "${pane[@]}"
         status=$?
         echo "$status" > "$FIXTURE/pane-status"
         if [[ "$(cat "$FIXTURE/remain")" == off ]]; then
@@ -92,7 +101,7 @@ esac
     fn launch(&self) -> Output {
         Command::new("bash")
             .arg("scripts/e2e-tmux.sh")
-            .args(["--tag", "literal $(false); value"])
+            .args(["--tag", "literal $(false); value;"])
             .env("FIXTURE", self.root.path())
             .current_dir(self.root.path())
             .env("KIDOBO_E2E_RESULTS_DIR", "results with spaces")
@@ -145,10 +154,9 @@ fn finished_launches_release_session_and_preserve_output_and_status() {
         assert!(text.contains("candidate stdout"));
         assert!(text.contains("candidate stderr"));
         assert!(text.contains(&format!("finished with exit status {exit}")));
-        assert!(
-            read_fixture(fixture.root.path().join("arguments"))
-                .unwrap()
-                .ends_with("--tag\nliteral $(false); value\n")
+        assert_eq!(
+            read_fixture(fixture.root.path().join("arguments")).unwrap(),
+            "--tag\nliteral $(false); value;\n"
         );
         assert!(
             fixture.launch().status.success(),

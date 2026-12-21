@@ -16,6 +16,7 @@ const RELEASE_SHELL_SCRIPTS: &[&str] = &[
     ".githooks/pre-commit",
     ".githooks/pre-push",
     "scripts/lint-shell.sh",
+    "scripts/install-tools.sh",
     "scripts/test.sh",
     "scripts/test-targets.sh",
     "scripts/perf/run-benchmarks.sh",
@@ -96,6 +97,7 @@ fn prepare_candidate(fixture: &Fixture) {
         "Justfile",
         "scripts/release-validation.sh",
         "scripts/lint-shell.sh",
+        "scripts/install-tools.sh",
         "scripts/test-targets.sh",
     ] {
         fs::copy(repository().join(file), root.join(file)).unwrap();

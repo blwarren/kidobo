@@ -32,8 +32,7 @@ fi
 log_directory="$(mktemp -d "${results}/launcher-XXXXXXXX")"
 # The pane shell expands its positional arguments after tmux starts.
 # shellcheck disable=SC2016
-tmux new-session -d -s "$session" -c "$repository" \
-    env "KIDOBO_E2E_RESULTS_DIR=$results" bash -c '
+pane=(env "KIDOBO_E2E_RESULTS_DIR=$results" bash -c '
     log_directory=$1
     shift
     save_status() { printf "%s\n" "$?" > "$log_directory/exit-status"; }
@@ -45,7 +44,9 @@ tmux new-session -d -s "$session" -c "$repository" \
     if (( result == 0 )); then result=${statuses[1]}; fi
     printf "\njust e2e finished with exit status %s\n" "$result" | tee -a "$log_directory/output.log"
     exit "$result"
-' bash "$log_directory" "$@"
+' bash "$log_directory" "$@")
+# tmux treats a trailing semicolon as a command separator, even in an argument.
+tmux new-session -d -s "$session" -c "$repository/" "${pane[@]/%;/\\;}"
 echo "Started just e2e in tmux session ${session}."
 echo "Attach with: tmux attach -t ${session}"
 echo 'Detach with Ctrl+b, then d; the matrix continues after SSH disconnects.'

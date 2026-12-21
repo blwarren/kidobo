@@ -5,10 +5,11 @@
 release-note handling.
 
 Start with [developer setup](../docs/development.md#toolchain-and-validation) for the toolchain
-and pinned validation tools. Use `just --list` to list recipes.
+and pinned validation tools. Run `just` or `just --list` to list recipes by group.
 
 ## Common Commands
 
+- `just setup` (install pinned cargo-cooldown, cargo-deny, and cargo-audit, leaving Git hook activation manual)
 - `just commit-check` (check staged and unstaged whitespace and run fast Rust checks when staged files affect Rust)
 - `just test-fast` (core, application, and CLI unit tests)
 - `just test-app` (core, application, adapter, and CLI correctness tests; excludes installation and repository tooling)
@@ -17,7 +18,7 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just lint` (locked workspace Clippy and ShellCheck for hooks and shell scripts, including guest scripts)
 - `just check` (rewrite formatting, run non-E2E workspace tests, and lint the full workspace)
 - `just ci` (local formatting, lint, dependency-policy, audit, and application correctness test gate)
-- `just coverage` (requires 90% each for regions, functions, and lines). Run `just _install-coverage` first.
+- `just coverage` (requires 90% each for regions, functions, and lines). Install prerequisites with `just setup coverage`.
 - `just exercise-release` (release-only build and isolated binary exercise)
 - `just release-compat` (release-only static ELF, Debian 11, and Alpine 3.22 gate)
 - `just e2e-setup` (configure suite-owned Incus infrastructure; see [distro testing](../docs/e2e.md))
@@ -35,15 +36,15 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just update` (apply the cooldown, refresh third-party notices, run `just deny`, then run non-E2E tests)
 - `just deny` (check advisories, bans, licenses, sources, AWS-LC and release notices)
 - `just licenses-refresh` (regenerate [third-party notices for review](../docs/development.md#dependency-licenses))
-- `just udeps` (manual dependency-usage audit, enables unstable dependency tracking only for this command)
+- `just udeps` (use the installed cargo-udeps with unstable dependency tracking scoped to this command). Install the pin with `just setup udeps`.
 - `just release-notes-check` (required after repository changes and during release validation)
 - `just publish-release minor` (publish the next minor release with required Incus coverage)
 - `just publish-release patch --skip-e2e` (publish the next patch with the [non-E2E gates](#publication))
 - `just mutants`
 - `just mutants --shard 1/4`
 
-Use `just update` rather than raw `cargo update`; stable Cargo does not enforce
-the repository's publish-age policy by itself. Updates required to fix an actual
+Use `just update` for the lockfile floor, rollback on cooldown failure, and notice
+refresh in addition to Cargo's seven-day minimum. Updates required to fix an actual
 vulnerability take precedence over the seven-day rule. Document the vulnerability
 and the required versions, limit the bypass to those versions, and verify the fix.
 See the [dependency release-age guide](../docs/dependency-release-age.md) for the
@@ -195,7 +196,8 @@ Keywords increment the numeric version and drop any prerelease suffix. To advanc
 prerelease or publish its stable version, specify the full version explicitly.
 Append `--skip-e2e` to either form to skip E2E validation.
 
-The publisher requires the pinned deny and audit tools. Code coverage is advisory in both
+The publisher automatically installs the pinned deny and audit tools and attempts
+coverage setup. Code coverage is advisory in both
 release modes. If coverage tool installation fails, the publisher warns and skips measurement.
 If measurement fails or misses a 90% threshold, it warns and continues.
 Publication requires a Linux x86_64 host with ShellCheck and Python 3.11+ on `PATH`.

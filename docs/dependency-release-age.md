@@ -18,6 +18,19 @@ user override.
 
 ## Repository workflow
 
+The pinned Cargo toolchain applies [the repository configuration](../.cargo/config.toml)
+when selecting new registry versions. It rejects versions younger than seven days.
+Cargo skips the age check for already locked versions and registries without
+publication timestamps. Verify timestamps for all new versions, including transitive
+and optional dependencies, even when the lockfile came from another checkout.
+
+Registry tool installs normally ignore checkout configuration. The
+[tool installer](../scripts/install-tools.sh) passes it explicitly for the Just
+bootstrap, `just setup`, guarded updates, and publication. It uses `--locked`, so
+review each tool's packaged lockfile as well as the tool version. The same review
+applies to overrides through `CARGO_COOLDOWN_VERSION`, `CARGO_DENY_VERSION`,
+`CARGO_AUDIT_VERSION`, `CARGO_LLVM_COV_VERSION`, and `CARGO_UDEPS_VERSION`.
+
 Use the existing [development commands](../scripts/README.md):
 
 ```bash
@@ -28,24 +41,19 @@ This installs the pinned `cargo-cooldown` tool, updates dependencies using
 [cooldown.toml](../cooldown.toml), refreshes third-party notices, checks
 [dependency policy and notices](development.md#dependency-licenses) with `just deny`,
 then runs the non-E2E workspace tests. Run
-`just test --include-e2e` as well when an update affects the E2E system. The
-configuration sets a seven-day minimum registry publish age, denies incompatible
-publish ages, and uses the existing lockfile as the version floor. Inspect the
-manifest, lockfile and notice changes before accepting an update. Check registry
-timestamps for newly locked optional packages too. The updater can miss versions
-outside the active dependency graph.
+`just test --include-e2e` as well when an update affects the E2E system.
+Keep the seven-day settings aligned in both configurations. The guarded updater
+also uses the existing lockfile as a version floor and restores it if the
+cooldown cannot be satisfied. Inspect the manifest, lockfile, and notice changes
+before accepting an update. The updater can miss versions outside the active graph.
 
 [Dependabot configuration](../.github/dependabot.yml) applies a seven-day cooldown
 to version-update PRs. GitHub's [cooldown option](https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference#cooldown)
 does not cover security-update PRs. Check which versions the fix requires and
 apply the normal cooldown to unrelated changes in the same PR.
 
-Raw Cargo commands and tool installations do not inherit `cooldown.toml` policy.
-For additions, tool installations, and other dependency changes outside the
-guarded update recipe, verify the publication timestamps of every newly selected
-registry version, including transitive versions. Do not treat a passing
-`just ci` as proof of release age: its dependency checks cover advisories,
-licenses, sources, and bans, not registry publication timestamps.
+`just ci` checks advisories, licenses, sources, and bans. It cannot establish
+the age of the locked versions.
 
 ## Exceptions
 
@@ -63,6 +71,9 @@ crate = "affected-crate"
 version = "1.2.3"
 ```
 
+Cargo does not read this allowlist. For an authorized exception requiring native
+resolution, scope the override to the exact update command and verify every
+changed lockfile entry against the approved versions and timestamps.
 Retain the justification with the dependency change. Once registry timestamps
 confirm that the version has aged seven full days, remove the no-longer-needed
 allowlist entry; preserve the reason in the review record or commit history.

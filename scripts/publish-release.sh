@@ -307,7 +307,7 @@ if [[ ! -s release-notes/unreleased.md ]]; then
 fi
 
 echo "[release] installing pinned validation tools"
-just _install-deny _install-audit
+bash ./scripts/install-tools.sh release
 
 temporary_root="$(mktemp -d)"
 release_worktree="${temporary_root}/worktree"

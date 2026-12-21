@@ -25,7 +25,18 @@ impl Fixture {
         let root = TempDir::new().expect("fixture directory");
         let bin = root.path().join("bin");
         fs::create_dir(&bin).expect("fake tool directory");
-        for tool in ["cargo", "rustfmt", "shellcheck", "python3", "rustup"] {
+        for tool in [
+            "cargo",
+            "cargo-deny",
+            "cargo-audit",
+            "cargo-llvm-cov",
+            "cargo-udeps",
+            "rustfmt",
+            "shellcheck",
+            "python3",
+            "rustup",
+            "git",
+        ] {
             executable(
                 &bin.join(tool),
                 r#"#!/bin/bash
@@ -39,6 +50,9 @@ if [[ "$tool" == cargo && "${1:-}" == doc ]]; then
 fi
 if [[ "$tool" == cargo && "${1:-}" == test && -n "${KIDOBO_TEST_BINARY:-}" ]]; then
     printf 'exercise\t%s\n' "$KIDOBO_TEST_BINARY" >> "$VALIDATION_TRACE"
+fi
+if [[ -n "${RUSTC_BOOTSTRAP:-}" ]]; then
+    printf '%s %s %s\n' "$tool" "$1" "$RUSTC_BOOTSTRAP" >> "$VALIDATION_TRACE.bootstrap"
 fi
 if [[ "${VALIDATION_FAIL:-}" == "$tool" || "${VALIDATION_FAIL:-}" == "$tool:${1:-}" ]]; then
     exit 37
@@ -64,7 +78,11 @@ fi
             .env("VALIDATION_TRACE", self.root.path().join("trace"))
             .env("VALIDATION_RUSTDOC_FLAGS", self.root.path().join("rustdoc"))
             .env_remove("KIDOBO_TEST_BINARY")
+            .env_remove("RUSTC_BOOTSTRAP")
             .env_remove("VALIDATION_FAIL");
+        for tool in ["DENY", "AUDIT", "LLVM_COV", "UDEPS", "COOLDOWN"] {
+            command.env_remove(format!("CARGO_{tool}_VERSION"));
+        }
         command
     }
 

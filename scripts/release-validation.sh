@@ -43,7 +43,7 @@ just deny audit test-app
 
 echo "[release] running release-only validation"
 just release-notes-check
-if ! just _install-coverage; then
+if ! just setup coverage; then
     echo "[release] warning: code coverage skipped because tool installation failed" >&2
 elif ! "${coverage[@]}"; then
     echo "[release] warning: code coverage check failed; continuing release validation" >&2

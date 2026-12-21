@@ -27,20 +27,28 @@ that perform work directly.
 
 Install a C compiler for bundled AWS-LC and Python 3.11 or later for the
 [license checks](#dependency-licenses). Make `python3` and ShellCheck (tested with 0.9.0)
-available on `PATH`. From the checkout root, enable the Git hooks, install the
-pinned Cargo tools, and run the checks. Tool versions follow the [release-age policy](dependency-release-age.md).
+available on `PATH`. Review the [release-age policy](dependency-release-age.md)
+before installing tools. If you need Just, run `bash scripts/install-tools.sh just`
+from the checkout root to install the pinned version. Then run the local checks.
 
 ```bash
-git config --local core.hooksPath .githooks
-cargo install --locked just --version 1.55.1
-just _install-cooldown _install-deny _install-audit
-just check
+just setup
+just test
 just ci
 just release-notes-check
 ```
 
-For standalone coverage, run `just _install-coverage` to install the pinned Cargo
-tool and Rust's `llvm-tools-preview` component, then run `just coverage`.
+`just setup` installs cargo-cooldown, cargo-deny, and cargo-audit. Run
+`git config --local core.hooksPath .githooks` separately to activate the hooks.
+Run `just` to list commands by group.
+
+For coverage, run `just setup coverage` to install cargo-llvm-cov and Rust's
+`llvm-tools-preview` component, then run `just coverage`. For unused dependencies,
+`just udeps` uses the installed cargo-udeps. Run `just setup udeps` only if you want
+to install the repository pin, which can replace an existing version.
+Some versions of cargo-udeps embed an older Cargo library and warn about the
+`resolver.incompatible-publish-age` key. The audit uses the locked graph.
+Use `just update` for dependency resolution.
 
 Run the fixture suite as an unprivileged user. Firewall CLI fixtures use a temporary lock directory
 and disable privilege gains before invoking fake commands. The suite also uses injected runners,
