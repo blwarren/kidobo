@@ -32,7 +32,8 @@ wait_for_network() {
   case "$family" in
     apt)
       local ID=
-      # shellcheck disable=SC1091
+      # The release information comes from the guest at runtime.
+      # shellcheck source=/dev/null
       . /etc/os-release
       if [[ "$ID" == ubuntu ]]; then repo_host=archive.ubuntu.com; else repo_host=deb.debian.org; fi
       ;;
@@ -105,7 +106,7 @@ run_upgrade() {
 }
 
 upgrade_operating_system() {
-  local family=$1
+  local family=$1 completed_utc
   # Dependency installation refreshed this guest's package metadata immediately above.
   case "$family" in
     apt) export DEBIAN_FRONTEND=noninteractive; run_upgrade "$family" apt-get -y full-upgrade ;;
@@ -114,7 +115,8 @@ upgrade_operating_system() {
     *) fail "unsupported package family: $family" ;;
   esac
   record_packages "$family" "$PREPARED/packages.txt"
-  printf 'os_upgrade_completed_utc=%s\n' "$(date -u +%FT%TZ)" >> "$PREPARED/provision.txt"
+  completed_utc=$(date -u +%FT%TZ)
+  printf 'os_upgrade_completed_utc=%s\n' "$completed_utc" >> "$PREPARED/provision.txt"
 }
 
 prepare_agent_selinux() {
@@ -191,24 +193,30 @@ finish_selinux() {
   local requested actual
   requested=$(<"$PREPARED/selinux-requested")
   [[ "$requested" == enforcing ]] || return 0
-  [[ ! -e /.autorelabel ]] && ! systemctl is-active --quiet selinux-autorelabel.service || fail 'SELinux relabeling has not completed'
+  if [[ -e /.autorelabel ]] || systemctl is-active --quiet selinux-autorelabel.service; then
+    fail 'SELinux relabeling has not completed'
+  fi
   actual=$(getenforce)
   [[ "$actual" == Enforcing ]] || fail "SELinux did not enter enforcing mode: $actual"
   [[ -s "$PREPARED/enforcement.status" && "$(<"$PREPARED/enforcement.status")" == 0 ]] || fail 'detached SELinux enforcement did not complete successfully'
 }
 
 enable_selinux() {
-  [[ ! -e /.autorelabel ]] && ! systemctl is-active --quiet selinux-autorelabel.service || fail 'SELinux relabeling has not completed'
-  local actual
+  if [[ -e /.autorelabel ]] || systemctl is-active --quiet selinux-autorelabel.service; then
+    fail 'SELinux relabeling has not completed'
+  fi
+  local actual agent_type
   actual=$(getenforce)
   [[ "$actual" == Permissive || "$actual" == Enforcing ]] || fail "SELinux policy did not load after relabeling: $actual"
   # This runs in a systemd job, not in the agent session being restarted.
   systemctl restart incus-agent.service
   systemctl is-active --quiet incus-agent.service || fail 'Incus agent failed to restart before enforcing SELinux'
   ls -lZ /run/incus_agent/incus-agent
-  [[ "$(stat -c %C /run/incus_agent/incus-agent | cut -d: -f3)" == bin_t ]] || fail 'Incus agent executable did not receive the bin_t label'
+  agent_type=$(stat -c %C /run/incus_agent/incus-agent | cut -d: -f3) || fail 'could not read the Incus agent executable SELinux label'
+  [[ "$agent_type" == bin_t ]] || fail 'Incus agent executable did not receive the bin_t label'
   if [[ "$actual" == Permissive ]]; then setenforce 1; fi
-  [[ "$(getenforce)" == Enforcing ]] || fail 'SELinux did not enter enforcing mode'
+  actual=$(getenforce) || fail 'could not read SELinux status after enabling enforcement'
+  [[ "$actual" == Enforcing ]] || fail 'SELinux did not enter enforcing mode'
   sed -i -E 's/^SELINUX=.*/SELINUX=enforcing/' /etc/selinux/config
   grubby --update-kernel ALL --remove-args 'enforcing=0 selinux=0'
   grubby --update-kernel ALL --args 'selinux=1'
@@ -284,10 +292,12 @@ provision_main() {
   case "$mode" in
     --check-bootstrap)
       [[ $# == 1 ]] || fail '--check-bootstrap accepts no additional arguments'
+      local bootstrap_selinux
       e2e_check_start 'vendor image agent bootstrap' 'cloud-init-installed agent completed successfully under enforcing SELinux'
       [[ -s /var/log/kidobo-image-bootstrap.status && "$(</var/log/kidobo-image-bootstrap.status)" == 0 ]] || fail 'vendor image bootstrap did not complete successfully'
       systemctl is-active --quiet incus-agent.service || fail 'bootstrapped Incus agent is not active'
-      [[ "$(getenforce)" == Enforcing ]] || fail 'vendor image bootstrap lost enforcing SELinux'
+      bootstrap_selinux=$(getenforce) || fail 'could not read SELinux status after vendor image bootstrap'
+      [[ "$bootstrap_selinux" == Enforcing ]] || fail 'vendor image bootstrap lost enforcing SELinux'
       e2e_check_pass 'durable bootstrap success, active Incus agent and enforcing SELinux verified'
       ;;
     --boot-status)
@@ -315,7 +325,9 @@ provision_main() {
     --enforcement-status)
       [[ $# == 1 ]] || fail '--enforcement-status accepts no additional arguments'
       if [[ -s "$PREPARED/enforcement.status" ]]; then
-        printf '%s %s\n' "$(<"$PREPARED/enforcement.status")" "$(getenforce)"
+        local enforcement_mode
+        enforcement_mode=$(getenforce)
+        printf '%s %s\n' "$(<"$PREPARED/enforcement.status")" "$enforcement_mode"
       else
         local active result exit_status
         active=$(systemctl show kidobo-e2e-enforce.service --property=ActiveState --value)
@@ -333,12 +345,14 @@ provision_main() {
       ;;
     --check-kernel)
       [[ $# == 1 ]] || fail '--check-kernel accepts no additional arguments'
+      local running_kernel actual_selinux
       e2e_check_start 'running kernel capabilities and firewall backends' 'running kernel supports the selected firewall backend for IPv4 and IPv6'
       verify_running_kernel
       family=$(sed -n 's/^family=//p' "$PREPARED/provision.txt")
       wait_for_network "$family"
-      printf 'post_upgrade_kernel=%s\n' "$(uname -r)" >> "$PREPARED/provision.txt"
-      e2e_check_pass "running kernel=$(uname -r), selected firewall backend verified for IPv4 and IPv6, network ready"
+      running_kernel=$(uname -r)
+      printf 'post_upgrade_kernel=%s\n' "$running_kernel" >> "$PREPARED/provision.txt"
+      e2e_check_pass "running kernel=$running_kernel, selected firewall backend verified for IPv4 and IPv6, network ready"
       e2e_check_start 'prepared SELinux enforcement' 'requested security mode verified after relabeling; persistent enforcement configured where required'
       finish_selinux
       rm -f /etc/systemd/system/selinux-autorelabel.service.d/kidobo-e2e.conf
@@ -346,7 +360,8 @@ provision_main() {
       install -d -m 0755 "$BASE/state"
       cp "$PREPARED/provision.txt" "$BASE/state/provision.txt"
       cp "$PREPARED/packages.txt" "$BASE/state/packages.txt"
-      e2e_check_pass "requested=$(<"$PREPARED/selinux-requested"); actual=$(getenforce 2>/dev/null || printf unavailable)"
+      actual_selinux=$(getenforce 2>/dev/null) || actual_selinux=unavailable
+      e2e_check_pass "requested=$(<"$PREPARED/selinux-requested"); actual=$actual_selinux"
       ;;
     --validate)
       [[ $# == 1 ]] || fail '--validate accepts no additional arguments'
@@ -376,12 +391,21 @@ provision_main() {
       e2e_check_pass 'guest IPv4 route and distro repository DNS ready'
       e2e_check_start 'guest dependency provisioning' 'packaged prerequisites installed; inventory and guest identity retained'
       install_dependencies "$family" "$selinux" "$@"
+      local release kernel architecture provisioned_utc
+      release=$(
+        # The release information comes from the guest at runtime.
+        # shellcheck source=/dev/null
+        . /etc/os-release && printf '%s' "${PRETTY_NAME:-unknown}"
+      )
+      kernel=$(uname -r)
+      architecture=$(uname -m)
+      provisioned_utc=$(date -u +%FT%TZ)
       {
         printf 'family=%s\n' "$family"
-        printf 'release=%s\n' "$(. /etc/os-release; printf '%s' "${PRETTY_NAME:-unknown}")"
-        printf 'kernel=%s\n' "$(uname -r)"
-        printf 'architecture=%s\n' "$(uname -m)"
-        printf 'provisioned_utc=%s\n' "$(date -u +%FT%TZ)"
+        printf 'release=%s\n' "$release"
+        printf 'kernel=%s\n' "$kernel"
+        printf 'architecture=%s\n' "$architecture"
+        printf 'provisioned_utc=%s\n' "$provisioned_utc"
       } > "$PREPARED/provision.txt"
       record_packages "$family" "$PREPARED/packages.txt"
       e2e_check_pass "required commands available; $family package inventory recorded"

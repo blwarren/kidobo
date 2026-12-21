@@ -19,6 +19,12 @@ so the runtime matches the reviewed notices.
 new scripts or documentation. See the [command reference](../scripts/README.md) for prerequisites,
 available recipes, and release recovery.
 
+Keep each workflow at two recipe levels or fewer, including calls from scripts.
+Use Just dependencies for fixed sequences such as `ci`. Keep conditional work in
+one place. The commit hook delegates to `commit-check`, which starts the fast checks
+only when needed. The publisher and candidate launcher may call individual recipes
+that perform work directly.
+
 Install a C compiler for bundled AWS-LC and Python 3.11 or later for the
 [license checks](#dependency-licenses). Make `python3` and ShellCheck (tested with 0.9.0)
 available on `PATH`. From the checkout root, enable the Git hooks, install the
@@ -55,7 +61,8 @@ Select checks according to the change:
 formatting, lints, dependency policy, advisories, and application correctness through `just test-app`;
 it satisfies the Rust gate without requiring a separate `just check` run. Application tests cover
 the core, application, adapter, and CLI libraries plus the explicitly listed CLI integration targets
-in `test-app`. Add new application integration targets to that recipe. CI excludes tests of the
+in `test-app`. Add new application integration targets to that recipe. Classify new tooling
+targets in the [target inventory test](../tests/e2e_release_validation.rs). CI excludes tests of the
 installer/uninstaller, release and performance scripts, architecture/package rules, Git hooks,
 and E2E infrastructure. For installer or repository-tooling changes, also run `just test`, which
 includes documentation tests and all non-E2E local fixtures. For E2E-system changes, run
@@ -103,9 +110,10 @@ Use bounded readers for files and HTTP responses. [clippy.toml](../clippy.toml) 
 `std::fs::read`, `std::fs::read_to_string`, `std::io::read_to_string`, and whole-response
 `bytes()` and `text()` calls on both Reqwest response types.
 
-The same recipe runs ShellCheck on the installer and release scripts, including the changelog
-tools. It enables `check-extra-masked-returns` to catch commands whose output is used after
-their exit status has been lost. Both publication modes run this shell check.
+The same recipe runs ShellCheck on the Git hooks and the development, performance, installation,
+release, and E2E scripts. It follows sourced helpers and enables `check-extra-masked-returns`
+to catch commands whose output is used after their exit status has been lost.
+Publication with `--skip-e2e` omits the E2E launchers and guest scripts.
 
 Library roots retain `missing_docs` and conditional production restrictions in
 `cfg_attr(not(test), deny(...))`. Tests and benchmarks may use assertions, `expect`, and diagnostic

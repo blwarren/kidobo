@@ -87,6 +87,8 @@ run_probe() {
   local lookup_output_path="${tmp_root}/lookup-${format}.out"
   local time_output_path="${tmp_root}/time-${format}.out"
 
+  # The timed shell expands these arguments after applying resource limits.
+  # shellcheck disable=SC2016
   /usr/bin/time -f "${format}_elapsed_s=%e
 ${format}_max_rss_kib=%M" \
     bash -lc '
@@ -102,9 +104,9 @@ ${format}_max_rss_kib=%M" \
     ' -- "${binary}" "${targets_path}" "${cpu_core}" "${mem_limit_kib}" "${format}" \
     > "${lookup_output_path}" 2> "${time_output_path}"
 
-  printf '%s_output_lines=%s\n' \
-    "${format}" \
-    "$(wc -l < "${lookup_output_path}" | tr -d ' ')"
+  local lines
+  lines=$(wc -l < "$lookup_output_path")
+  printf '%s_output_lines=%s\n' "$format" "${lines// /}"
   cat "${time_output_path}"
 }
 

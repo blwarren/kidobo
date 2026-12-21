@@ -355,29 +355,9 @@ echo "[release] regenerating release notes and changelog"
 git add Cargo.toml Cargo.lock README.md CHANGELOG.md release-notes
 validated_tree="$(git write-tree)"
 
-echo "[release] running local CI on the prepared candidate"
-if [[ "${skip_e2e}" == true ]]; then
-    just _release-ci-without-e2e
-else
-    just ci
-fi
-echo "[release] running release-only validation"
-just release-notes-check
-if [[ "${skip_e2e}" == true ]]; then
-    coverage_recipe=_release-coverage-without-e2e
-    rustdoc_recipe=_release-rustdoc-without-e2e
-else
-    coverage_recipe=coverage
-    rustdoc_recipe=rustdoc
-fi
-if ! just _install-coverage; then
-    echo "[release] warning: code coverage skipped because tool installation failed" >&2
-elif ! just "${coverage_recipe}"; then
-    echo "[release] warning: code coverage check failed; continuing release validation" >&2
-fi
-just "${rustdoc_recipe}"
-just exercise-release
-just release-compat
+validation_args=()
+if [[ "$skip_e2e" == true ]]; then validation_args+=(--skip-e2e); fi
+./scripts/release-validation.sh "${validation_args[@]}"
 git diff --check --cached
 current_tree="$(git write-tree)"
 untracked_files="$(git ls-files --others --exclude-standard)"

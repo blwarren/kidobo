@@ -4,7 +4,10 @@ fixture_curl() {
 
 serve_dir() {
   local directory=$1 port=$2 label=$3 deadline=$((SECONDS + 5))
-  if [[ -s "$directory/SHA256SUMS" ]] && cmp -s "$directory/SHA256SUMS" <(fixture_curl -fsS "http://127.0.0.1:$port/SHA256SUMS" 2>/dev/null); then return 0; fi
+  if [[ -s "$directory/SHA256SUMS" ]] &&
+     fixture_curl -fsS "http://127.0.0.1:$port/SHA256SUMS" 2>/dev/null | cmp -s "$directory/SHA256SUMS" -; then
+    return 0
+  fi
   python3 -m http.server --bind 127.0.0.1 --directory "$directory" "$port" >"$STATE/http-$label.log" 2>&1 9>&- &
   printf '%s\n' "$!" > "$STATE/http-$label.pid"
   while (( SECONDS < deadline )); do
@@ -21,7 +24,7 @@ start_source_fixture() {
 198.51.100.44
 2001:db8::44
 EOF
-  if cmp -s "$ROOT/fixtures/feed.txt" <(fixture_curl -fsS "http://127.0.0.1:$SOURCE_PORT/feed.txt" 2>/dev/null); then return 0; fi
+  if fixture_curl -fsS "http://127.0.0.1:$SOURCE_PORT/feed.txt" 2>/dev/null | cmp -s "$ROOT/fixtures/feed.txt" -; then return 0; fi
   stop_fixture "$STATE/http-source.pid" "$ROOT/traffic.py source $ROOT/fixtures/feed.txt $SOURCE_PORT"
   python3 "$ROOT/traffic.py" source "$ROOT/fixtures/feed.txt" "$SOURCE_PORT" >"$STATE/http-source.log" 2>&1 9>&- &
   printf '%s\n' "$!" > "$STATE/http-source.pid"

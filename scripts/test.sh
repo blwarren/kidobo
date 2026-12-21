@@ -12,13 +12,7 @@ if [[ $# == 1 ]]; then
 fi
 
 # Select targets before compilation so root E2E fixtures are excluded too.
-tests=()
-shopt -s nullglob
-for file in tests/*.rs; do
-    name=${file##*/}
-    [[ "$name" != e2e_* ]] || continue
-    tests+=(--test "${name%.rs}")
-done
-cargo test --workspace --exclude kidobo-e2e --locked --quiet --lib --bins "${tests[@]}"
+source scripts/test-targets.sh
+cargo test --workspace --exclude kidobo-e2e --locked --quiet --lib --bins "${test_targets[@]}"
 # Cargo does not allow --doc alongside other target selectors.
 cargo test --workspace --exclude kidobo-e2e --locked --quiet --doc

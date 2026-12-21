@@ -33,4 +33,5 @@ UNIT
 systemctl daemon-reload
 systemctl start incus-agent.service
 systemctl is-active --quiet incus-agent.service
-[[ "$(getenforce)" == Enforcing ]]
+selinux_mode=$(getenforce)
+[[ "$selinux_mode" == Enforcing ]]

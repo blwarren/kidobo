@@ -27,13 +27,15 @@ fn e2e_fixture() -> ReleaseFixture {
         &fixture.fake_bin.join("just"),
         r#"#!/usr/bin/env bash
 set -euo pipefail
-"${0%/*}/just-base" "$@"
 if [[ "$1" == "e2e-artifact" ]]; then
+  printf 'just %s\n' "$*" >> "$KIDOBO_TEST_EVENT_LOG"
   [[ "${KIDOBO_E2E_RESULTS_DIR}" == "${KIDOBO_TEST_REPO_ROOT}/target/e2e" ]] || exit 46
   mkdir -p "${KIDOBO_E2E_RESULTS_DIR}"
   cp "$2" "${KIDOBO_E2E_RESULTS_DIR}/frozen-candidate.tar.gz"
   if [[ "${KIDOBO_TEST_FAIL_E2E:-0}" == "1" ]]; then exit 45; fi
   if [[ "${KIDOBO_TEST_MUTATE_ARCHIVE:-0}" == "1" ]]; then printf corrupt >> "$2"; fi
+else
+  exec "${0%/*}/just-base" "$@"
 fi
 "#,
     );
@@ -105,12 +107,17 @@ fn publisher_reruns_all_gates_after_a_failed_matrix() {
     assert!(stdout.contains("PASSED (required targets; advisory coverage separate)"));
     let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
     for gate in [
-        "ci",
+        "format-check",
+        "lint",
+        "deny",
+        "audit",
+        "test-app",
+        "build-release",
         "coverage",
         "release-notes-check",
         "rustdoc",
-        "exercise-release",
-        "release-compat",
+        "_exercise-built",
+        "_compat-built",
     ] {
         assert_eq!(
             events.matches(&format!("just {gate}\n")).count(),
@@ -132,7 +139,7 @@ fn publisher_reruns_all_gates_after_a_failed_matrix() {
             .exists()
     );
     let compatibility = events
-        .rfind("just release-compat\n")
+        .rfind("just _compat-built\n")
         .expect("compatibility gate");
     let matrix = events
         .rfind("just e2e-artifact ")
@@ -229,18 +236,23 @@ command() {
     let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
     assert!(!events.contains("just e2e-artifact "));
     assert!(!events.contains("unexpected E2E tool:"));
-    for gate in ["ci", "coverage", "rustdoc"] {
+    for gate in ["ci", "format-check", "lint", "coverage", "rustdoc"] {
         assert!(!events.contains(&format!("just {gate}\n")));
     }
     for gate in [
-        "_release-ci-without-e2e",
-        "release-notes-check",
-        "_release-coverage-without-e2e",
-        "_release-rustdoc-without-e2e",
-        "exercise-release",
-        "release-compat",
+        "rustfmt format",
+        "cargo clippy",
+        "just deny",
+        "just audit",
+        "just test-app",
+        "just release-notes-check",
+        "cargo llvm-cov",
+        "cargo doc",
+        "just build-release",
+        "just _exercise-built",
+        "just _compat-built",
     ] {
-        assert!(events.contains(&format!("just {gate}\n")), "missing {gate}");
+        assert!(events.lines().any(|event| event == gate), "missing {gate}");
     }
     assert!(events.contains("gh release download "));
     assert!(fixture.gh_release_dir.join("published").exists());
@@ -250,7 +262,8 @@ command() {
 fn publisher_warns_and_continues_when_code_coverage_fails() {
     for (skip_e2e, failure) in [
         (false, "coverage"),
-        (true, "_release-coverage-without-e2e"),
+        (false, "_install-coverage"),
+        (true, "llvm-cov"),
         (true, "_install-coverage"),
     ] {
         let fixture = e2e_fixture();
@@ -265,9 +278,10 @@ fn publisher_warns_and_continues_when_code_coverage_fails() {
         assert!(fixture.gh_release_dir.join("published").exists());
         let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
         if failure == "_install-coverage" {
-            assert!(!events.contains("just _release-coverage-without-e2e\n"));
+            assert!(!events.contains("cargo llvm-cov\n"));
+            assert!(!events.contains("just coverage\n"));
         } else {
-            assert!(events.contains(&format!("just {failure}\n")));
+            assert!(events.contains(&format!(" {failure}\n")));
         }
     }
 }
@@ -275,12 +289,12 @@ fn publisher_warns_and_continues_when_code_coverage_fails() {
 #[test]
 fn skipping_e2e_still_blocks_publication_on_other_gate_failures() {
     for gate in [
-        "_release-ci-without-e2e",
+        "clippy",
         "_install-deny",
-        "_release-rustdoc-without-e2e",
+        "doc",
         "release-notes-check",
-        "exercise-release",
-        "release-compat",
+        "_exercise-built",
+        "_compat-built",
     ] {
         let fixture = e2e_fixture();
         let output = fixture
@@ -355,10 +369,9 @@ fn run_candidate_recipe(
     iptables_status: u8,
     nftables_status: u8,
 ) -> std::process::Output {
-    Command::new("just")
-        .arg("--justfile")
-        .arg(fixture.repo.join("Justfile"))
-        .arg("_e2e")
+    Command::new("bash")
+        .current_dir(&fixture.repo)
+        .arg("scripts/e2e-candidate.sh")
         .args(options)
         .env("PATH", path_with_prefix(&fixture.fake_bin))
         .env("CARGO_TARGET_DIR", fixture.repo.join("custom build target"))

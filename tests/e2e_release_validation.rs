@@ -2,16 +2,25 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
+
+#[path = "support/validation_fixture.rs"]
+mod validation_fixture;
 
 use serde_json::Value;
-use tempfile::TempDir;
+use validation_fixture::{Fixture, assert_dependency_checks, executable, invocation, repository};
 
 const APPLICATION_PACKAGES: [&str; 4] = ["kidobo", "kidobo-adapters", "kidobo-app", "kidobo-core"];
-const RELEASE_SHELL_SCRIPTS: [&str; 8] = [
+const RELEASE_SHELL_SCRIPTS: &[&str] = &[
+    ".githooks/pre-commit",
+    ".githooks/pre-push",
+    "scripts/lint-shell.sh",
+    "scripts/test.sh",
+    "scripts/test-targets.sh",
+    "scripts/perf/run-benchmarks.sh",
+    "scripts/perf/check-regressions.sh",
+    "scripts/perf/measure-lookup-rss.sh",
     "scripts/install.sh",
     "scripts/publish-release.sh",
     "scripts/package-release.sh",
@@ -21,107 +30,6 @@ const RELEASE_SHELL_SCRIPTS: [&str; 8] = [
     "scripts/check-static-elf.sh",
     "scripts/changelog/generate.sh",
 ];
-
-fn repository() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn executable(path: &Path, source: &str) {
-    fs::write(path, source).expect("write fake tool");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-        .expect("make fake tool executable");
-}
-
-struct Fixture {
-    root: TempDir,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let root = TempDir::new().expect("fixture directory");
-        let bin = root.path().join("bin");
-        fs::create_dir(&bin).expect("fake tool directory");
-        for tool in ["cargo", "rustfmt", "shellcheck", "python3"] {
-            executable(
-                &bin.join(tool),
-                r#"#!/bin/bash
-set -eu
-tool=${0##*/}
-printf '%s' "$tool" >> "$VALIDATION_TRACE"
-printf '\t%s' "$@" >> "$VALIDATION_TRACE"
-printf '\n' >> "$VALIDATION_TRACE"
-if [[ "$tool" == cargo && "${1:-}" == doc ]]; then
-    printf '%s\n' "${RUSTDOCFLAGS:-}" > "$VALIDATION_RUSTDOC_FLAGS"
-fi
-if [[ "${VALIDATION_FAIL:-}" == "$tool" || "${VALIDATION_FAIL:-}" == "$tool:${1:-}" ]]; then
-    exit 37
-fi
-"#,
-            );
-        }
-        for tool in [
-            "incus",
-            "tmux",
-            "curl",
-            "gpg",
-            "qemu-img",
-            "genisoimage",
-            "mkisofs",
-        ] {
-            executable(
-                &bin.join(tool),
-                "#!/bin/bash\nprintf 'FORBIDDEN:%s\\n' \"${0##*/}\" >> \"$VALIDATION_TRACE\"\nexit 98\n",
-            );
-        }
-        Self { root }
-    }
-
-    fn command(&self, program: &str) -> Command {
-        let mut command = Command::new(program);
-        command
-            .current_dir(repository())
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    self.root.path().join("bin").display(),
-                    std::env::var("PATH").expect("PATH")
-                ),
-            )
-            .env("VALIDATION_TRACE", self.root.path().join("trace"))
-            .env("VALIDATION_RUSTDOC_FLAGS", self.root.path().join("rustdoc"))
-            .env_remove("VALIDATION_FAIL");
-        command
-    }
-
-    fn recipe(&self, name: &str) -> Output {
-        self.command("just")
-            .arg(name)
-            .output()
-            .expect("run actual Just recipe with fake tools")
-    }
-
-    fn text(&self, name: &str) -> String {
-        let path = self.root.path().join(name);
-        if !path.exists() {
-            return String::new();
-        }
-        let file = fs::File::open(path).expect("open fixture log");
-        assert!(file.metadata().unwrap().len() <= 128 * 1024);
-        let mut text = String::new();
-        file.take(128 * 1024)
-            .read_to_string(&mut text)
-            .expect("read bounded fixture log");
-        text
-    }
-
-    fn commands(&self) -> Vec<Vec<String>> {
-        self.text("trace")
-            .lines()
-            .map(|line| line.split('\t').map(str::to_owned).collect())
-            .collect()
-    }
-}
 
 fn selection(arguments: &[String], flags: &[&str]) -> BTreeSet<String> {
     arguments
@@ -135,24 +43,155 @@ fn has(arguments: &[String], value: &str) -> bool {
     arguments.iter().any(|argument| argument == value)
 }
 
-fn invocation<'a>(commands: &'a [Vec<String>], tool: &str, action: &str) -> &'a [String] {
-    commands
-        .iter()
-        .find(|arguments| arguments[0] == tool && arguments.get(1).is_some_and(|arg| arg == action))
-        .expect("expected validation command")
-}
-
-fn assert_release_shellcheck(commands: &[Vec<String>]) {
+fn assert_shellcheck(commands: &[Vec<String>], include_e2e: bool) {
     let shellcheck = invocation(commands, "shellcheck", "--norc");
-    assert_eq!(shellcheck.len(), RELEASE_SHELL_SCRIPTS.len() + 3);
-    assert_eq!(shellcheck[2], "--enable=check-extra-masked-returns");
+    for flag in [
+        "--enable=check-extra-masked-returns",
+        "-x",
+        "-a",
+        "--source-path=SCRIPTDIR",
+    ] {
+        assert!(has(shellcheck, flag));
+    }
+    let mut expected: BTreeSet<_> = RELEASE_SHELL_SCRIPTS.iter().copied().collect();
+    if include_e2e {
+        expected.extend([
+            "scripts/e2e-candidate.sh",
+            "scripts/e2e-tmux.sh",
+            "scripts/e2e/lifecycle.sh",
+            "scripts/e2e/provision.sh",
+            "scripts/e2e/bootstrap.sh",
+        ]);
+    }
     assert_eq!(
-        shellcheck[3..]
+        shellcheck
             .iter()
             .map(String::as_str)
+            .filter(|arg| arg.starts_with("scripts/") || arg.starts_with(".githooks/"))
             .collect::<BTreeSet<_>>(),
-        RELEASE_SHELL_SCRIPTS.into()
+        expected
     );
+}
+
+// Exercise the actual validator and Justfile without generating documents in the checkout.
+fn prepare_candidate(fixture: &Fixture) {
+    let root = fixture.root.path();
+    let bin = root.join("bin");
+    for tool in [
+        "incus",
+        "tmux",
+        "curl",
+        "gpg",
+        "qemu-img",
+        "genisoimage",
+        "mkisofs",
+    ] {
+        executable(
+            &bin.join(tool),
+            "#!/bin/bash\nprintf 'FORBIDDEN:%s\\n' \"${0##*/}\" >> \"$VALIDATION_TRACE\"\nexit 98\n",
+        );
+    }
+    fs::create_dir_all(root.join("scripts/changelog")).unwrap();
+    for file in [
+        "Justfile",
+        "scripts/release-validation.sh",
+        "scripts/lint-shell.sh",
+        "scripts/test-targets.sh",
+    ] {
+        fs::copy(repository().join(file), root.join(file)).unwrap();
+    }
+    fs::create_dir(root.join("scripts/perf")).unwrap();
+    for directory in ["tests", "benches", "examples"] {
+        std::os::unix::fs::symlink(repository().join(directory), root.join(directory)).unwrap();
+    }
+    for file in RELEASE_SHELL_SCRIPTS {
+        if file.starts_with("scripts/") && !root.join(file).exists() {
+            executable(&root.join(file), "#!/bin/bash\nexit 0\n");
+        }
+    }
+    executable(&bin.join("git"), "#!/bin/bash\n[[ $1 == diff ]]\n");
+    executable(
+        &root.join("scripts/check-release-compat.sh"),
+        "#!/bin/bash\nprintf 'compat\\t%s\\n' \"$1\" >> \"$VALIDATION_TRACE\"\n",
+    );
+}
+
+fn scoped_validation(fixture: &Fixture) -> Command {
+    prepare_candidate(fixture);
+    let mut command = fixture.command("bash");
+    command
+        .current_dir(fixture.root.path())
+        .arg("scripts/release-validation.sh");
+    command
+}
+
+#[test]
+fn standalone_and_publication_checks_share_one_build_in_the_selected_target_directory() {
+    for (args, exercise, compat) in [
+        (vec!["just", "exercise-release"], true, false),
+        (vec!["just", "release-compat"], false, true),
+        (vec!["bash", "scripts/release-validation.sh"], true, true),
+        (
+            vec!["bash", "scripts/release-validation.sh", "--skip-e2e"],
+            true,
+            true,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        prepare_candidate(&fixture);
+        let output = fixture
+            .command(args[0])
+            .args(&args[1..])
+            .current_dir(fixture.root.path())
+            .env("CARGO_TARGET_DIR", "custom target")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let commands = fixture.commands();
+        let binary = "custom target/x86_64-unknown-linux-musl/release/kidobo";
+        let mut expected = vec!["build"];
+        if exercise {
+            expected.push("exercise");
+        }
+        if compat {
+            expected.push("compat");
+        }
+        let actual = commands
+            .iter()
+            .filter_map(|cmd| match cmd[0].as_str() {
+                "cargo" if cmd[1] == "build" => Some("build"),
+                gate @ ("exercise" | "compat") => {
+                    assert_eq!(cmd[1], binary);
+                    Some(gate)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn launcher_recipes_preserve_arguments_and_default_published_tag() {
+    let literal = "foo bar ' \" $(false) *";
+    for (args, expected) in [
+        (
+            vec!["e2e-published"],
+            vec!["run", "--published", "--tag", "latest"],
+        ),
+        (
+            vec!["e2e-published", literal, "--distro", literal],
+            vec!["run", "--published", "--tag", literal, "--distro", literal],
+        ),
+        (vec!["e2e-clean", literal], vec!["clean", literal]),
+    ] {
+        let fixture = Fixture::new();
+        let output = fixture.command("just").args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let commands = fixture.commands();
+        let arguments = invocation(&commands, "cargo", "run");
+        assert_eq!(arguments[6..], expected);
+    }
 }
 
 struct Inventory {
@@ -242,21 +281,21 @@ fn inventory() -> Inventory {
 fn scoped_recipes_select_every_application_target_without_e2e() {
     let inventory = inventory();
     let fixture = Fixture::new();
-    for recipe in [
-        "_release-ci-without-e2e",
-        "_release-coverage-without-e2e",
-        "_release-rustdoc-without-e2e",
-    ] {
-        let output = fixture.recipe(recipe);
-        assert!(output.status.success(), "{recipe}: {output:?}");
-    }
+    let output = scoped_validation(&fixture)
+        .arg("--skip-e2e")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
     let commands = fixture.commands();
     assert_eq!(
-        commands.len(),
-        9,
-        "unexpected tools or validation actions: {commands:?}"
+        commands
+            .iter()
+            .filter(|args| args[0] == "cargo" && args[1] == "build")
+            .count(),
+        1
     );
     for command in &commands {
+        assert!(!command[0].starts_with("FORBIDDEN:"));
         assert!(
             !command
                 .iter()
@@ -283,6 +322,7 @@ fn scoped_recipes_select_every_application_target_without_e2e() {
     );
     for action in ["clippy", "llvm-cov", "doc"] {
         let arguments = invocation(&commands, "cargo", action);
+        assert!(has(arguments, "--locked"));
         assert_eq!(
             selection(arguments, &["-p", "--package"]),
             APPLICATION_PACKAGES.map(str::to_owned).into()
@@ -297,7 +337,6 @@ fn scoped_recipes_select_every_application_target_without_e2e() {
         }
     }
     let lint = invocation(&commands, "cargo", "clippy");
-    assert!(has(lint, "--locked"));
     assert_eq!(selection(lint, &["--bench"]), inventory.benches);
     assert_eq!(selection(lint, &["--example"]), inventory.examples);
     assert!(lint.ends_with(&["--".into(), "-D".into(), "warnings".into()]));
@@ -314,30 +353,9 @@ fn scoped_recipes_select_every_application_target_without_e2e() {
     }
     assert!(has(invocation(&commands, "cargo", "doc"), "--no-deps"));
     assert_eq!(fixture.text("rustdoc"), "-D warnings\n");
-    assert_release_shellcheck(&commands);
+    assert_shellcheck(&commands, false);
     assert_dependency_checks(&commands);
     assert_application_correctness(&commands);
-}
-
-fn assert_dependency_checks(commands: &[Vec<String>]) {
-    assert_eq!(
-        invocation(commands, "cargo", "deny"),
-        [
-            "cargo",
-            "deny",
-            "--locked",
-            "--workspace",
-            "check",
-            "advisories",
-            "bans",
-            "licenses",
-            "sources"
-        ]
-    );
-    assert_eq!(
-        invocation(commands, "python3", "scripts/licenses.py"),
-        ["python3", "scripts/licenses.py"]
-    );
 }
 
 fn assert_application_correctness(commands: &[Vec<String>]) {
@@ -349,41 +367,80 @@ fn assert_application_correctness(commands: &[Vec<String>]) {
         selection(tests, &["--exclude"]),
         BTreeSet::from(["kidobo-e2e".into()])
     );
-    assert_eq!(
-        selection(tests, &["--test"]),
-        [
-            "cli_runtime",
-            "configuration_cli",
-            "doctor_command",
-            "error_contracts",
-            "inspection_cli",
-            "mutation_cli",
-            "preview_cli",
-            "setup_cli",
-            "terminal_cli"
-        ]
-        .map(str::to_owned)
-        .into()
-    );
+    let mut expected = inventory().tests;
+    for tooling in [
+        "architecture",
+        "install_script",
+        "perf_scripts",
+        "release_script",
+        "tooling",
+    ] {
+        assert!(expected.remove(tooling));
+    }
+    assert_eq!(selection(tests, &["--test"]), expected);
+}
+
+#[test]
+fn default_tests_include_all_non_e2e_integration_targets_and_doctests() {
+    let fixture = Fixture::new();
+    let output = fixture.recipe("test");
+    assert!(output.status.success(), "{output:?}");
+    let commands = fixture.commands();
+    assert_eq!(commands.len(), 2);
+    for args in &commands {
+        assert_eq!(args[..2], ["cargo", "test"]);
+        assert!(has(args, "--workspace") && has(args, "--locked"));
+        assert_eq!(
+            selection(args, &["--exclude"]),
+            BTreeSet::from(["kidobo-e2e".into()])
+        );
+    }
+    assert!(has(&commands[0], "--lib") && has(&commands[0], "--bins"));
+    assert_eq!(selection(&commands[0], &["--test"]), inventory().tests);
+    assert!(has(&commands[1], "--doc"));
+}
+
+#[test]
+fn ci_and_publication_check_the_same_application_targets() {
+    for publish in [false, true] {
+        let fixture = Fixture::new();
+        let output = if publish {
+            scoped_validation(&fixture).output().unwrap()
+        } else {
+            fixture.recipe("ci")
+        };
+        assert!(output.status.success(), "{output:?}");
+        let commands = fixture.commands();
+        assert_dependency_checks(&commands);
+        assert_application_correctness(&commands);
+        assert!(has(invocation(&commands, "cargo", "fmt"), "--check"));
+        assert!(has(invocation(&commands, "cargo", "clippy"), "--workspace"));
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|args| args[0] == "cargo" && args[1] == "build")
+                .count(),
+            usize::from(publish)
+        );
+    }
 }
 
 #[test]
 fn scoped_checks_propagate_each_gate_failure_without_later_work() {
-    for (action, failure) in [
-        ("ci", "rustfmt"),
-        ("ci", "cargo:clippy"),
-        ("ci", "shellcheck"),
-        ("ci", "cargo:deny"),
-        ("ci", "python3"),
-        ("ci", "cargo:audit"),
-        ("ci", "cargo:test"),
-        ("coverage", "cargo:llvm-cov"),
-        ("rustdoc", "cargo:doc"),
+    for failure in [
+        "rustfmt",
+        "cargo:clippy",
+        "shellcheck",
+        "cargo:deny",
+        "python3",
+        "cargo:audit",
+        "cargo:test",
+        "cargo:doc",
+        "cargo:build",
     ] {
         let fixture = Fixture::new();
-        let output = fixture
-            .command("just")
-            .arg(format!("_release-{action}-without-e2e"))
+        let output = scoped_validation(&fixture)
+            .arg("--skip-e2e")
             .env("VALIDATION_FAIL", failure)
             .output()
             .expect("run failing validation boundary");
@@ -397,52 +454,6 @@ fn scoped_checks_propagate_each_gate_failure_without_later_work() {
             "work continued after failure"
         );
     }
-}
-
-#[test]
-fn update_refreshes_notices_before_checking_and_testing() {
-    let fixture = Fixture::new();
-    let output = fixture.recipe("update");
-    assert!(output.status.success(), "{output:?}");
-    let commands = fixture.commands();
-    assert_eq!(commands[1][..3], ["cargo", "cooldown", "update"]);
-    assert_eq!(commands[3], ["python3", "scripts/licenses.py", "--refresh"]);
-    assert_dependency_checks(&commands[4..6]);
-    assert_eq!(commands[6][..2], ["cargo", "test"]);
-}
-
-#[test]
-fn update_stops_before_tests_when_notice_refresh_fails() {
-    let fixture = Fixture::new();
-    let output = fixture
-        .command("just")
-        .arg("update")
-        .env("VALIDATION_FAIL", "python3")
-        .output()
-        .expect("run guarded update with fake tools");
-    assert!(!output.status.success(), "{output:?}");
-    let commands = fixture.commands();
-    assert_eq!(commands.len(), 4);
-    assert_eq!(commands[0][..2], ["cargo", "install"]);
-    assert_eq!(commands[1][..3], ["cargo", "cooldown", "update"]);
-    assert_eq!(commands[2][..2], ["cargo", "deny"]);
-    assert_eq!(commands[3], ["python3", "scripts/licenses.py", "--refresh"]);
-}
-
-#[test]
-fn developer_lint_propagates_shellcheck_failure() {
-    let fixture = Fixture::new();
-    let output = fixture
-        .command("just")
-        .arg("lint")
-        .env("VALIDATION_FAIL", "shellcheck")
-        .output()
-        .expect("run developer lint with failing ShellCheck");
-    assert!(!output.status.success(), "{output:?}");
-    let commands = fixture.commands();
-    assert_eq!(commands.len(), 2);
-    assert_eq!(commands[0][..2], ["cargo", "clippy"]);
-    assert_eq!(commands[1][0], "shellcheck");
 }
 
 #[test]
@@ -462,6 +473,7 @@ fn explicit_e2e_tests_and_other_developer_gates_cover_workspace() {
     assert_eq!(commands.len(), 6);
     for action in ["test", "clippy", "llvm-cov", "doc"] {
         let arguments = invocation(&commands, "cargo", action);
+        assert!(has(arguments, "--locked"));
         assert!(has(arguments, "--workspace"));
         assert!(!has(arguments, "--exclude"));
         assert!(!has(arguments, "--test"));
@@ -471,7 +483,7 @@ fn explicit_e2e_tests_and_other_developer_gates_cover_workspace() {
         assert!(has(lint, flag));
     }
     assert!(lint.ends_with(&["--".into(), "-D".into(), "warnings".into()]));
-    assert_release_shellcheck(&commands);
+    assert_shellcheck(&commands, true);
     assert_eq!(
         invocation(&commands, "cargo", "fmt"),
         ["cargo", "fmt", "--all", "--check"]

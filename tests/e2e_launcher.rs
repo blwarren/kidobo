@@ -32,10 +32,16 @@ impl Fixture {
     fn new(state: &str, exit: u8) -> Self {
         let root = TempDir::new().expect("fixture directory");
         fs::create_dir(root.path().join("bin")).expect("bin directory");
+        fs::create_dir(root.path().join("scripts")).unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/e2e-tmux.sh"),
+            root.path().join("scripts/e2e-tmux.sh"),
+        )
+        .unwrap();
         fs::write(root.path().join("state"), state).expect("session state");
         fs::write(root.path().join("result"), exit.to_string()).expect("command result");
         executable(
-            &root.path().join("bin/just"),
+            &root.path().join("scripts/e2e-candidate.sh"),
             r#"#!/bin/bash
 printf '%s\n' "$@" > "$FIXTURE/arguments"
 printf '%s' "$KIDOBO_E2E_RESULTS_DIR" > "$FIXTURE/pane-results"
@@ -64,6 +70,7 @@ case "$1" in
     set-option) printf '%s\n' "${@: -1}" > "$FIXTURE/remain" ;;
     new-session)
         echo active > "$FIXTURE/state"
+        cd "$6"
         shift 6
         set +e
         KIDOBO_E2E_RESULTS_DIR="$FIXTURE/stale-server-results" "$@"
@@ -84,7 +91,7 @@ esac
 
     fn launch(&self) -> Output {
         Command::new("bash")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/e2e-tmux.sh"))
+            .arg("scripts/e2e-tmux.sh")
             .args(["--tag", "literal $(false); value"])
             .env("FIXTURE", self.root.path())
             .current_dir(self.root.path())

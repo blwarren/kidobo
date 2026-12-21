@@ -66,7 +66,7 @@ case "$*" in
     mkdir -p "${CARGO_TARGET_DIR:-target}/release"
     cp "$KIDOBO_TEST_LOOKUP_FIXTURE" "${CARGO_TARGET_DIR:-target}/release/kidobo"
     ;;
-  'bench --bench core_perf -- --baseline main')
+  'bench --locked --bench core_perf -- --baseline main')
     mkdir -p "${CARGO_TARGET_DIR:-target}/criterion/fixture/new"
     printf '{"mean":{"point_estimate":100}}' > "${CARGO_TARGET_DIR:-target}/criterion/fixture/new/estimates.json"
     ;;
@@ -98,7 +98,7 @@ fn benchmark_runner_compares_then_saves_in_separate_invocations() {
     assert!(status.success());
     assert_eq!(
         read_to_string_with_limit(&cargo_log, FIXTURE_LOG_READ_LIMIT),
-        "bench --bench core_perf -- --baseline main\nbench --bench core_perf -- --save-baseline candidate\n"
+        "bench --locked --bench core_perf -- --baseline main\nbench --locked --bench core_perf -- --save-baseline candidate\n"
     );
 }
 
@@ -155,7 +155,7 @@ exit 42
             &fake_bin.join("cargo"),
             r#"#!/bin/bash
 set -euo pipefail
-[[ "$*" == 'bench --bench core_perf -- --baseline main' ]]
+[[ "$*" == 'bench --locked --bench core_perf -- --baseline main' ]]
 mkdir -p "$CARGO_TARGET_DIR/criterion/first/new"
 mean=105
 [[ "$KIDOBO_TEST_SCENARIO" != slow ]] || mean=125
@@ -379,7 +379,7 @@ fn regression_checker_runs_rss_probe_from_custom_target_directory() {
     );
     assert_eq!(
         read_to_string_with_limit(&cargo_log, FIXTURE_LOG_READ_LIMIT),
-        "bench --bench core_perf -- --baseline main\nbuild --release --locked --bin kidobo\n"
+        "bench --locked --bench core_perf -- --baseline main\nbuild --release --locked --bin kidobo\n"
     );
     assert_eq!(
         read_to_string_with_limit(&lookup_log, FIXTURE_LOG_READ_LIMIT),

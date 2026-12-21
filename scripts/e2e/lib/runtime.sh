@@ -106,7 +106,9 @@ EOF
 }
 
 assert_target_version() {
-  [[ "$(kidobo --version)" == "kidobo ${tag#v}" ]] || fail "installed version mismatch (wanted ${tag#v})"
+  local version
+  version=$(kidobo --version) || fail 'could not read the installed Kidobo version'
+  [[ "$version" == "kidobo ${tag#v}" ]] || fail "installed version mismatch (wanted ${tag#v})"
 }
 
 assert_installed_binary() {
@@ -283,8 +285,9 @@ assert_stale_native_refresh() {
       [[ "$guard" =~ ^delete\ table\ ip\ handle\ ([0-9]+)$ ]] || fail "expected a handle guard, got $guard"
       local stale_handle=${BASH_REMATCH[1]}
       read -r installed < "$batch.before"
-      [[ "$installed" =~ ^table\ ip\ kidobo\ \{\ #\ handle\ ([0-9]+)$ ]] && [[ ${BASH_REMATCH[1]} != "$stale_handle" ]] ||
-        fail "expected a new table handle after adoption, got $installed ($guard)" ;;
+      if [[ ! "$installed" =~ ^table\ ip\ kidobo\ \{\ #\ handle\ ([0-9]+)$ || ${BASH_REMATCH[1]} == "$stale_handle" ]]; then
+        fail "expected a new table handle after adoption, got $installed ($guard)"
+      fi ;;
     marker)
       e2e_check_start 'stale native refill preserves the live table' 'replay the captured IPv4 refill after the previous marker was consumed'
       [[ "$guard" =~ ^delete\ chain\ ip\ kidobo\ (kidobo_refresh_[0-9a-f]{32})$ ]] || fail "expected a marker guard, got $guard"
@@ -298,8 +301,9 @@ assert_stale_native_refresh() {
     status=0
     LC_ALL=C nft "${options[@]}" --file "$batch" > "$batch.$mode.log" 2>&1 || status=$?
     diagnostic=$(<"$batch.$mode.log")
-    [[ "$status" == 1 ]] && grep -F -- "$batch:1:" "$batch.$mode.log" | grep -Fq 'No such file or directory' ||
+    if [[ "$status" != 1 ]] || ! grep -F -- "$batch:1:" "$batch.$mode.log" | grep -Fq 'No such file or directory'; then
       fail "stale IPv4 $mode should fail at '$guard', got exit $status: $diagnostic"
+    fi
     nft --stateless --handle list table ip kidobo > "$batch.after"
     cmp -s "$batch.before" "$batch.after" || fail "stale IPv4 $mode changed the live table, handles, or members"
     assert_live_rules
@@ -318,13 +322,16 @@ with_only_native_tools() (
   done
   real_sudo=$(command -v sudo) || fail 'sudo is unavailable for the native-only fixture'
   # Keep real noninteractive sudo, with the same PATH constraint on its child.
+  # Expansion belongs to the generated sudo wrapper.
+  # shellcheck disable=SC2016
   printf '#!/bin/bash\n[[ "$1" == -n ]] || exit 97\nshift\ntool=$(command -v -- "$1") || exit 127\n[[ "$tool" == "$PATH/"* ]] || exit 127\nshift\nexec %q -n PATH="$PATH" "$tool" "$@"\n' "$real_sudo" > "$directory/sudo" || fail 'could not write native-only sudo wrapper'
   chmod 0755 "$directory/sudo" || fail 'could not make native-only sudo wrapper executable'
-  export PATH="$directory"
+  # Expansion belongs to the shells checking the constrained PATH.
+  # shellcheck disable=SC2016
   local absent='output=$(command -v ipset iptables ip6tables iptables-legacy ip6tables-legacy iptables-nft ip6tables-nft); [[ -z "$output" ]]'
-  bash -c "$absent" || fail 'native-only tool directory exposes an iptables tool'
-  sudo -n bash -c "$absent" || fail 'native-only sudo command resolves an iptables tool'
-  "$@"
+  PATH="$directory" bash -c "$absent" || fail 'native-only tool directory exposes an iptables tool'
+  PATH="$directory" sudo -n bash -c "$absent" || fail 'native-only sudo command resolves an iptables tool'
+  PATH="$directory" "$@"
 )
 
 assert_native_peer_blocked() {
@@ -379,7 +386,7 @@ test_bad_checksum() {
   cp "$RELEASE/$archive" "$bad/$archive"
   printf '%064d  %s\n' 0 "$archive" > "$bad/SHA256SUMS"
   serve_dir "$bad" "$BAD_HTTP_PORT" bad
-  local before before_hash before_mode
+  local before before_hash before_mode after after_hash after_mode
   before=$(kidobo --version)
   before_hash=$(sha256sum /usr/local/bin/kidobo | awk '{print $1}')
   before_mode=$(stat -c '%a' /usr/local/bin/kidobo)
@@ -390,9 +397,12 @@ test_bad_checksum() {
     printf 'EXPECTED FAILURE observed: corrupt-checksum installer exit status=%s\n' "$?" >&9
   fi
   grep -Eiq "checksum|FAILED|did not match" "$STATE/bad-checksum.stdout" "$STATE/bad-checksum.stderr" || fail 'checksum failure did not identify a checksum rejection'
-  [[ "$(kidobo --version)" == "$before" ]] || fail 'bad-checksum install changed the installed binary'
-  [[ "$(sha256sum /usr/local/bin/kidobo | awk '{print $1}')" == "$before_hash" ]] || fail 'bad-checksum install changed binary bytes'
-  [[ "$(stat -c '%a' /usr/local/bin/kidobo)" == "$before_mode" ]] || fail 'bad-checksum install changed binary mode'
+  after=$(kidobo --version) || fail 'could not read the installed version after checksum rejection'
+  [[ "$after" == "$before" ]] || fail 'bad-checksum install changed the installed binary'
+  after_hash=$(sha256sum /usr/local/bin/kidobo | awk '{print $1}') || fail 'could not hash the installed binary after checksum rejection'
+  [[ "$after_hash" == "$before_hash" ]] || fail 'bad-checksum install changed binary bytes'
+  after_mode=$(stat -c '%a' /usr/local/bin/kidobo) || fail 'could not read the installed binary mode after checksum rejection'
+  [[ "$after_mode" == "$before_mode" ]] || fail 'bad-checksum install changed binary mode'
   e2e_check_pass "installer rejected checksum; version=$before sha256=$before_hash mode=$before_mode preserved"
 }
 
@@ -433,13 +443,15 @@ wait_for_timer_run() {
 assert_reboot_preparation() {
   [[ -s "$ROOT/prepared/selinux-requested" ]] || fail 'application reboot lacks security preparation provenance'
   if [[ "$(<"$ROOT/prepared/selinux-requested")" == enforcing ]]; then
-    [[ "$(getenforce)" == Enforcing && ! -e /.autorelabel ]] || fail 'application reboot lost completed enforcing SELinux state'
+    local selinux_mode
+    selinux_mode=$(getenforce) || fail 'could not read SELinux status after application reboot'
+    [[ "$selinux_mode" == Enforcing && ! -e /.autorelabel ]] || fail 'application reboot lost completed enforcing SELinux state'
   fi
 }
 
 test_uninstall_failure_preserves_runtime() {
   e2e_check_start 'failed uninstall preserves runtime' 'invalid-config uninstall fails; timer, binary hash, runtime files and exact dual-stack enforcement retained before repair'
-  local before_hash before_firewall
+  local before_hash before_firewall after_hash after_firewall
   cp -p "$CONFIG" "$STATE/finish-config.good.toml"
   before_hash=$(sha256sum /usr/local/bin/kidobo | awk '{print $1}')
   defer_timer_until_configuration_is_ready
@@ -451,9 +463,13 @@ test_uninstall_failure_preserves_runtime() {
   grep -Fq unknown_key "$STATE/failed-uninstall.stdout" "$STATE/failed-uninstall.stderr" || fail 'failed uninstall did not identify invalid configuration'
   systemctl is-active --quiet kidobo-sync.timer || fail 'failed uninstall did not restore the active timer'
   [[ -x /usr/local/bin/kidobo && -s "$CONFIG" && -s "$BLOCKLIST" ]] || fail 'failed uninstall removed runtime files or binary'
-  [[ "$(sha256sum /usr/local/bin/kidobo | awk '{print $1}')" == "$before_hash" ]] || fail 'failed uninstall changed binary bytes'
-  managed_set ip >/dev/null && managed_set ip6 >/dev/null || fail 'failed uninstall removed managed sets'
-  [[ "$(sets_snapshot)" == "$before_firewall" ]] || fail 'failed uninstall changed live firewall enforcement'
+  after_hash=$(sha256sum /usr/local/bin/kidobo | awk '{print $1}') || fail 'could not hash the installed binary after failed uninstall'
+  [[ "$after_hash" == "$before_hash" ]] || fail 'failed uninstall changed binary bytes'
+  if ! managed_set ip >/dev/null || ! managed_set ip6 >/dev/null; then
+    fail 'failed uninstall removed managed sets'
+  fi
+  after_firewall=$(sets_snapshot) || fail 'could not read live firewall enforcement after failed uninstall'
+  [[ "$after_firewall" == "$before_firewall" ]] || fail 'failed uninstall changed live firewall enforcement'
   probe_pair blocked
   cp -p "$STATE/finish-config.good.toml" "$CONFIG"
   sync_and_assert

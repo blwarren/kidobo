@@ -13,7 +13,8 @@ results="$(cd "$results" && pwd -P)"
 session=kidobo-e2e
 if tmux has-session -t "=${session}" 2>/dev/null; then
     panes="$(tmux list-panes -s -t "=${session}" -F '#{pane_dead}')"
-    if [[ "$(printf '%s\n' "$panes" | sort -u)" != 1 ]]; then
+    states="$(printf '%s\n' "$panes" | sort -u)"
+    if [[ "$states" != 1 ]]; then
         echo "Session ${session} is active; no new matrix was started." >&2
         echo "Attach with: tmux attach -t ${session}" >&2
         exit 1
@@ -29,20 +30,22 @@ if tmux has-session -t "=${session}" 2>/dev/null; then
 fi
 
 log_directory="$(mktemp -d "${results}/launcher-XXXXXXXX")"
-printf -v log_assignment 'log_directory=%q' "$log_directory"
-printf -v run_command '%q ' env "KIDOBO_E2E_RESULTS_DIR=${results}" just --justfile "${repository}/Justfile" _e2e "$@"
-printf -v pane_command '%s\n' \
-    "$log_assignment" \
-    'trap '\''result=$?; printf "%s\n" "$result" > "$log_directory/exit-status"'\'' EXIT' \
-    'tmux set-option -p remain-on-exit off || exit $?' \
-    "${run_command} 2>&1 | tee \"\$log_directory/output.log\"" \
-    'statuses=("${PIPESTATUS[@]}")' \
-    'result=${statuses[0]}' \
-    'if (( result == 0 )); then result=${statuses[1]}; fi' \
-    'printf "\njust e2e finished with exit status %s\n" "$result" | tee -a "$log_directory/output.log"' \
-    'exit "$result"'
-
-tmux new-session -d -s "${session}" -c "${repository}" bash -c "${pane_command}"
+# The pane shell expands its positional arguments after tmux starts.
+# shellcheck disable=SC2016
+tmux new-session -d -s "$session" -c "$repository" \
+    env "KIDOBO_E2E_RESULTS_DIR=$results" bash -c '
+    log_directory=$1
+    shift
+    save_status() { printf "%s\n" "$?" > "$log_directory/exit-status"; }
+    trap save_status EXIT
+    tmux set-option -p remain-on-exit off || exit $?
+    bash ./scripts/e2e-candidate.sh "$@" 2>&1 | tee "$log_directory/output.log"
+    statuses=("${PIPESTATUS[@]}")
+    result=${statuses[0]}
+    if (( result == 0 )); then result=${statuses[1]}; fi
+    printf "\njust e2e finished with exit status %s\n" "$result" | tee -a "$log_directory/output.log"
+    exit "$result"
+' bash "$log_directory" "$@"
 echo "Started just e2e in tmux session ${session}."
 echo "Attach with: tmux attach -t ${session}"
 echo 'Detach with Ctrl+b, then d; the matrix continues after SSH disconnects.'

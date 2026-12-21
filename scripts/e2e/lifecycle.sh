@@ -233,13 +233,15 @@ finish_phase() {
 
   test_uninstall_failure_preserves_runtime
   e2e_check_start 'cache-only flush preserves enforcement' 'cache files removed; remote directory and sync lock inode retained; IPv4/IPv6 still blocked'
-  local sync_lock_inode
+  local sync_lock_inode cache_file current_lock_inode
   sync_lock_inode=$(stat -c '%i' /var/cache/kidobo/sync.lock)
   kidobo flush --cache-only
   probe_pair blocked
   [[ -d /var/cache/kidobo/remote ]] || fail 'cache-only flush removed the remote cache directory'
-  [[ -z "$(find /var/cache/kidobo/remote -type f -print -quit)" ]] || fail 'cache-only flush retained remote cache files'
-  [[ "$(stat -c '%i' /var/cache/kidobo/sync.lock)" == "$sync_lock_inode" ]] || fail 'cache-only flush replaced the sync lock file'
+  cache_file=$(find /var/cache/kidobo/remote -type f -print -quit) || fail 'could not inspect remote cache after cache-only flush'
+  [[ -z "$cache_file" ]] || fail 'cache-only flush retained remote cache files'
+  current_lock_inode=$(stat -c '%i' /var/cache/kidobo/sync.lock) || fail 'could not inspect sync lock after cache-only flush'
+  [[ "$current_lock_inode" == "$sync_lock_inode" ]] || fail 'cache-only flush replaced the sync lock file'
   e2e_check_pass "remote cache empty; directory retained; sync lock inode=$sync_lock_inode unchanged; both probes blocked"
   e2e_check_start 'flush removes only managed enforcement' 'managed sets/chains absent; both families allowed; unrelated sentinels retained'
   kidobo flush

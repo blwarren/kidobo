@@ -991,10 +991,10 @@ fn publisher_atomically_pushes_then_verifies_and_publishes_local_artifacts() {
 
     let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
     let exercise_position = events
-        .find("just exercise-release\n")
+        .find("just _exercise-built\n")
         .expect("release binary exercise event");
     let compatibility_position = events
-        .find("just release-compat\n")
+        .find("just _compat-built\n")
         .expect("release compatibility event");
     let push_position = events
         .find("git -c core.hooksPath=/dev/null push --atomic ")
@@ -1338,15 +1338,20 @@ fn publisher_runs_explicit_gates_without_repeating_git_hooks() {
     );
     let events = read_to_string_with_limit(&fixture.event_log, FIXTURE_LOG_READ_LIMIT);
     for gate in [
-        "_release-ci-without-e2e",
-        "release-notes-check",
-        "_release-coverage-without-e2e",
-        "_release-rustdoc-without-e2e",
-        "exercise-release",
-        "release-compat",
+        "rustfmt format",
+        "cargo clippy",
+        "just deny",
+        "just audit",
+        "just test-app",
+        "just release-notes-check",
+        "cargo llvm-cov",
+        "cargo doc",
+        "just build-release",
+        "just _exercise-built",
+        "just _compat-built",
     ] {
         assert_eq!(
-            events.matches(&format!("just {gate}\n")).count(),
+            events.lines().filter(|event| *event == gate).count(),
             1,
             "{gate}"
         );

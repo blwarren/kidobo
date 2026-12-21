@@ -218,6 +218,9 @@ impl ReleaseFixture {
         .expect("write fixture license check");
         for script in [
             "scripts/changelog/generate.sh",
+            "scripts/release-validation.sh",
+            "scripts/test-targets.sh",
+            "scripts/lint-shell.sh",
             "scripts/check-static-elf.sh",
             "scripts/package-release.sh",
             "scripts/verify-release-assets.sh",
@@ -301,33 +304,38 @@ fi
 exec "${KIDOBO_TEST_REAL_GIT}" "$@"
 "#,
         );
-        write_executable(
-            &fake_bin.join("cargo"),
-            "#!/usr/bin/env bash\nset -euo pipefail\nexit 0\n",
-        );
-        write_executable(
-            &fake_bin.join("just"),
-            r#"#!/usr/bin/env bash
+        for tool in ["just", "cargo", "rustfmt"] {
+            write_executable(
+                &fake_bin.join(tool),
+                r#"#!/usr/bin/env bash
 set -euo pipefail
-printf 'just %s\n' "$*" >> "${KIDOBO_TEST_EVENT_LOG}"
-if [[ "$1" == "${KIDOBO_TEST_FAIL_GATE:-}" ]]; then exit 44; fi
-if [[ "$1" == _release-ci-without-e2e && -n "${KIDOBO_TEST_CI_READY:-}" ]]; then
-  : > "${KIDOBO_TEST_CI_READY}"
-  read -r -t 30 resume
-  [[ "$resume" == continue ]]
-fi
-if [[ "$*" == "exercise-release" ]]; then
-  binary="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/kidobo"
-  mkdir -p "$(dirname "$binary")"
-  printf '#!/usr/bin/env bash\nprintf '\''kidobo %%s\\n'\'' %q\n' \
-    "${KIDOBO_TEST_BINARY_VERSION}" > "$binary"
-  chmod 0755 "$binary"
-  mkdir -p "${KIDOBO_TEST_GH_RELEASE_DIR}"
-  cp "$binary" "${KIDOBO_TEST_GH_RELEASE_DIR}/validated-candidate"
-fi
-exit 0
+tool=${0##*/}
+case "$tool" in
+  cargo) set -- "$1" ;;
+  rustfmt) set -- format ;;
+  just-base) tool=just ;;
+esac
+for gate in "$@"; do
+  printf '%s %s\n' "$tool" "$gate" >> "$KIDOBO_TEST_EVENT_LOG"
+  if [[ "$gate" == "${KIDOBO_TEST_FAIL_GATE:-}" ]]; then exit 44; fi
+  if [[ "$gate" == clippy && -n "${KIDOBO_TEST_CI_READY:-}" ]]; then
+    : > "$KIDOBO_TEST_CI_READY"
+    read -r -t 30 resume
+    [[ "$resume" == continue ]]
+  fi
+  if [[ "$gate" == build-release ]]; then
+    binary="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/kidobo"
+    mkdir -p "$(dirname "$binary")"
+    printf '#!/usr/bin/env bash\nprintf '\''kidobo %%s\\n'\'' %q\n' \
+      "${KIDOBO_TEST_BINARY_VERSION}" > "$binary"
+    chmod 0755 "$binary"
+    mkdir -p "${KIDOBO_TEST_GH_RELEASE_DIR}"
+    cp "$binary" "${KIDOBO_TEST_GH_RELEASE_DIR}/validated-candidate"
+  fi
+done
 "#,
-        );
+            );
+        }
         for command in ["docker", "musl-gcc", "readelf", "shellcheck"] {
             write_executable(
                 &fake_bin.join(command),

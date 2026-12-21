@@ -14,7 +14,7 @@ and pinned validation tools. Use `just --list` to list recipes.
 - `just test-app` (core, application, adapter, and CLI correctness tests; excludes installation and repository tooling)
 - `just test` (non-E2E workspace tests, including documentation, installer, and repository tooling tests)
 - `just test --include-e2e` (complete workspace tests, including E2E-system units and local fixtures; no VM matrix)
-- `just lint` (locked workspace Clippy and ShellCheck for the installer and release scripts)
+- `just lint` (locked workspace Clippy and ShellCheck for hooks and shell scripts, including guest scripts)
 - `just check` (rewrite formatting, run non-E2E workspace tests, and lint the full workspace)
 - `just ci` (local formatting, lint, dependency-policy, audit, and application correctness test gate)
 - `just coverage` (requires 90% each for regions, functions, and lines). Run `just _install-coverage` first.
@@ -216,6 +216,9 @@ compatibility, packages the archive, requests confirmation, and verifies the sou
 assets. It reports `E2E validation skipped` before validation and at final confirmation.
 The [E2E scope contract](../docs/e2e.md#scope-and-non-goals) defines the excluded tools and checks.
 
+Both publication modes build the candidate once, then exercise the same binary,
+check its compatibility, and package it. Standalone `just exercise-release` and
+`just release-compat` each request a build before running their check.
 Packaging reads the validated candidate binary from `CARGO_TARGET_DIR` when
 set, or `target` otherwise. Relative target directories resolve inside the
 candidate worktree. Packaging checks the reviewed notices before including them in the

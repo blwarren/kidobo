@@ -53,20 +53,30 @@ install_frozen_baseline() {
 }
 
 create_recovered_baseline_cache() {
-  local isolated="$ROOT/baseline-cache-root" fake="$ROOT/baseline-cache-bin" name
+  local isolated="$ROOT/baseline-cache-root" fake="$ROOT/baseline-cache-bin" name cache_file version
   mkdir -p "$isolated/config" "$isolated/data" "$fake"
   cp -p "$CONFIG" "$isolated/config/config.toml"
   cp -p "$BLOCKLIST" "$isolated/data/blocklist.txt"
   for name in ipset iptables ip6tables; do
+    # Expansion belongs to the generated firewall fixture.
+    # shellcheck disable=SC2016
     printf '#!/usr/bin/env bash\nexec python3 %q baseline-firewall %q "${0##*/}" "$@"\n' "$ROOT/traffic.py" "$isolated" > "$fake/$name"
     chmod 0755 "$fake/$name"
   done
   # The baseline invokes sudo even as root; its secure_path would escape the fakes.
   {
-    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
-    printf '[[ $# -ge 2 && "$1" == -n ]] || exit 90\nshift\n'
-    printf 'case "$1" in ipset|iptables|ip6tables) ;; *) exit 91 ;; esac\n'
-    printf 'program=$1\nshift\nexec %q/"$program" "$@"\n' "$fake"
+    cat <<'BASH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# -ge 2 && "$1" == -n ]] || exit 90
+shift
+case "$1" in ipset|iptables|ip6tables) ;; *) exit 91 ;; esac
+program=$1
+shift
+BASH
+    # Expansion belongs to the generated sudo fixture.
+    # shellcheck disable=SC2016
+    printf 'exec %q/"$program" "$@"\n' "$fake"
   } > "$fake/sudo"
   chmod 0755 "$fake/sudo"
   # Only the old binary's cache writer uses these fakes, inside a separate root.
@@ -75,10 +85,12 @@ create_recovered_baseline_cache() {
     cat "$STATE/baseline-cache-generation.stdout" "$STATE/baseline-cache-generation.stderr" >&9
     fail 'isolated baseline cache generation failed; see baseline-cache-generation.stderr'
   fi
-  [[ -n "$(find "$isolated/cache/remote" -type f -print -quit)" ]] || fail 'recovered baseline did not generate a cache'
+  cache_file=$(find "$isolated/cache/remote" -type f -print -quit) || fail 'could not inspect the recovered baseline cache'
+  [[ -n "$cache_file" ]] || fail 'recovered baseline did not generate a cache'
+  version=$(kidobo --version) || fail 'could not read the version that generated the recovered baseline cache'
   rm -rf /var/cache/kidobo/remote
   cp -a "$isolated/cache/remote" /var/cache/kidobo/remote
-  printf 'generator=%s\nroot=%s\nfirewall=isolated-fakes-only\n' "$(kidobo --version)" "$isolated" > "$STATE/baseline-cache-provenance.txt"
+  printf 'generator=%s\nroot=%s\nfirewall=isolated-fakes-only\n' "$version" "$isolated" > "$STATE/baseline-cache-provenance.txt"
   find "$isolated/cache/remote" -type f -print0 | sort -z | xargs -0 -r sha256sum >> "$STATE/baseline-cache-provenance.txt"
 }
 
@@ -103,7 +115,7 @@ run_upgrade_phase() {
   start_source_fixture
   if [[ "$mode" == candidate ]]; then serve_dir "$RELEASE" "$HTTP_PORT" release-upgrade; fi
   [[ -s "$ROOT/baseline-tag" ]] || fail 'runner must capture baseline-tag'
-  local baseline_tag baseline_archive baseline_hash installed_hash
+  local baseline_tag baseline_archive baseline_version baseline_hash installed_hash
   baseline_tag=$(<"$ROOT/baseline-tag")
   [[ "$baseline_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z][0-9A-Za-z.-]*)?$ && "$baseline_tag" != "$tag" ]] || fail 'invalid or equal baseline tag'
   baseline_archive="$BASELINE/kidobo-${baseline_tag}-linux-x86_64.tar.gz"
@@ -121,7 +133,8 @@ run_upgrade_phase() {
   clear_timer_deferral
   defer_timer_until_configuration_is_ready
   install_frozen_baseline "$baseline_tag"
-  [[ "$(kidobo --version)" == "kidobo ${baseline_tag#v}" ]] || fail 'captured baseline version did not install'
+  baseline_version=$(kidobo --version) || fail 'could not read the installed baseline version'
+  [[ "$baseline_version" == "kidobo ${baseline_tag#v}" ]] || fail 'captured baseline version did not install'
   assert_installed_binary baseline
   baseline_hash=$(tar -xzOf "$baseline_archive" "kidobo-${baseline_tag}-linux-x86_64/kidobo" | sha256sum | awk '{print $1}')
   installed_hash=$(sha256sum /usr/local/bin/kidobo | awk '{print $1}')
@@ -313,14 +326,15 @@ assert_no_managed_firewall_jumps() {
 
 run_baseline_enforcement_check() {
   local baseline_tag=$1 preserved_config=$2 preserved_blocklist=$3 preserved_temporary=$4 temporary_bans=$5
-  local baseline_sync_status=0
+  local baseline_sync_status=0 profile=recovery-candidate
   e2e_check_start 'published baseline enforcement' 'dual-stack enforcement succeeds, or exact documented Debian 12 baseline recovery preserves state'
   ensure_unrelated_sentinels
   capture_upgrade_firewall_evidence "$STATE/baseline-firewall-before.txt"
   kidobo sync > "$STATE/baseline-sync.stdout" 2> "$STATE/baseline-sync.stderr" || baseline_sync_status=$?
   printf '%s\n' "$baseline_sync_status" > "$STATE/baseline-sync.status"
   printf 'BASELINE SYNC: observed exit status=%s; stdout follows\n' "$baseline_sync_status" >&9
-  printf '{"profile":"%s","status":%s}\n' "$([[ "$baseline_sync_status" == 0 ]] && printf live || printf recovery-candidate)" "$baseline_sync_status" > "$STATE/baseline-enforcement-profile.json"
+  if [[ "$baseline_sync_status" == 0 ]]; then profile=live; fi
+  printf '{"profile":"%s","status":%s}\n' "$profile" "$baseline_sync_status" > "$STATE/baseline-enforcement-profile.json"
   cat "$STATE/baseline-sync.stdout" >&9
   printf '\nBASELINE SYNC: stderr follows\n' >&9
   cat "$STATE/baseline-sync.stderr" >&9

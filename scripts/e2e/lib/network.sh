@@ -38,11 +38,12 @@ capture_namespace_and_cleanup() {
 }
 
 setup_namespace() {
+  local nm_running nm_state
   ensure_clean_namespace
   ip netns add "$TEST_NS"
   ip link add "$HOST_IF" type veth peer name "$PEER_IF"
   ip link set "$PEER_IF" netns "$TEST_NS"
-  if command -v nmcli >/dev/null 2>&1 && [[ "$(nmcli -g RUNNING general)" == running ]]; then
+  if command -v nmcli >/dev/null 2>&1 && nm_running=$(nmcli -g RUNNING general) && [[ "$nm_running" == running ]]; then
     local nm_ready=0
     for _ in {1..100}; do
       if nmcli -g GENERAL.DEVICE device show "$HOST_IF" >/dev/null 2>&1; then nm_ready=1; break; fi
@@ -50,7 +51,8 @@ setup_namespace() {
     done
     [[ "$nm_ready" == 1 ]] || fail 'NetworkManager did not discover the fixture veth within five seconds'
     nmcli -w 10 device set "$HOST_IF" managed no
-    [[ "$(LC_ALL=C nmcli -g GENERAL.STATE device show "$HOST_IF")" == "10 "* ]] || fail 'NetworkManager still manages the fixture veth'
+    nm_state=$(LC_ALL=C nmcli -g GENERAL.STATE device show "$HOST_IF") || fail 'could not read NetworkManager state for the fixture veth'
+    [[ "$nm_state" == "10 "* ]] || fail 'NetworkManager still manages the fixture veth'
   fi
   ip addr add "$V4_HOST/29" dev "$HOST_IF"
   ip -6 addr add "$V6_HOST/64" dev "$HOST_IF" nodad
@@ -169,7 +171,7 @@ test_native_interval_refresh() {
   local feed="$ROOT/fixtures/feed.txt" original="$STATE/interval-refresh-feed.txt"
   local v4_single="$V4_INTERVAL_MEMBER/32" v6_single="$V6_INTERVAL_MEMBER/128"
   local v4_wide="$V4_INTERVAL_PEER/31" v6_wide="$V6_INTERVAL_PEER/127"
-  local batch="$STATE/interval-refresh-ip.nft" family marker
+  local batch="$STATE/interval-refresh-ip.nft" family marker refreshed_packets
   local -A prior_packets
   e2e_check_start 'native interval refresh preserves enforcement' 'expand and narrow IPv4 then IPv6; retained members survive; transition traffic hits DROP only when widened; controls and wiring remain valid'
   ip netns exec "$TEST_NS" ip addr add "$V4_INTERVAL_PEER/29" dev "$PEER_IF"
@@ -191,7 +193,8 @@ test_native_interval_refresh() {
   for family in ip ip6; do
     native_enforcement_handles "$family" > "$batch.$family.after" || fail "cannot inspect refreshed $family handles"
     cmp -s "$batch.$family.handles" "$batch.$family.after" || fail "$family table, set, chains or rules changed identity"
-    [[ $(managed_drop_packets "$family") -ge ${prior_packets[$family]} ]] || fail "$family DROP counter reset during refill"
+    refreshed_packets=$(managed_drop_packets "$family") || fail "cannot read $family DROP counter after refill"
+    [[ "$refreshed_packets" -ge ${prior_packets[$family]} ]] || fail "$family DROP counter reset during refill"
   done
   assert_native_interval_stage ipv4-wide blocked allowed
   assert_stale_native_refresh "$batch" marker

@@ -74,8 +74,8 @@ trap 'rm -f "${bench_log}"' EXIT
 if [[ -d "${criterion_root}" ]]; then
   find "${criterion_root}" -type d -name new -prune -exec rm -rf -- {} +
 fi
-echo "[perf-check] running cargo bench --bench ${bench_name} -- --baseline ${baseline}"
-cargo bench --bench "${bench_name}" -- --baseline "${baseline}" >"${bench_log}" 2>&1 || {
+echo "[perf-check] running cargo bench --locked --bench ${bench_name} -- --baseline ${baseline}"
+cargo bench --locked --bench "${bench_name}" -- --baseline "${baseline}" >"${bench_log}" 2>&1 || {
   cat "${bench_log}"
   exit 1
 }

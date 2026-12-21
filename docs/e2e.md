@@ -32,7 +32,8 @@ Keep future E2E-specific packages and targets outside that skip path. The harnes
 `kidobo-e2e`, and root-package E2E integration targets must be named `e2e_*`. Dedicated E2E
 helpers must not be included by non-E2E fixtures or traversed by their formatter inputs; only
 neutral fixture utilities may be shared. Package and target selection must exclude E2E from
-compilation, not merely filter test names or coverage reports. Maintain the package and target
+compilation, not merely filter test names or coverage reports. Local tests and publication share
+root test discovery in `scripts/test-targets.sh`. Maintain the remaining package and target
 selection in `scripts/release-validation.sh` and its inventory tests when adding either.
 `just test` excludes E2E-system tests unless explicitly requested with
 `just test --include-e2e`, which runs the full workspace suite without launching the VM matrix.

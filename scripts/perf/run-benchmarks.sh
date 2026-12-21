@@ -16,14 +16,14 @@ USAGE
 
 case "$#" in
   0)
-    cargo bench --bench core_perf
+    cargo bench --locked --bench core_perf
     ;;
   1)
-    cargo bench --bench core_perf -- --save-baseline "$1"
+    cargo bench --locked --bench core_perf -- --save-baseline "$1"
     ;;
   2)
-    cargo bench --bench core_perf -- --baseline "$1"
-    cargo bench --bench core_perf -- --save-baseline "$2"
+    cargo bench --locked --bench core_perf -- --baseline "$1"
+    cargo bench --locked --bench core_perf -- --save-baseline "$2"
     ;;
   *)
     usage

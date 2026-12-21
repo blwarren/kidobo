@@ -13,7 +13,7 @@ build-release:
         env RUSTUP_TOOLCHAIN="$channel" RUSTC="$compiler" \
         CC_x86_64_unknown_linux_musl=musl-gcc CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc cargo build --release --locked --package kidobo --bin kidobo --target x86_64-unknown-linux-musl
 
-# Lint the Rust workspace and the installer and release scripts.
+# Lint the Rust workspace, hooks, and shell scripts.
 lint:
     @cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
     @bash ./scripts/lint-shell.sh
@@ -80,11 +80,15 @@ udeps:
 check: format test lint
 
 # Exercise the locally built release binary with isolated runtime fixtures.
-exercise-release: build-release
+exercise-release: build-release _exercise-built
+
+_exercise-built:
     @env KIDOBO_TEST_BINARY="${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/kidobo" cargo test --locked --test cli_runtime sync_remote_worker_warning_does_not_deadlock -- --exact
 
 # Reject dynamic Linux artifacts and exercise the static binary on supported baselines.
-release-compat: build-release
+release-compat: build-release _compat-built
+
+_compat-built:
     @./scripts/check-release-compat.sh "${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/kidobo"
 
 # Configure suite-owned Incus infrastructure (requires an installed Incus server).
@@ -105,53 +109,36 @@ e2e-images-refresh *args:
 e2e *args:
     @bash ./scripts/e2e-tmux.sh "$@"
 
-# Test an existing archive or build/package the candidate inside the persistent session.
-[positional-arguments]
-[private]
-_e2e *args:
-    @bash ./scripts/e2e-candidate.sh "$@"
-
 # Test required targets against the exact publication archive.
 [positional-arguments]
 e2e-artifact archive tag:
     @cargo run --locked -p kidobo-e2e -- run --required-only --archive "$1" --tag "$2"
 
 # Exercise genuine GitHub installation of a published release.
+[positional-arguments]
 e2e-published tag="latest" *args:
-    @cargo run --locked -p kidobo-e2e -- run --published --tag "{{ tag }}" {{ args }}
+    @cargo run --locked -p kidobo-e2e -- run --published --tag "$@"
 
 # Delete only the recorded VMs belonging to an E2E run.
+[positional-arguments]
 e2e-clean run_id:
-    @cargo run --locked -p kidobo-e2e -- clean "{{ run_id }}"
+    @cargo run --locked -p kidobo-e2e -- clean "$1"
 
 # Build workspace documentation with rustdoc warnings denied.
 rustdoc:
-    @env RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
+    @env RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --all-features --no-deps
 
 # Run local CI with application correctness tests.
-ci: && lint deny audit test-app
-    @just format-check
+ci: format-check lint deny audit test-app
 
 # Run the stable llvm-cov region, function, and line coverage gates.
 coverage:
-    @cargo llvm-cov --workspace --all-features --fail-under-regions 90 --fail-under-functions 90 --fail-under-lines 90
-
-# Publisher-only validation scopes; ordinary developer commands remain unchanged.
-[private]
-_release-ci-without-e2e:
-    @bash ./scripts/release-validation.sh ci
-
-[private]
-_release-coverage-without-e2e:
-    @bash ./scripts/release-validation.sh coverage
-
-[private]
-_release-rustdoc-without-e2e:
-    @bash ./scripts/release-validation.sh rustdoc
+    @cargo llvm-cov --locked --workspace --all-features --fail-under-regions 90 --fail-under-functions 90 --fail-under-lines 90
 
 # Run local mutation tests. Agents must not run this recipe.
+[positional-arguments]
 mutants *args:
-    @env CARGO_MUTANTS_JOBS="${CARGO_MUTANTS_JOBS:-4}" cargo mutants -vV {{ args }}
+    @env CARGO_MUTANTS_JOBS="${CARGO_MUTANTS_JOBS:-4}" cargo mutants -vV "$@"
 
 # Validate and publish the next major, minor, or patch release or an explicit version.
 [positional-arguments]
