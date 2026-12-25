@@ -1790,6 +1790,35 @@ fn retired_github_settings_never_fetch_or_exempt_and_warn_only_for_explicit_true
 }
 
 #[test]
+fn sync_logs_submitted_entries_separately_from_normalized_networks() {
+    for (backend, label) in [("iptables", "ipset"), ("nftables", "nftables")] {
+        for enabled in [true, false] {
+            let fixture = native_firewall::Fixture::new(backend, enabled);
+            fs::write(
+                fixture.root.path().join("data/blocklist.txt"),
+                "0.0.0.0/0\n::/0\n",
+            )
+            .expect("write default routes");
+            let result = fixture.sync(None);
+            let log = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "{result:?}");
+            let v6 = usize::from(enabled);
+            assert!(
+                log.contains(&format!(
+                    "sync final {label} counts: ipv4=2 ipv6={}",
+                    2 * v6
+                )),
+                "{log}"
+            );
+            assert!(
+                log.contains(&format!("sync completed: ipv4_entries=1 ipv6_entries={v6}")),
+                "{log}"
+            );
+        }
+    }
+}
+
+#[test]
 fn sync_full_families_emit_supported_restore_entries() {
     let root = create_root(
         "[ipset]\nset_name='kidobo'\nenable_ipv6=true\nmaxelem=2\n",

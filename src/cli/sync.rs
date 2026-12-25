@@ -177,7 +177,7 @@ fn log_summary(outcome: &sync::SyncOutcome) {
     };
     info!(
         "sync final {set_kind} counts: ipv4={} ipv6={}",
-        outcome.ipv4_entries, outcome.ipv6_entries
+        outcome.ipv4_kernel_entries, outcome.ipv6_kernel_entries
     );
     info!(
         "sync completed: ipv4_entries={} ipv6_entries={}",
