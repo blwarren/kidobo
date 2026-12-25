@@ -111,7 +111,7 @@ fn release_documents_preserve_modes_and_unchanged_files() {
     }
     let generate = || {
         assert_success(
-            &Command::new(&generator).output().unwrap(),
+            &Command::new("bash").arg(&generator).output().unwrap(),
             "regenerate documents",
         );
         [&note, &changelog].map(|file| {

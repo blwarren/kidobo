@@ -186,10 +186,13 @@ mod tests {
         }
     }
 
+    // The narrow-prefix models generate addresses in a 256-host window plus
+    // isolated hosts. Check the actual interval before enumerating even one CIDR.
     fn expand_ipv4(cidrs: &[Ipv4Cidr]) -> BTreeSet<u32> {
         let mut expanded = BTreeSet::new();
         for cidr in cidrs {
             let interval = IntervalU32::from(*cidr);
+            assert!(interval.end - interval.start < 256, "unexpected {cidr}");
             for ip in interval.start..=interval.end {
                 expanded.insert(ip);
             }
@@ -201,14 +204,8 @@ mod tests {
         let mut expanded = BTreeSet::new();
         for cidr in cidrs {
             let interval = IntervalU128::from(*cidr);
-            let mut ip = interval.start;
-            loop {
-                expanded.insert(ip);
-                if ip == interval.end {
-                    break;
-                }
-                ip += 1;
-            }
+            assert!(interval.end - interval.start < 256, "unexpected {cidr}");
+            expanded.extend(interval.start..=interval.end);
         }
         expanded
     }

@@ -424,6 +424,39 @@ fn remote_fetch_worker_count_for(url_count: usize, cpu_parallelism: usize) -> us
     url_count.min(max_workers.max(1))
 }
 
+// A missing worker must fail the test even when its peers are scoped threads
+// that must all exit before the test can return.
+#[cfg(test)]
+pub(crate) struct WorkerBarrier {
+    remaining: Mutex<usize>,
+    ready: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl WorkerBarrier {
+    pub(crate) fn new(count: usize) -> Self {
+        Self {
+            remaining: Mutex::new(count),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn wait(&self) {
+        let mut remaining = self.remaining.lock().expect("worker barrier");
+        assert!(*remaining > 0, "unexpected extra worker");
+        *remaining -= 1;
+        if *remaining == 0 {
+            self.ready.notify_all();
+            return;
+        }
+        let (remaining, _) = self
+            .ready
+            .wait_timeout_while(remaining, std::time::Duration::from_secs(5), |n| *n > 0)
+            .expect("wait for workers");
+        assert_eq!(*remaining, 0, "workers failed to rendezvous within 5s");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Write as _;
@@ -434,8 +467,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        MAX_REMOTE_FETCH_WORKERS, build_sync_source_registry, prepare_remote_networks_in_chunks,
-        remote_fetch_worker_count_for,
+        MAX_REMOTE_FETCH_WORKERS, WorkerBarrier, build_sync_source_registry,
+        prepare_remote_networks_in_chunks, remote_fetch_worker_count_for,
     };
     use crate::http_client::{HttpClient, HttpClientError, HttpRequest, HttpResponse};
 
@@ -444,7 +477,7 @@ mod tests {
         max_in_flight: AtomicUsize,
         calls: AtomicUsize,
         workers: usize,
-        first_wave: std::sync::Barrier,
+        first_wave: WorkerBarrier,
     }
 
     struct AggregateBudgetClient;
@@ -804,7 +837,7 @@ mod tests {
     #[test]
     fn worker_startup_failure_discards_partial_remote_results() {
         for failed_launch in [1, 2] {
-            let entered = std::sync::Barrier::new(2);
+            let entered = WorkerBarrier::new(2);
             let started = AtomicUsize::new(0);
             let finished = AtomicUsize::new(0);
             let mut launches = 0;
@@ -853,7 +886,7 @@ mod tests {
             max_in_flight: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
             workers,
-            first_wave: std::sync::Barrier::new(workers),
+            first_wave: WorkerBarrier::new(workers),
         };
 
         let loaded = prepare_remote_networks_in_chunks(
@@ -942,7 +975,7 @@ mod tests {
     fn cancellation_joins_active_fetches_and_never_starts_another_wave() {
         struct CancellingClient {
             cancellation: std::sync::atomic::AtomicBool,
-            entered: std::sync::Barrier,
+            entered: WorkerBarrier,
             calls: AtomicUsize,
             finished: AtomicUsize,
         }
@@ -965,7 +998,7 @@ mod tests {
         let workers = super::remote_fetch_worker_count(MAX_REMOTE_FETCH_WORKERS);
         let client = CancellingClient {
             cancellation: std::sync::atomic::AtomicBool::new(false),
-            entered: std::sync::Barrier::new(workers),
+            entered: WorkerBarrier::new(workers),
             calls: AtomicUsize::new(0),
             finished: AtomicUsize::new(0),
         };

@@ -424,11 +424,11 @@ mod tests {
 
     #[test]
     fn preview_worker_startup_failure_discards_partial_remote_results() {
-        use std::sync::Barrier;
+        use crate::sync_sources::WorkerBarrier;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         for failed_launch in [1, 2] {
-            let entered = Barrier::new(2);
+            let entered = WorkerBarrier::new(2);
             let finished = AtomicUsize::new(0);
             let mut launches = 0;
             let result = read_chunk_with(

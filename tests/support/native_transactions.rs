@@ -34,51 +34,73 @@ const REPLACEMENT_ENTRIES: [&[&str]; 2] = [
     ],
 ];
 
-fn accept_feed_request(listener: &TcpListener) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match listener.accept() {
-            Ok((socket, _)) => return socket,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                assert!(Instant::now() < deadline, "waiting for the feed request");
-                thread::sleep(Duration::from_millis(10));
+// Start each deadline with the sync that will fetch this response. In particular,
+// the offline preview between syncs must neither consume a request nor time out a server.
+fn sync_with_feed(
+    fixture: &Fixture,
+    listener: &TcpListener,
+    prefixes: [&str; 2],
+    fault: Option<&str>,
+) -> std::process::Output {
+    thread::scope(|scope| {
+        let no_request = || {
+            assert_eq!(
+                listener
+                    .accept()
+                    .expect_err("unexpected feed request")
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+        };
+        no_request();
+        let sync = scope.spawn(|| fixture.sync(fault));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        !sync.is_finished(),
+                        "sync exited without requesting the feed"
+                    );
+                    assert!(Instant::now() < deadline, "waiting for the feed request");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept feed request: {error}"),
             }
-            Err(error) => panic!("accept feed request: {error}"),
-        }
-    }
+        };
+        serve_feed(socket, prefixes);
+        let output = sync.join().expect("sync with loopback feed");
+        no_request();
+        output
+    })
 }
 
-fn serve_feeds(listener: &TcpListener) {
-    listener
-        .set_nonblocking(true)
-        .expect("nonblocking listener");
-    for prefixes in [ORIGINAL, REPLACEMENT, REPLACEMENT, REPLACEMENT] {
-        let mut socket = accept_feed_request(listener);
-        let timeout = Some(Duration::from_secs(5));
-        socket.set_read_timeout(timeout).expect("request timeout");
-        socket.set_write_timeout(timeout).expect("response timeout");
-        let mut reader = BufReader::new(&socket);
-        let mut line = String::new();
-        reader.read_line(&mut line).expect("read request line");
-        assert_eq!(line.trim_end(), "GET /feed.txt HTTP/1.1");
-        loop {
-            line.clear();
-            let count = reader
-                .read_line(&mut line)
-                .expect("read feed request headers");
-            if line == "\r\n" {
-                break;
-            }
-            assert!(count > 0, "feed request ended before its headers");
+fn serve_feed(mut socket: TcpStream, prefixes: [&str; 2]) {
+    let timeout = Some(Duration::from_secs(5));
+    socket.set_read_timeout(timeout).expect("request timeout");
+    socket.set_write_timeout(timeout).expect("response timeout");
+    let mut reader = BufReader::new(&socket);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read request line");
+    assert_eq!(line.trim_end(), "GET /feed.txt HTTP/1.1");
+    loop {
+        line.clear();
+        let count = reader
+            .read_line(&mut line)
+            .expect("read feed request headers");
+        if line == "\r\n" {
+            break;
         }
-        let body = format!("{}\n{}\n", prefixes[0], prefixes[1]);
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .expect("send test feed");
+        assert!(count > 0, "feed request ended before its headers");
     }
+    let body = format!("{}\n{}\n", prefixes[0], prefixes[1]);
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("send test feed");
 }
 
 fn cached_prefixes(path: &Path) -> Vec<String> {
@@ -119,7 +141,11 @@ fn read_manifest(path: &Path) -> String {
     read_to_string_with_limit(path, 4096).expect("read remote cache manifest")
 }
 
-fn assert_ipv6_capacity_failure_preserves_state(fixture: &Fixture, manifest_path: &Path) {
+fn assert_ipv6_capacity_failure_preserves_state(
+    fixture: &Fixture,
+    manifest_path: &Path,
+    listener: &TcpListener,
+) {
     let config = fixture.root.path().join("config/config.toml");
     let original = read_to_string_with_limit(&config, 4096).expect("read fixture config");
     let manifest = read_manifest(manifest_path);
@@ -141,7 +167,7 @@ fn assert_ipv6_capacity_failure_preserves_state(fixture: &Fixture, manifest_path
     fs::write(&config, original.replace("[ipset]", "[ipset]\nmaxelem = 4"))
         .expect("reduce capacity for three IPv4 and five IPv6 entries");
     fixture.clear_events();
-    let failed = fixture.sync(None);
+    let failed = sync_with_feed(fixture, listener, REPLACEMENT, None);
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert_eq!(failed.status.code(), Some(1), "{stderr}");
     assert!(
@@ -368,9 +394,11 @@ fn native_ipv4_refill_failure_keeps_ipv6_and_promoted_cache_and_retries() {
         .join("v2/remote")
         .join(kidobo_adapters::http_cache::url_hash_prefix(&url))
         .join("current.json");
-    let server = thread::spawn(move || serve_feeds(&listener));
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
 
-    let initial = fixture.sync(None);
+    let initial = sync_with_feed(&fixture, &listener, ORIGINAL, None);
     assert!(
         initial.status.success(),
         "initial sync: {}",
@@ -386,10 +414,10 @@ fn native_ipv4_refill_failure_keeps_ipv6_and_promoted_cache_and_retries() {
             INITIAL_ENTRIES[index],
         );
     }
-    assert_ipv6_capacity_failure_preserves_state(&fixture, &manifest_path);
+    assert_ipv6_capacity_failure_preserves_state(&fixture, &manifest_path, &listener);
 
     fixture.clear_events();
-    let failed = fixture.sync(Some("apply-ip"));
+    let failed = sync_with_feed(&fixture, &listener, REPLACEMENT, Some("apply-ip"));
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert_eq!(failed.status.code(), Some(1), "{stderr}");
     assert!(
@@ -412,8 +440,7 @@ fn native_ipv4_refill_failure_keeps_ipv6_and_promoted_cache_and_retries() {
     assert_eq!(cached_prefixes(&cache), REPLACEMENT);
 
     fixture.clear_events();
-    let retry = fixture.sync(None);
-    server.join().expect("serve all feed requests");
+    let retry = sync_with_feed(&fixture, &listener, REPLACEMENT, None);
     assert!(
         retry.status.success(),
         "retry: {}",
