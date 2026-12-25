@@ -25,8 +25,9 @@ one place. The commit hook delegates to `commit-check`, which starts the fast ch
 only when needed. The publisher and candidate launcher may call individual recipes
 that perform work directly.
 
-Install a C compiler for bundled AWS-LC and Python 3.11 or later for the
-[license checks](#dependency-licenses). Make `python3` and ShellCheck (tested with 0.9.0)
+Install a C compiler for bundled AWS-LC and Python 3.11 or later for
+[license checks](#dependency-licenses) and [mutation reports](#mutation-results).
+Make `python3` and ShellCheck (tested with 0.9.0)
 available on `PATH`. Review the [release-age policy](dependency-release-age.md)
 before installing tools. If you need Just, run `bash scripts/install-tools.sh just`
 from the checkout root to install the pinned version. Then run the local checks.
@@ -183,7 +184,7 @@ File discovery and hashes cannot detect every condition embedded in source code.
 Run `pytest -q scripts/test_licenses.py` when changing this policy or the notice generator.
 For [performance tooling](../scripts/README.md#performance-checks), run
 `pytest -q scripts/perf/test_measure.py` to verify the comparison rules.
-Only these two test modules require pytest. Normal checks use the Python standard library.
+Only the Python test modules require pytest. Normal checks use the Python standard library.
 
 ## Safety-critical regressions
 
@@ -216,6 +217,27 @@ Mutation execution belongs to the user. Review their reports only after the unmu
 passes reliably. Prioritize `missed` and `timeout`; `unviable` is inconclusive unless it reveals
 dead, over-constrained, or confusing code. Review the [mutation exclusion guidance](mutation-triage.md)
 and inspect [.cargo/mutants.toml](../.cargo/mutants.toml) when reviewing exclusions.
+
+Use `just mutants --workspace` for the nightly workflow. This exact invocation runs each
+mutation against its own package, including the local E2E harness tests. It then checks
+survivors from the core, application and adapter libraries against all four application
+packages, including the CLI integration tests. Each pass runs its own baseline. Neither
+pass launches VMs. Other invocations, including filtered or sharded runs, pass arguments
+directly to cargo-mutants and produce a single report.
+
+Start with `mutants.out/summary.json` and `mutants.out/confirmed-missed.txt` under
+`CARGO_MUTANTS_OUTPUT` (defaulting to the checkout root). The summary counts each mutation
+once, replacing library misses with their confirmation outcomes. The original reports
+remain in `mutants.out/` and `mutants.out/confirmation/mutants.out/`. The latter exists
+only when confirmation is needed. The selection preview can include extra struct-field
+deletions. These are listed separately and retain their first-pass results.
+
+Exit 3 means at least one timeout, 2 means surviving mutations without timeouts and 0
+means neither. Exit 1 indicates an incomplete evaluation, such as a failed baseline or
+unreliable test launch. Inspect the error and raw logs before retrying. When confirmation
+is required, wait for the summary before interpreting the results. Test the reporting
+workflow independently with `pytest -q scripts/test_mutants.py`, which uses a fake Cargo
+executable.
 
 For each relevant result, identify the changed contract and classify the cause: weak assertions,
 missing boundary/error coverage, overly broad mocks, redundant/unreachable code, or equivalent

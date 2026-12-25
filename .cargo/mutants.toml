@@ -1,6 +1,8 @@
 # Run library, binary and integration tests with all features, excluding doctests.
 all_features = true
-additional_cargo_test_args = ["--lib", "--bins", "--tests"]
+# --tests includes test-enabled libraries and binaries. An explicit --lib
+# fails before running any tests when the selected package is binary-only.
+additional_cargo_test_args = ["--tests"]
 # `just mutants` defaults CARGO_MUTANTS_JOBS to 4 for local mutation runs.
 
 # The first three patterns only affect diagnostics. Firewall binary selection

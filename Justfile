@@ -108,11 +108,11 @@ udeps:
     @command -v cargo-udeps >/dev/null || { echo "Missing cargo-udeps. Run just setup udeps." >&2; exit 1; }
     @env RUSTC_BOOTSTRAP=1 cargo udeps --locked --workspace --all-targets --all-features
 
-# Run local mutation tests. Agents must not run this recipe.
+# Run local mutation tests. Use --workspace alone for two passes. Agents must not run this recipe.
 [group('Diagnostics')]
 [positional-arguments]
 mutants *args:
-    @env CARGO_MUTANTS_JOBS="${CARGO_MUTANTS_JOBS:-4}" cargo mutants -vV "$@"
+    @env CARGO_MUTANTS_JOBS="${CARGO_MUTANTS_JOBS:-4}" python3 scripts/mutants.py "$@"
 
 # Build the release binary.
 [group('Release')]

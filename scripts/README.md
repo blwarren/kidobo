@@ -40,8 +40,8 @@ and pinned validation tools. Run `just` or `just --list` to list recipes by grou
 - `just release-notes-check` (required after repository changes and during release validation)
 - `just publish-release minor` (publish the next minor release with required Incus coverage)
 - `just publish-release patch --skip-e2e` (publish the next patch with the [non-E2E gates](#publication))
-- `just mutants`
-- `just mutants --shard 1/4`
+- `just mutants --workspace` (two passes with [consolidated results](../docs/development.md#mutation-results))
+- `just mutants` or `just mutants --shard 1/4` (single pass)
 
 Use `just update` for the lockfile floor, rollback on cooldown failure, and notice
 refresh in addition to Cargo's seven-day minimum. Updates required to fix an actual
