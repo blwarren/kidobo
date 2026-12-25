@@ -316,7 +316,7 @@ pub fn create_ipset(
     runner: &dyn IpsetCommandRunner,
     spec: &IpsetSetSpec,
 ) -> Result<(), IpsetError> {
-    create_set(runner, spec, true)
+    create_set(runner, spec, &spec.set_name, true)
 }
 
 /// Only a successful exclusive create establishes ownership during a switch.
@@ -327,13 +327,14 @@ pub(crate) fn create_missing_for_switch(
     if compatible_set_exists(runner, &spec.set_name, &spec.set_type, spec.family)? {
         return Ok(false);
     }
-    create_set(runner, spec, false)?;
+    create_set(runner, spec, &spec.set_name, false)?;
     Ok(true)
 }
 
 fn create_set(
     runner: &dyn IpsetCommandRunner,
     spec: &IpsetSetSpec,
+    name: &str,
     allow_existing: bool,
 ) -> Result<(), IpsetError> {
     let hashsize = spec.hashsize.to_string();
@@ -342,7 +343,7 @@ fn create_set(
 
     let mut args = vec![
         "create",
-        spec.set_name.as_str(),
+        name,
         &spec.set_type,
         "family",
         spec.family.as_str(),
@@ -382,15 +383,21 @@ pub fn atomic_replace_ipset_values<T: Ord + Display>(
     spec: &IpsetSetSpec,
     entries: &[T],
 ) -> Result<(), IpsetError> {
-    let temp_set_name = generate_temp_set_name(&spec.set_name);
+    let name = generate_temp_set_name(&spec.set_name);
+    create_set(runner, spec, &name, false)?;
+    let temporary = TemporarySet { runner, name };
+    execute_ipset_restore_with_entries(runner, spec, &temporary.name, entries)
+}
 
-    best_effort_destroy_set(runner, &temp_set_name);
+struct TemporarySet<'a> {
+    runner: &'a dyn IpsetCommandRunner,
+    name: String,
+}
 
-    let restore_result = execute_ipset_restore_with_entries(runner, spec, &temp_set_name, entries);
-
-    best_effort_destroy_set(runner, &temp_set_name);
-
-    restore_result
+impl Drop for TemporarySet<'_> {
+    fn drop(&mut self) {
+        best_effort_destroy_set(self.runner, &self.name);
+    }
 }
 
 fn run_checked(
@@ -494,17 +501,6 @@ fn write_restore_script<T: Ord + Display>(
     temp_set_name: &str,
     entries: &[T],
 ) -> Result<(), std::io::Error> {
-    writeln!(
-        writer,
-        "create {} {} family {} hashsize {} maxelem {} timeout {}",
-        temp_set_name,
-        spec.set_type,
-        spec.family.as_str(),
-        spec.hashsize,
-        spec.maxelem,
-        spec.timeout
-    )?;
-
     write_restore_entry_lines(writer, temp_set_name, entries)?;
 
     writeln!(writer, "swap {temp_set_name} {}", spec.set_name)
@@ -744,7 +740,7 @@ mod tests {
             .expect("write restore script");
             assert_eq!(
                 String::from_utf8(script).expect("restore script is utf8"),
-                "create kidobo-temp hash:net family inet hashsize 65536 maxelem 500000 timeout 0\nadd kidobo-temp 10.0.0.0/24\nadd kidobo-temp 203.0.113.0/24\nswap kidobo-temp kidobo\n"
+                "add kidobo-temp 10.0.0.0/24\nadd kidobo-temp 203.0.113.0/24\nswap kidobo-temp kidobo\n"
             );
         }
     }
@@ -951,13 +947,31 @@ mod tests {
     }
 
     #[test]
-    fn atomic_replace_runs_restore_swap_and_destroy_paths() {
+    fn atomic_replace_does_not_touch_a_colliding_temporary_set() {
         let runner = MockRunner::new(vec![
             Ok(CommandResult {
                 status: ProcessStatus::Exited(1),
                 stdout: String::new(),
-                stderr: "The set with the given name does not exist".to_string(),
-            }), // expected absent temporary set
+                stderr: "set already exists".to_string(),
+            }),
+            Ok(ok(0)),
+            Ok(ok(0)),
+        ]);
+
+        let result =
+            atomic_replace_ipset_values(&runner, &test_spec(IpsetFamily::Inet), &["10.0.0.0/24"]);
+        assert!(matches!(result, Err(IpsetError::CommandFailed { .. })));
+        let invocations = runner.invocations();
+        assert_eq!(invocations.len(), 1);
+        assert_eq!(invocations[0].1[0], "create");
+        assert!(!invocations[0].1.iter().any(|arg| arg == "-exist"));
+        assert_eq!(runner.restore_scripts(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn atomic_replace_runs_restore_swap_and_destroy_paths() {
+        let runner = MockRunner::new(vec![
+            Ok(ok(0)), // exclusive temporary set create
             Ok(ok(0)), // restore
             Ok(ok(0)), // final destroy
         ]);
@@ -981,10 +995,17 @@ mod tests {
         let invocations = runner.invocations();
         assert_eq!(invocations.len(), 3);
         assert_eq!(invocations[0].0, "ipset");
-        assert_eq!(invocations[0].1[0], "destroy");
+        assert_eq!(invocations[0].1[0], "create");
         let temp_name = &invocations[0].1[1];
         assert!(temp_name.starts_with("kidobo-"));
         assert_eq!(temp_name.len(), 15);
+        assert_eq!(
+            &invocations[0].1[2..],
+            [
+                "hash:net", "family", "inet", "hashsize", "65536", "maxelem", "500000", "timeout",
+                "0"
+            ]
+        );
         assert_eq!(invocations[1].1[0], "restore");
         assert_eq!(invocations[1].1[1], "-file");
         assert_eq!(invocations[2].1, vec!["destroy", temp_name]);
@@ -1000,8 +1021,7 @@ mod tests {
         assert_eq!(
             scripts[0],
             format!(
-                "create {temp_name} hash:net family inet hashsize 65536 maxelem 500000 timeout 0\n\
-                 add {temp_name} 10.0.0.0/24\n\
+                "add {temp_name} 10.0.0.0/24\n\
                  add {temp_name} 198.51.100.7/32\n\
                  swap {temp_name} kidobo\n"
             )
@@ -1015,9 +1035,48 @@ mod tests {
     }
 
     #[test]
+    fn temporary_cleanup_failure_preserves_the_swap_result() {
+        let failure = |message: &str| {
+            Ok(CommandResult {
+                status: ProcessStatus::Exited(1),
+                stdout: String::new(),
+                stderr: message.to_owned(),
+            })
+        };
+        for swapped in [true, false] {
+            let runner = MockRunner::new(vec![
+                Ok(ok(0)),
+                if swapped {
+                    Ok(ok(0))
+                } else {
+                    failure("swap failed")
+                },
+                failure("busy"),
+            ]);
+            let result = atomic_replace_ipset_values(
+                &runner,
+                &test_spec(IpsetFamily::Inet),
+                &["192.0.2.0/24"],
+            );
+            if swapped {
+                result.expect("cleanup is best effort");
+            } else {
+                assert!(
+                    result
+                        .expect_err("swap failed")
+                        .to_string()
+                        .contains("swap failed")
+                );
+            }
+            let invocations = runner.invocations();
+            assert_eq!(invocations[2].1, ["destroy", &invocations[0].1[1]]);
+        }
+    }
+
+    #[test]
     fn atomic_replace_attempts_final_destroy_after_restore_failure() {
         let runner = MockRunner::new(vec![
-            Ok(ok(0)), // best-effort stale temp destroy
+            Ok(ok(0)), // exclusive temporary set create
             Ok(CommandResult {
                 status: ProcessStatus::Exited(1),
                 stdout: String::new(),

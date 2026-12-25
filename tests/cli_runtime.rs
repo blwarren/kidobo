@@ -1797,7 +1797,9 @@ fn sync_full_families_emit_supported_restore_entries() {
     );
     let fake_sudo = write_fake_sudo_script(&root);
     let restore_log = root.path().join("restore.log");
+    let command_log = root.path().join("commands.log");
     let output = kidobo_with_root_command(root.path(), &["sync"])
+        .env("KIDOBO_TEST_SUDO_LOG", &command_log)
         .env(
             "PATH",
             path_with_bin_prefix(fake_sudo.parent().expect("bin")),
@@ -1823,13 +1825,21 @@ fn sync_full_families_emit_supported_restore_entries() {
         entries,
         vec!["::/1", "8000::/1", "0.0.0.0/1", "128.0.0.0/1"]
     );
-    let creates: Vec<_> = scripts
+    let commands = read_to_string_with_limit(&command_log, 65536).expect("ipset commands");
+    let swaps: Vec<_> = scripts
         .lines()
-        .filter(|line| line.starts_with("create "))
+        .filter_map(|line| line.strip_prefix("swap "))
         .collect();
-    assert_eq!(creates.len(), 2);
-    assert!(creates[0].contains("hash:net family inet6 "));
-    assert!(creates[1].contains("hash:net family inet "));
+    assert_eq!(swaps.len(), 2);
+    for (swap, family) in swaps.iter().zip(["inet6", "inet"]) {
+        let (temporary, _) = swap.split_once(' ').expect("temporary and managed names");
+        assert!(
+            commands.contains(&format!(
+                "ipset create {temporary} hash:net family {family} "
+            )),
+            "{commands}"
+        );
+    }
 }
 
 #[cfg(unix)]

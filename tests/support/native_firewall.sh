@@ -129,7 +129,7 @@ nft() {
 }
 
 ipset() {
-    local name=${2:-} family restore chain
+    local name=${2:-} family restore chain temporary destination
     case "$1" in
         version) printf 'ipset fixture\n' ;;
         list)
@@ -148,11 +148,12 @@ ipset() {
         restore)
             [[ "$2" == -file ]] || unexpected "$@"
             restore=$3
-            name=$(sed -n 's/^swap [^ ]* \([^ ]*\)$/\1/p' "$restore")
-            [[ "$fault" != "restore-set-$name" ]] || fail "injected ipset restore failure for $name"
-            [[ -f "$state/set-$name" ]] || fail 'missing ipset swap destination'
-            read -r family < "$state/set-$name"
-            { printf '%s\n' "$family"; cat "$restore"; } > "$state/set-$name" ;;
+            read -r _ temporary destination < <(sed -n '/^swap /p' "$restore")
+            [[ "$fault" != "restore-set-$destination" ]] || fail "injected ipset restore failure for $destination"
+            [[ -f "$state/set-$temporary" && -f "$state/set-$destination" ]] || fail 'missing ipset swap source or destination'
+            read -r family < "$state/set-$temporary"
+            cp "$state/set-$destination" "$state/set-$temporary"
+            { printf '%s\n' "$family"; cat "$restore"; } > "$state/set-$destination" ;;
         destroy)
             [[ -f "$state/set-$name" ]] || fail 'The set with the given name does not exist'
             event destroy-set "$name"
