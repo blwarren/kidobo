@@ -167,6 +167,79 @@ UNIT
   esac
 }
 
+read_iptables_variant() {
+  local family=$1 tool=$2 version
+  local -n result=$3
+  version=$(sudo -n "$tool" -V) || fail "cannot identify $family $tool variant"
+  case "$version" in
+    *' (legacy)') result=legacy ;;
+    *' (nf_tables)') result=nf_tables ;;
+    *) fail "unknown $family $tool variant: $version" ;;
+  esac
+}
+
+set_iptables_alternative() {
+  local family=$1 tool=$2 suffix=$3 manager=alternatives listing path
+  command -v alternatives >/dev/null || manager=update-alternatives
+  listing=$(LC_ALL=C "$manager" --display "$tool") || fail "cannot list $family $tool alternatives"
+  # Use the registered path. Resolving the symlink would name the multicall binary.
+  while read -r path _; do
+    if [[ $path == /*/"$tool-$suffix" ]]; then
+      "$manager" --set "$tool" "$path" || fail "cannot select $family $path"
+      return
+    fi
+  done <<< "$listing"
+  fail "no registered $family $tool-$suffix alternative"
+}
+
+select_iptables_variants() {
+  local requested=default package tool family selected suffix
+  for package in "$@"; do
+    case "$package" in
+      iptables-legacy) requested=legacy; break ;;
+      iptables-nft) requested=nf_tables ;;
+    esac
+  done
+  # Native migration must not leave a legacy filter table that the final
+  # uninstall would have to inspect with tools deliberately hidden from PATH.
+  if [[ -f "$PREPARED/native-nftables" ]]; then requested=nf_tables; fi
+  printf 'iptables_requested=%s\n' "$requested" >> "$PREPARED/provision.txt"
+  for tool in iptables ip6tables; do
+    if [[ $tool == iptables ]]; then family=IPv4; else family=IPv6; fi
+    read_iptables_variant "$family" "$tool" selected
+    if [[ $requested != default && $selected != "$requested" ]]; then
+      if [[ $requested == legacy ]]; then suffix=legacy; else suffix=nft; fi
+      set_iptables_alternative "$family" "$tool" "$suffix"
+      read_iptables_variant "$family" "$tool" selected
+      [[ $selected == "$requested" ]] || fail "$family $tool still uses $selected after selecting $requested"
+    fi
+    printf '%s_selected=%s\n' "$tool" "$selected" >> "$PREPARED/provision.txt"
+  done
+}
+
+verify_iptables_family() {
+  local family=$1 tool=$2 tables=$3 selected expected alternate
+  expected=$(sed -n "s/^${tool}_selected=//p" "$PREPARED/provision.txt")
+  read_iptables_variant "$family" "$tool" selected
+  [[ $selected == "$expected" ]] || fail "$family $tool uses $selected after reboot, expected $expected"
+  sudo -n "$tool" -w 5 -S >/dev/null || fail "default $family iptables backend is unavailable ($tool, $selected)"
+
+  # Match Kidobo's per-family discovery. Probing an unused legacy variant
+  # with -S could itself create a filter table.
+  if [[ $selected == legacy ]]; then
+    alternate=$tool-nft
+  elif [[ ! -e "$tables" ]]; then
+    return 0
+  elif grep -Fxq filter "$tables"; then
+    [[ ! -f "$PREPARED/native-nftables" ]] || fail "$family legacy filter table requires $tool-legacy during native-only cleanup"
+    alternate=$tool-legacy
+  else
+    [[ $? == 1 ]] || fail "cannot inspect $family legacy tables at $tables"
+    return 0
+  fi
+  sudo -n "$alternate" -w 5 -S >/dev/null || fail "$family $selected requires a working $alternate"
+}
+
 verify_running_kernel() {
   local actual module
   actual=$(uname -r)
@@ -180,13 +253,13 @@ create table ip6 kidobo_e2e_probe
 create chain ip6 kidobo_e2e_probe input { type filter hook input priority -1; policy accept; }
 add rule ip6 kidobo_e2e_probe input ct direction reply ct state established,related return
 NFT
-    return
+  else
+    for module in ip_set xt_set ip_set_hash_net; do
+      modprobe "$module" || fail "required module $module cannot be loaded for running kernel $actual"
+    done
   fi
-  for module in ip_set xt_set ip_set_hash_net; do
-    modprobe "$module" || fail "required module $module cannot be loaded for running kernel $actual"
-  done
-  iptables -w 5 -S >/dev/null || fail 'default IPv4 iptables backend is unavailable'
-  ip6tables -w 5 -S >/dev/null || fail 'default IPv6 iptables backend is unavailable'
+  verify_iptables_family IPv4 iptables /proc/self/net/ip_tables_names
+  verify_iptables_family IPv6 ip6tables /proc/self/net/ip6_tables_names
 }
 
 finish_selinux() {
@@ -259,9 +332,14 @@ environment = {
     'architecture': os.uname().machine,
     'kernel': os.uname().release,
     'selinux': subprocess.check_output(['getenforce'], text=True).strip() if shutil.which('getenforce') else 'unavailable',
+    'iptables_requested': values['iptables_requested'],
     'iptables_backend': subprocess.check_output(['iptables', '--version'], text=True).strip(),
     'ip6tables_backend': subprocess.check_output(['ip6tables', '--version'], text=True).strip(),
 }
+for tool in ('iptables', 'ip6tables'):
+    selected = values[f'{tool}_selected']
+    if not environment[f'{tool}_backend'].endswith(f' ({selected})'):
+        sys.exit(f'{tool} resolved a different variant outside sudo')
 if (prepared / 'native-nftables').is_file():
     environment['firewall_backend'] = 'nftables'
     environment['nftables_version'] = subprocess.check_output(['nft', '--version'], text=True).strip()
@@ -410,9 +488,10 @@ provision_main() {
       record_packages "$family" "$PREPARED/packages.txt"
       e2e_check_pass "required commands available; $family package inventory recorded"
       if [[ "$mode" == --prepare ]]; then
-        e2e_check_start 'operating system upgrade' 'upgrade reuses fresh provisioning metadata; package transaction and inventory succeed'
+        e2e_check_start 'operating system upgrade' 'upgrade, inventory and firewall variant selection succeed'
         upgrade_operating_system "$family"
-        e2e_check_pass "OS upgrade completed for $family; refreshed inventory recorded"
+        select_iptables_variants "$@"
+        e2e_check_pass "OS upgrade completed for $family; inventory and firewall selections recorded"
         e2e_check_start 'guest security preparation' 'requested security transition prepared for reboot'
         prepare_selinux "$family" "$selinux"
         e2e_check_pass "requested_selinux=$selinux; relabel_scheduled=$(<"$PREPARED/relabel-scheduled")"

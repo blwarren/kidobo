@@ -253,6 +253,7 @@ elif operation == "exec":
                     "missing-module": "required module ip_set cannot be loaded for running kernel fixture-kernel",
                     "ipv4-backend": "default IPv4 iptables backend is unavailable",
                     "ipv6-backend": "default IPv6 iptables backend is unavailable",
+                    "missing-alternate-tool": "IPv6 legacy requires a working ip6tables-nft",
                 }
                 if scenario in failures and vm.endswith("-secondary"):
                     checks = json.loads((state / "checks.json").read_text())["profiles"]["preparation"][phase]
@@ -566,6 +567,10 @@ fn required_capability_failures_do_not_suppress_other_target_lifecycles() {
             "ipv6-backend",
             "default IPv6 iptables backend is unavailable",
         ),
+        (
+            "missing-alternate-tool",
+            "IPv6 legacy requires a working ip6tables-nft",
+        ),
     ] {
         let mut fixture = Fixture::new(scenario, true);
         fixture.config.distros.swap(0, 1);
@@ -575,6 +580,21 @@ fn required_capability_failures_do_not_suppress_other_target_lifecycles() {
         let events = fixture.events();
         assert!(events.contains(&format!("start {RUN_ID}-primary")));
         assert!(!events.contains(&format!("start {RUN_ID}-secondary")));
+        assert!(!events.contains(&format!("validate {RUN_ID}-secondary")));
+        let event_position = |phase| {
+            events
+                .iter()
+                .position(|event| event == &format!("{phase} {RUN_ID}-secondary"))
+                .unwrap_or_else(|| panic!("missing {phase}: {events:?}"))
+        };
+        assert!(
+            event_position("reboot") < event_position("kernel"),
+            "{events:?}"
+        );
+        assert!(
+            event_position("kernel") < event_position("delete"),
+            "{events:?}"
+        );
         for id in ["primary", "secondary"] {
             assert!(events.contains(&format!("delete {RUN_ID}-{id}")));
             assert_eq!(fixture.result(id)["cleanup_error"], Value::Null);

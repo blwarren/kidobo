@@ -221,10 +221,26 @@ generate initramfs files.
 
 Before installation, both lanes require network readiness, the requested SELinux mode, and a
 guest free of pre-existing Kidobo state. The iptables lane loads `ip_set`, `xt_set`, and
-`ip_set_hash_net` and checks `iptables` and `ip6tables`. The native nftables lane checks
-IPv4 and IPv6 kernel support for nftables rules with conntrack. Native guests also have iptables
-tools available for migration checks. The harness records running kernel versions before and
-after preparation and after application reboot, along with package inventories.
+`ip_set_hash_net`. The native nftables lane checks IPv4 and IPv6 kernel support for nftables
+rules with conntrack. The harness records running kernel versions before and after preparation
+and after application reboot, along with package inventories.
+
+The [matrix package list](../config/e2e.toml) determines the variant for the iptables lane.
+Debian and Ubuntu request `iptables` and use the distribution default. Fedora 44/45 and
+AlmaLinux 9 request both `iptables-legacy` and `iptables-nft`. Listing `iptables-legacy`
+selects legacy coverage. AlmaLinux 10 requests `iptables-nft` alone.
+
+In the native lane, every guest uses nft-backed iptables for migration. This keeps the
+unrelated test rules out of the legacy filter tables so native-only uninstall can inspect
+the firewall with iptables tools hidden.
+
+After the OS upgrade, preparation selects registered alternatives only when needed. After
+reboot it verifies both families independently through noninteractive sudo. A legacy alias
+requires the corresponding `-nft` tool. An nft-backed alias requires the `-legacy` tool if
+that family has a legacy `filter` table. Such a table prevents native-only testing and fails
+native preparation. The harness leaves existing rules intact. For selection or probe failures,
+check the guest transcript. Successful preparation records `iptables_requested`,
+`iptables_backend`, and `ip6tables_backend` in the target results.
 
 Vendor guests receive the agent and cloud-init configuration disks before first boot. Cloud-init
 installs the Incus-provided agent and the bounded SELinux label accommodation. Preparation waits
@@ -305,9 +321,9 @@ The candidate lane covers initialization, configuration preservation, offline in
 IPv4/IPv6 blocked and allowed traffic, safelists, source edits, systemd/timers, reboot recovery,
 failure preservation, upgrade, flush, and uninstall. Network namespaces and deterministic HTTP/IRR
 fixtures live inside guests. ASN checks execute packaged `bgpq4` against the local fixture.
-External IRR availability is outside the gate. The iptables lane retains each target's installed
-iptables backend. The native lane also provisions the distro's `nftables` package, validates
-native IPv4 and IPv6 kernel support, and runs native-only sync, inspection, and uninstall with
+External IRR availability is outside the gate. Both lanes use the variants selected during
+[guest preparation](#guest-preparation). The native lane also provisions the distro's
+`nftables` package, validates native IPv4 and IPv6 kernel support, and runs sync, inspection and uninstall with
 iptables tools absent from the application command path. It exercises reply-only behavior on
 open TCP sessions and verifies candidate migration to nftables and back through live rules,
 set membership, packet counters, and preserved saved bans. The native refresh check widens and

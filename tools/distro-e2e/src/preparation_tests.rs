@@ -1,5 +1,5 @@
 //! Guest preparation regressions source the provisioning script with isolated paths and commands.
-use super::{read_text, tests::TestDir};
+use super::{Config, Distro, read_text, tests::TestDir};
 use std::fs;
 use std::process::{Command, Output};
 
@@ -9,6 +9,7 @@ fn provision_fixture() -> TestDir {
     for dir in [
         "prepared",
         "etc/selinux",
+        "proc/self/net",
         "proc/sys/kernel/random",
         "var/log",
     ] {
@@ -22,6 +23,7 @@ fn provision_fixture() -> TestDir {
         "/var/",
         "/usr/local/bin/kidobo",
         "/usr/bin/kidobo",
+        "/proc/self/net/",
         "/proc/sys/kernel/random/boot_id",
         "/.autorelabel",
     ] {
@@ -65,8 +67,11 @@ source "$FIXTURE_ROOT/provision.sh"
 uname() {{ printf '6.12.0-old\n'; }}
 probe() {{ printf '%s\n' "$1" >> "$PREPARED/probes"; [[ "$1" != '{failure}' ]]; }}
 modprobe() {{ probe "$1"; }}
-iptables() {{ probe iptables; }}
-ip6tables() {{ probe ip6tables; }}
+printf 'iptables_selected=nf_tables\nip6tables_selected=nf_tables\n' > "$PREPARED/provision.txt"
+sudo() {{
+  [[ $1 == -n ]] || exit 98
+  if [[ $3 == -V ]]; then printf '%s v1.8.11 (nf_tables)\n' "$2"; else probe "$2"; fi
+}}
 verify_running_kernel
 "#
         );
@@ -92,6 +97,286 @@ verify_running_kernel
 }
 
 #[test]
+fn firewall_probes_follow_each_family_and_reject_missing_or_unusable_tools() {
+    for (v4, v6, table, missing, expected) in [
+        (
+            "legacy",
+            "nf_tables",
+            "",
+            "iptables-nft",
+            "IPv4 legacy requires a working iptables-nft",
+        ),
+        (
+            "nf_tables",
+            "legacy",
+            "",
+            "ip6tables-nft",
+            "IPv6 legacy requires a working ip6tables-nft",
+        ),
+        (
+            "nf_tables",
+            "nf_tables",
+            "ip",
+            "iptables-legacy",
+            "IPv4 nf_tables requires a working iptables-legacy",
+        ),
+        (
+            "nf_tables",
+            "nf_tables",
+            "ip6",
+            "ip6tables-legacy",
+            "IPv6 nf_tables requires a working ip6tables-legacy",
+        ),
+        ("legacy", "nf_tables", "ip6", "", ""),
+        ("nf_tables", "nf_tables", "", "", ""),
+        (
+            "nf_tables",
+            "other",
+            "",
+            "",
+            "unknown IPv6 ip6tables variant",
+        ),
+    ] {
+        let temp = provision_fixture();
+        let root = temp.path();
+        fs::write(
+            root.join("prepared/provision.txt"),
+            format!("iptables_selected={v4}\nip6tables_selected={v6}\n"),
+        )
+        .expect("selected aliases");
+        fs::write(root.join("proc/self/net/ip_tables_names"), "nat\n")
+            .expect("unrelated legacy table");
+        if !table.is_empty() {
+            fs::write(
+                root.join(format!("proc/self/net/{table}_tables_names")),
+                "nat\nfilter\n",
+            )
+            .expect("legacy filter");
+        }
+        let body = format!(
+            r#"
+source "$FIXTURE_ROOT/provision.sh"
+modprobe() {{ :; }}
+sudo() {{
+  [[ $1 == -n ]] || exit 98
+  case "$2 $3" in
+    'iptables -V') echo 'iptables v1.8.11 ({v4})' ;;
+    'ip6tables -V') echo 'ip6tables v1.8.11 ({v6})' ;;
+    *)
+      [[ "$3 $4 $5" == '-w 5 -S' ]] || exit 99
+      echo "$2" >> "$PREPARED/probes"
+      [[ $2 != '{missing}' ]] ;;
+  esac
+}}
+verify_running_kernel
+"#
+        );
+        let output = run(root, &body);
+        if expected.is_empty() {
+            assert!(output.status.success(), "{output:?}");
+            let probes = read_text(&root.join("prepared/probes")).expect("firewall probes");
+            let expected = if v4 == "legacy" {
+                "iptables\niptables-nft\nip6tables\nip6tables-legacy\n"
+            } else {
+                "iptables\nip6tables\n"
+            };
+            assert_eq!(probes, expected);
+        } else {
+            assert_eq!(output.status.code(), Some(1), "{expected}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(expected),
+                "{output:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn matrix_packages_select_legacy_for_iptables_and_nft_for_native_migration() {
+    let config: Config = toml_edit::de::from_str(include_str!("../../../config/e2e.toml"))
+        .expect("production matrix");
+    for target in &config.distros {
+        let legacy = matches!(
+            target.id.as_str(),
+            "fedora-44" | "fedora-45" | "almalinux-9"
+        );
+        for native in [false, true] {
+            let temp = provision_fixture();
+            let root = temp.path();
+            let output = prepare_firewall(root, target, native, "normal");
+            assert!(
+                output.status.success(),
+                "{} native={native}: {output:?}",
+                target.id
+            );
+            let environment: serde_json::Value = serde_json::from_str(
+                &read_text(&root.join("prepared/environment.json")).expect("guest evidence"),
+            )
+            .expect("environment");
+            let expected = if native || target.id == "almalinux-10" {
+                "nf_tables"
+            } else if legacy {
+                "legacy"
+            } else {
+                "default"
+            };
+            assert_eq!(environment["iptables_requested"], expected, "{}", target.id);
+            let variant = if legacy && !native {
+                "legacy"
+            } else {
+                "nf_tables"
+            };
+            for tool in ["iptables", "ip6tables"] {
+                assert_eq!(
+                    environment[format!("{tool}_backend")],
+                    format!("{tool} v1.8.11 ({variant})")
+                );
+            }
+            assert_eq!(
+                environment["firewall_backend"],
+                if native { "nftables" } else { "iptables" }
+            );
+            assert_eq!(
+                root.join("changed").exists(),
+                legacy || (native && target.family == "apt")
+            );
+        }
+    }
+}
+
+#[test]
+fn firewall_selection_failures_stop_preparation_without_repair() {
+    let config: Config = toml_edit::de::from_str(include_str!("../../../config/e2e.toml")).unwrap();
+    let target = config.distros.iter().find(|t| t.id == "fedora-44").unwrap();
+    for (fault, native, expected) in [
+        (
+            "unregistered",
+            false,
+            "no registered IPv4 iptables-legacy alternative",
+        ),
+        ("refused", false, "cannot select IPv4"),
+        ("ignored", true, "IPv4 iptables still uses legacy"),
+        (
+            "changed",
+            false,
+            "IPv6 ip6tables uses nf_tables after reboot, expected legacy",
+        ),
+        (
+            "filter",
+            true,
+            "IPv6 legacy filter table requires ip6tables-legacy during native-only cleanup",
+        ),
+    ] {
+        let temp = provision_fixture();
+        let output = prepare_firewall(temp.path(), target, native, fault);
+        assert_eq!(output.status.code(), Some(1), "{fault}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{fault}: {output:?}"
+        );
+        assert!(!temp.path().join("prepared/environment.json").exists());
+    }
+}
+
+fn prepare_firewall(root: &std::path::Path, target: &Distro, native: bool, fault: &str) -> Output {
+    // Keep even the Python environment collector on a private command path.
+    let script = r#"
+source "$FIXTURE_ROOT/provision.sh"
+mkdir "$FIXTURE_ROOT/bin"
+for name in install cp sed grep date touch uname python3; do
+  ln -s "$(command -v "$name")" "$FIXTURE_ROOT/bin/$name"
+done
+for name in iptables ip6tables nft; do
+  cat > "$FIXTURE_ROOT/bin/$name" <<'TOOL'
+#!/bin/bash
+tool=${0##*/}
+case "$tool $*" in
+  'nft --check --file -'|'nft --version') echo 'nftables v1.1.0' ;;
+  *' -V'|*' --version') echo "$tool v1.8.11 ($(<"$FIXTURE_ROOT/$tool"))" ;;
+  *' -w 5 -S') exit 0 ;;
+  *) exit 95 ;;
+esac
+TOOL
+  chmod +x "$FIXTURE_ROOT/bin/$name"
+done
+export PATH="$FIXTURE_ROOT/bin"
+require_guest() { :; }
+wait_for_network() { :; }
+install_dependencies() {
+  case "$1" in
+    dnf*) [[ " $* " == *' iptables-nft '* && " $* " != *' iptables '* ]] || exit 96 ;;
+    apt) [[ " $* " == *' iptables '* ]] || exit 97 ;;
+  esac
+}
+record_packages() { echo inventory > "$2"; }
+upgrade_operating_system() {
+  # Simulate both possible installation orders, with initially wrong aliases
+  # on the guests that have both RPMs.
+  local initial=nf_tables
+  if [[ -f "$PREPARED/native-nftables" && ($dual == yes || $apt == yes) ]]; then initial=legacy; fi
+  echo "$initial" > "$FIXTURE_ROOT/iptables"
+  echo "$initial" > "$FIXTURE_ROOT/ip6tables"
+}
+fake_alternatives() {
+  [[ ! -f "$FIXTURE_ROOT/rebooted" ]] || exit 98
+  case "$1" in
+    --display)
+      echo "link currently points to /usr/bin/$2-nft"
+      if [[ $FAULT != unregistered ]]; then echo "/usr/sbin/$2-legacy - priority 10"; fi
+      echo "/usr/bin/$2-nft - priority 10" ;;
+    --set)
+      [[ $FAULT != refused ]] || return 1
+      [[ $FAULT != ignored ]] || return 0
+      case "$3" in
+        "/usr/sbin/$2-legacy") echo legacy > "$FIXTURE_ROOT/$2" ;;
+        "/usr/bin/$2-nft") echo nf_tables > "$FIXTURE_ROOT/$2" ;;
+        *) exit 99 ;;
+      esac
+      # A single alternatives group may also select the IPv6 binary.
+      if [[ $dual == yes ]]; then
+        [[ $2 == iptables ]] || exit 93
+        cp "$FIXTURE_ROOT/iptables" "$FIXTURE_ROOT/ip6tables"
+      fi
+      touch "$FIXTURE_ROOT/changed" ;;
+  esac
+}
+modprobe() { [[ ! -f "$PREPARED/native-nftables" ]]; }
+sudo() {
+  [[ $1 == -n ]] || exit 94
+  shift
+  if [[ $1 == *-nft ]]; then [[ $dual == yes && "$2 $3 $4" == '-w 5 -S' ]]; else "$@"; fi
+}
+dual=no
+if [[ " $* " == *' iptables-legacy '* ]]; then dual=yes; fi
+apt=no
+if [[ $1 == apt ]]; then
+  apt=yes
+  update-alternatives() { fake_alternatives "$@"; }
+else
+  alternatives() { fake_alternatives "$@"; }
+fi
+provision_main --prepare "$@"
+touch "$FIXTURE_ROOT/rebooted"
+case "$FAULT" in
+  changed) echo nf_tables > "$FIXTURE_ROOT/ip6tables" ;;
+  filter) echo filter > "$FIXTURE_ROOT/proc/self/net/ip6_tables_names" ;;
+esac
+validate_environment
+"#;
+    let mut command = Command::new("bash");
+    command.args(["-c", script, "guest", &target.family, "image-default"]);
+    if native {
+        command.arg("--native-nftables");
+    }
+    command
+        .args(&target.packages)
+        .env("FIXTURE_ROOT", root)
+        .env("FAULT", fault)
+        .output()
+        .expect("run isolated guest provisioning")
+}
+
+#[test]
 fn fresh_preparation_leaves_kernel_selection_to_the_distribution() {
     let temp = provision_fixture();
     let body = r#"
@@ -99,6 +384,7 @@ source "$FIXTURE_ROOT/provision.sh"
 require_guest() { :; }
 wait_for_network() { :; }
 install_dependencies() { printf 'dependencies\n' >> "$FIXTURE_ROOT/events"; }
+sudo() { [[ $1 == -n && $3 == -V ]] || exit 98; printf '%s v1.8.11 (nf_tables)\n' "$2"; }
 upgrade_operating_system() { printf 'upgrade\n' >> "$FIXTURE_ROOT/events"; }
 record_packages() { printf 'kernel-core=6.12.0-new\n' > "$2"; }
 uname() { printf '6.12.0-old\n'; }
