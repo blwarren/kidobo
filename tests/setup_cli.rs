@@ -158,6 +158,56 @@ fn unchanged_setup_rejects_a_comment_edit_made_after_review() {
 }
 
 #[test]
+fn setup_rejects_configuration_changes_during_input_collection() {
+    let edited = EXISTING_CONFIG.replace("'custom'", "'external'");
+    let created = format!(
+        "# created during setup\n{}",
+        kidobo_app::init::DEFAULT_CONFIG_TEMPLATE
+    );
+    for (exists, external_contents) in [(true, edited), (false, created)] {
+        let fixture = Fixture::new(EXISTING_CONFIG, "");
+        let path = fixture.root().join("config/config.toml");
+        if !exists {
+            fs::remove_file(&path).expect("start with missing config");
+        }
+        let missing_files = ["data/blocklist.txt", "data/temporary-bans.toml"];
+        for file in missing_files {
+            fs::remove_file(fixture.root().join(file)).expect("leave file for setup to provision");
+        }
+        let output = fixture
+            .spawn(&["setup"], 100, OutputDestination::Terminal, &[])
+            .respond_to_all_with(
+                &[
+                    (IPV6_PROMPT, "\n"),
+                    (FEED_PROMPT, "\n"),
+                    (ALLOW_PROMPT, "\n"),
+                ],
+                |prompt| {
+                    if prompt == ALLOW_PROMPT {
+                        fs::write(&path, &external_contents).expect("change config during setup");
+                    }
+                },
+            );
+
+        assert_eq!(output.status.code(), Some(1), "{exists}: {output:?}");
+        assert!(
+            output.stderr.contains("configuration changed"),
+            "{output:?}"
+        );
+        assert!(
+            !output.stdout.contains("Review before saving"),
+            "{output:?}"
+        );
+        assert_eq!(config(&fixture), external_contents);
+        for file in missing_files {
+            assert!(!fixture.root().join(file).exists(), "unexpected {file}");
+        }
+        assert!(!fixture.root().join("systemd/system").exists());
+        assert_eq!(fixture.tool_log(), "");
+    }
+}
+
+#[test]
 fn setup_saves_reviewed_values_runs_doctor_then_allows_first_sync_decline() {
     let fixture = Fixture::new(EXISTING_CONFIG, "");
     let responses = setup_responses("y\n", Some("n\n"));

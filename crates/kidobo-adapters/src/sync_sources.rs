@@ -635,6 +635,37 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_enforces_capacity_across_feed_boundaries() {
+        let ip = |address| kidobo_core::network::parse_ip_cidr_strict(address).expect("fixture");
+        let first = ip("192.0.2.2");
+        let interleaved = ip("192.0.2.3");
+        let second = ip("192.0.2.4");
+        let last = ip("192.0.2.5");
+
+        let mut aggregate = super::RemoteAggregate::default();
+        aggregate.add(vec![first], 2).expect("first feed");
+        aggregate.add(vec![second], 2).expect("disjoint at limit");
+        assert_eq!(aggregate.finish(), [first, second]);
+
+        let mut aggregate = super::RemoteAggregate::default();
+        aggregate.add(vec![first, second], 3).expect("first feed");
+        aggregate
+            .add(vec![second, last], 3)
+            .expect("shared boundary counts once");
+        assert_eq!(aggregate.finish(), [first, second, last]);
+
+        let mut aggregate = super::RemoteAggregate::default();
+        aggregate.add(vec![first, second], 2).expect("first feed");
+        assert!(matches!(
+            aggregate.add(vec![first, interleaved], 2),
+            Err(kidobo_app::AppError::SourceAggregateBudgetExceeded {
+                entries: 3,
+                limit: 2
+            })
+        ));
+    }
+
+    #[test]
     fn temporary_ip_provider_uses_shared_cutoff_and_keeps_active_families_separate() {
         use kidobo_app::source::{SyncSourceContext, SyncSourceProvider};
         use kidobo_core::network::parse_ip_cidr_token;
@@ -969,6 +1000,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cancellation_skips_pending_urls_in_the_same_chunk() {
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let urls = ["https://example.test/first", "https://example.test/second"];
+        let results = super::collect_remote_chunk(
+            &urls,
+            1,
+            &cancelled,
+            || Ok(()),
+            |_| cancelled.store(true, Ordering::SeqCst),
+        )
+        .expect("join worker");
+
+        assert_eq!(results, [(0, urls[0], ())]);
     }
 
     #[test]

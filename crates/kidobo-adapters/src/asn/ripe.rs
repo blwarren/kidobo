@@ -400,6 +400,23 @@ mod tests {
             *response.pointer_mut(path).expect("fixture field") = value;
             parse(response.to_string().as_bytes(), 213_412, NOW).expect_err(path);
         }
+        for prefix in ["::/0", "2001:db8::1/128", "fc00::/7"] {
+            let mut response = example();
+            response["data"]["counts"]["v6"]["originating"] = json!(1);
+            response["data"]["prefixes"]["v6"]["originating"] = json!([prefix]);
+            assert!(
+                matches!(
+                    parse(response.to_string().as_bytes(), 213_412, NOW),
+                    Err(super::RipeError::Invalid(
+                        "unexpected family or unfiltered prefix"
+                    ))
+                ),
+                "{prefix}"
+            );
+        }
+        let (_, snapshot) =
+            parse(example().to_string().as_bytes(), 213_412, SNAPSHOT).expect("current snapshot");
+        assert_eq!(snapshot.query_time, SNAPSHOT);
         parse(example().to_string().as_bytes(), 213_412, SNAPSHOT - 1)
             .expect_err("future snapshot");
         let mut invalid = example();

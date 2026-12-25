@@ -788,6 +788,16 @@ fn assert_native_migration_retry(fault: &str, reason: &str) {
 
 #[test]
 fn migration_to_iptables_preserves_native_until_both_legacy_families_verify() {
+    for fault in [
+        "verify-legacy-ip6",
+        "verify-shadowed-jump-ip6",
+        "verify-residual-stage-ip6",
+    ] {
+        assert_iptables_migration_retry(fault);
+    }
+}
+
+fn assert_iptables_migration_retry(fault: &str) {
     let fixture = Fixture::new("nftables", true);
     let initial = fixture.sync(None);
     assert!(initial.status.success(), "{initial:?}");
@@ -799,12 +809,12 @@ fn migration_to_iptables_preserves_native_until_both_legacy_families_verify() {
     fixture.configure("iptables", true);
     fixture.clear_events();
 
-    let failed = fixture.sync(Some("verify-legacy-ip6"));
-    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let failed = fixture.sync(Some(fault));
+    assert_eq!(failed.status.code(), Some(1), "{fault}: {failed:?}");
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert!(
         stderr.contains("could not verify new Kidobo input wiring for backend handoff"),
-        "{failed:?}"
+        "{fault}: {failed:?}"
     );
     assert!(fixture.events().iter().all(|e| !e.starts_with("delete ")));
     assert_native_state(&fixture, Some(&ipv4), Some(&ipv6));

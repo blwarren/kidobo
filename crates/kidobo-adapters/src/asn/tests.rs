@@ -1129,6 +1129,20 @@ fn corrupt_provenance_counts_and_default_routes_are_not_usable() {
     session.load(64512).expect("refresh");
     let path = tmp.path().join("as64512.iplist");
     let valid = read_to_string_with_limit(&path, 4096).expect("cache");
+    assert_eq!(
+        super::load_cached_asn_prefixes(64512, tmp.path()).expect("read valid cache"),
+        Some(routes(Some(DUMP)).prefixes)
+    );
+    let (header, prefixes) = valid.split_once('\n').expect("cache header");
+    let header = header
+        .strip_prefix("# kidobo-asn-cache-v2 ")
+        .expect("v2 header");
+    let metadata: serde_json::Value = serde_json::from_str(header).expect("metadata");
+    let with_metadata = |key: &str, value: serde_json::Value| {
+        let mut edited = metadata.clone();
+        edited[key] = value;
+        format!("# kidobo-asn-cache-v2 {edited}\n{prefixes}")
+    };
     for bad in [
         valid.replace("64512", "64513"),
         valid.replace("v2 ", "v3 "),
@@ -1137,6 +1151,10 @@ fn corrupt_provenance_counts_and_default_routes_are_not_usable() {
         valid.replace("203.0.113.0/24", "10.0.0.0/8"),
         valid.replace(r#""provider":"ripe""#, r#""provider":"bgpq4""#),
         "::/0\n".into(),
+        format!("{valid}203.0.113.0/24\n"),
+        with_metadata("providers", serde_json::json!(["bgpq4"])),
+        with_metadata("fetched_at", serde_json::json!(DUMP - 1)),
+        with_metadata("previous_ripe_query", serde_json::json!(DUMP - 8 * 3600)),
     ] {
         fs::write(&path, &bad).expect("seed");
         assert_eq!(

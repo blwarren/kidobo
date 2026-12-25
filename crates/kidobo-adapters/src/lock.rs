@@ -441,15 +441,31 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn lock_file_permissions_are_0600() {
+    fn new_and_existing_lock_files_are_owner_only() {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = TempDir::new().expect("tempdir");
         let path = temp.path().join("sync.lock");
 
-        let _lock = acquire_non_blocking(&path).expect("acquire");
+        let lock = acquire_non_blocking(&path).expect("create lock");
         let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        drop(lock);
+
+        let original = b"existing lock contents\n";
+        fs::write(&path, original).expect("seed existing lock");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("set existing mode");
+        let _lock = acquire_non_blocking(&path).expect("acquire existing lock");
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            read_bytes_with_limit(&path, original.len()).expect("read existing lock"),
+            original
+        );
+        assert!(matches!(
+            acquire_non_blocking(&path),
+            Err(LockError::AlreadyHeld { .. })
+        ));
     }
 
     #[cfg(unix)]

@@ -171,6 +171,7 @@ ipset() {
 legacy() {
     local cmd=${tool%%-*} family=ip variant listing_version fixture_root=$KIDOBO_ROOT
     local fixture_tool="$KIDOBO_ROOT/bin/iptables-fixture"
+    local handoff_fault="" handoff_state="$state/legacy-handoff"
     case "$cmd" in
         ip6tables) family=ip6 ;;
     esac
@@ -188,6 +189,11 @@ legacy() {
         legacy) listing_version=legacy; fixture_root="$state/xtables" ;;
         *) unexpected "$@" ;;
     esac
+    if [[ "$tool" == "$cmd" ]]; then
+        case "$fault" in
+            "verify-shadowed-jump-$family"|"verify-residual-stage-$family") handoff_fault=$fault ;;
+        esac
+    fi
     if [[ "$tool" != "$cmd" && ${3:-} =~ ^-(D|F|X)$ ]]; then
         event cleanup-legacy "$family" "$variant" "${@:3}"
         [[ "$fault" != "cleanup-$variant-$family" ]] || fail "injected $variant cleanup failure for $family"
@@ -200,7 +206,23 @@ legacy() {
             printf '%s v1.8.10 (%s)\n' "$tool" "$listing_version" ;;
         '-S'|'-w 5 -S')
             event list-legacy "$family" "$tool"
-            if [[ "$tool" == "$cmd" && ( "$fault" == "verify-legacy-$family" ||
+            if [[ -n "$handoff_fault" && -f "$handoff_state" ]]; then
+                # Let jump normalization verify its own result. Change only the next listing,
+                # when sync verifies the completed destination before removing the native tables.
+                if [[ $(<"$handoff_state") == normalized ]]; then
+                    case "$handoff_fault" in
+                        "verify-shadowed-jump-$family")
+                            KIDOBO_ROOT="$fixture_root" "$fixture_tool" -n "$cmd" "$@" |
+                                sed '/^-A INPUT -j kidobo-input$/i -A INPUT -j ACCEPT' ;;
+                        "verify-residual-stage-$family")
+                            KIDOBO_ROOT="$fixture_root" "$fixture_tool" -n "$cmd" "$@" |
+                                sed '/^-N kidobo-input$/a -N kidobo-input-stage' ;;
+                    esac
+                else
+                    KIDOBO_ROOT="$fixture_root" "$fixture_tool" -n "$cmd" "$@"
+                    printf 'normalized\n' > "$handoff_state"
+                fi
+            elif [[ "$tool" == "$cmd" && ( "$fault" == "verify-legacy-$family" ||
                   ( "$fault" == "verify-renamed-$family" && -f "$state/set-updated-v6" ) ) ]]; then
                 # The kernel listing still has canonical INPUT wiring. Omitting the managed
                 # block rule triggers destination verification, which checks more than the jump.
@@ -208,6 +230,11 @@ legacy() {
                     sed '/^-A kidobo-input .*--match-set/d'
             else
                 KIDOBO_ROOT="$fixture_root" "$fixture_tool" -n "$cmd" "$@"
+            fi ;;
+        '-w 5 -X kidobo-input-stage')
+            KIDOBO_ROOT="$fixture_root" "$fixture_tool" -n "$cmd" "$@"
+            if [[ -n "$handoff_fault" ]]; then
+                printf 'stage removed\n' > "$handoff_state"
             fi ;;
         '-w 5 -'[SNAIRFDX]*)
             KIDOBO_ROOT="$fixture_root" "$fixture_tool" -n "$cmd" "$@" ;;

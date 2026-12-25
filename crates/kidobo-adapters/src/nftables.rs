@@ -1078,6 +1078,23 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_or_incompatible_tables_prevent_cleanup_or_replacement() {
+        for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
+            let mut dormant = snapshot(family);
+            dormant[1]["table"]["flags"] = json!(["dormant"]);
+            assert_collision_preserved(family, &dormant);
+
+            let mut no_input_jump = snapshot(family);
+            no_input_jump.remove(4);
+            assert_collision_preserved(family, &no_input_jump);
+
+            let mut wrong_set_type = snapshot(family);
+            wrong_set_type[2]["set"]["type"] = json!("mark");
+            assert_collision_preserved(family, &wrong_set_type);
+        }
+    }
+
+    #[test]
     fn only_established_and_related_replies_can_return_from_an_owned_table() {
         for family in [AddressFamily::Ipv4, AddressFamily::Ipv6] {
             for states in [
