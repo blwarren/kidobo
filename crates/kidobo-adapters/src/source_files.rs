@@ -10,7 +10,7 @@ use serde::Deserialize;
 use crate::hash::sha256_hex;
 use crate::http_cache::RemoteCacheMetadata;
 use crate::limited_io::read_to_string_with_limit;
-use kidobo_core::network::{CanonicalCidr, parse_ip_cidr_token};
+use kidobo_core::network::CanonicalCidr;
 
 /// Maximum accepted cached source text size.
 pub const SOURCE_FILE_READ_LIMIT: usize = 16 * 1024 * 1024;
@@ -61,9 +61,7 @@ pub fn collect_remote_cache_files(
 #[must_use]
 /// Parses the first token of a non-comment source line as a canonical CIDR.
 pub fn parse_cidr_source_line(line: &str) -> Option<(CanonicalCidr, &str)> {
-    let token = line.split_whitespace().next()?;
-    let cidr = parse_ip_cidr_token(token)?;
-    Some((cidr, token))
+    crate::remote_parse::parse_remote_source_line(line)
 }
 
 /// Uses one metadata read for both legacy checksum validation and the source label.

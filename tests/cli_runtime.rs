@@ -4053,3 +4053,49 @@ fn temporary_ban_is_restored_until_expiry_then_pruned_after_sync() {
         "temporary sync lifecycle must leave the permanent blocklist unchanged"
     );
 }
+
+#[test]
+fn legacy_remote_tokens_appear_in_lookup_and_check() {
+    let root = create_lookup_root("");
+    let cache = root.path().join("cache/remote/feed.iplist");
+    let contents = "\u{feff}203.0.113.7,description\n";
+    fs::write(&cache, contents).expect("legacy cache");
+    let lookup = run_kidobo_with_root(root.path(), &["lookup", "203.0.113.7", "--format", "tsv"]);
+    assert_eq!(lookup.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(lookup.stdout).expect("lookup output"),
+        "203.0.113.7\tremote:feed.iplist\t203.0.113.7\n"
+    );
+    let targets = root.path().join("targets.txt");
+    fs::write(&targets, "203.0.113.7\n203.0.113.8\n").expect("targets");
+    let batch = run_kidobo_with_root(
+        root.path(),
+        &[
+            "lookup",
+            "--file",
+            targets.to_str().expect("path"),
+            "--format",
+            "tsv",
+        ],
+    );
+    assert!(batch.status.success(), "{batch:?}");
+    assert_eq!(
+        String::from_utf8(batch.stdout).expect("batch"),
+        "203.0.113.7\tremote:feed.iplist\t203.0.113.7\n203.0.113.8\tNO_MATCH\nsummary: total_ips=2 matched_ips=1 matched_pct=50%\n"
+    );
+
+    let empty_path = root.path().join("empty-bin");
+    fs::create_dir(&empty_path).expect("empty path");
+    let check =
+        kidobo_with_root_command(root.path(), &["check", "203.0.113.7", "--format", "json"])
+            .env("PATH", &empty_path)
+            .output()
+            .expect("check");
+    let report: serde_json::Value = serde_json::from_slice(&check.stdout).expect("check JSON");
+    assert_eq!(report["offline_matches"][0]["entry"], "203.0.113.7");
+    assert_eq!(report["offline_matches"][0]["source"], "remote:feed.iplist");
+    assert_eq!(
+        read_to_string_with_limit(&cache, 1024).expect("preserved cache"),
+        contents
+    );
+}

@@ -35,6 +35,23 @@ pub(crate) struct ParsedRemoteCidrs {
     pub(crate) invalid_lines: usize,
 }
 
+fn remote_data_line(line: &str) -> Option<&str> {
+    let line = line.trim_start_matches('\u{feff}').trim();
+    (!line.is_empty() && !line.starts_with('#')).then_some(line)
+}
+
+fn remote_source_token(line: &str) -> Option<&str> {
+    line.split_once(',')
+        .map_or(line, |(first_column, _)| first_column)
+        .split_whitespace()
+        .next()
+}
+
+pub(crate) fn parse_remote_source_line(line: &str) -> Option<(CanonicalCidr, &str)> {
+    let token = remote_source_token(remote_data_line(line)?)?;
+    Some((parse_ip_cidr_token(token)?, token))
+}
+
 pub(crate) fn parse_remote_cidrs_bounded(
     raw: &[u8],
     limits: RemoteFeedLimits,
@@ -49,11 +66,7 @@ pub(crate) fn parse_remote_cidrs_bounded(
     let mut data_lines = 0_usize;
     let mut invalid_lines = 0_usize;
 
-    for line in text.lines() {
-        let without_bom = line.trim_start_matches('\u{feff}').trim();
-        if without_bom.is_empty() || without_bom.starts_with('#') {
-            continue;
-        }
+    for line in text.lines().filter_map(remote_data_line) {
         data_lines += 1;
         if data_lines > limits.data_lines {
             return Err(RemoteParseError::DataLines {
@@ -61,12 +74,7 @@ pub(crate) fn parse_remote_cidrs_bounded(
                 limit: limits.data_lines,
             });
         }
-        let Some(token) = without_bom
-            .split_once(',')
-            .map_or(without_bom, |(first_column, _)| first_column)
-            .split_whitespace()
-            .next()
-        else {
+        let Some(token) = remote_source_token(line) else {
             continue;
         };
         if let Some(cidr) = parse_ip_cidr_token(token) {

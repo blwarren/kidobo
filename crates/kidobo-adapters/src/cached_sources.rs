@@ -135,6 +135,32 @@ mod tests {
     use crate::source_load::SourceLoadError;
 
     #[test]
+    fn legacy_cache_lookup_accepts_remote_feed_tokens() {
+        let temp = TempDir::new().expect("tempdir");
+        fs::write(
+            temp.path().join("feed.iplist"),
+            "\u{feff}192.0.2.1\n198.51.100.0/24,description\n203.0.113.0/24 comment\n\
+             # header\ninvalid,ignored\n2001:DB8::/64,description\n",
+        )
+        .expect("legacy cache");
+        let sources = load_remote_sources(temp.path()).expect("load");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources[0]
+                .entries
+                .iter()
+                .map(|entry| entry.source_line.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "192.0.2.1",
+                "198.51.100.0/24",
+                "203.0.113.0/24",
+                "2001:DB8::/64"
+            ]
+        );
+    }
+
+    #[test]
     fn loads_remote_sources_and_sorts_by_resolved_label() {
         let temp = TempDir::new().expect("tempdir");
         let remote_cache_dir = temp.path().join("remote");
