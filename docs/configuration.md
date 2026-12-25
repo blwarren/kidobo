@@ -1,11 +1,12 @@
 # Configuration
 
-Kidobo reads `/etc/kidobo/config.toml` by default. For a first installation,
-run `sudo kidobo setup` in a terminal to review settings and choose when to
-apply them. For automation, put the intended configuration in place before
-running `sudo kidobo init`. At default host paths, `init` requires running
-systemd and starts the sync timer, which can apply settings immediately. See
-[first setup](operations.md#first-setup) and [applying later changes](operations.md#apply-routine-changes).
+Kidobo reads `/etc/kidobo/config.toml` by default. For a first installation, run
+`sudo kidobo setup` in a terminal to review settings and choose when to apply
+them. For automation, put the intended configuration in place before running
+`sudo kidobo init`. At default host paths, `init` requires running systemd and
+starts the sync timer, which can apply settings immediately. See [first
+setup](operations.md#first-setup) and [applying later
+changes](operations.md#apply-routine-changes).
 
 ```toml
 [ipset]
@@ -21,9 +22,9 @@ urls = []
 banned = []
 ```
 
-The configuration must be UTF-8 and fit within 64 KiB. Only `[ipset]` and
-its `set_name` are required. The defaults below apply
-when an optional key is omitted. Unknown tables and keys are errors.
+The configuration must be UTF-8 and fit within 64 KiB. Only `[ipset]` and its
+`set_name` are required. The defaults below apply when an optional key is
+omitted. Unknown tables and keys are errors.
 
 ## Managed sets and firewall action
 
@@ -40,46 +41,46 @@ when an optional key is omitted. Unknown tables and keys are errors.
 | `ipset.maxelem` | `500000` | Integer from `1` through `500000`, per managed set. |
 | `ipset.timeout` | `0` | Integer seconds from `0` through `2147483`; `0` means entries do not expire. |
 
-To use native nftables, set `backend` in the existing `[firewall]` table or add it if absent.
+To use native nftables, set `backend` in the existing `[firewall]` table or add
+it if absent.
 
 ```toml
 [firewall]
 backend = "nftables"
 ```
 
-Both backends read `enable_ipv6`, `chain_action`, `maxelem`, and `timeout`
-from `[ipset]`. Kidobo validates set names, `set_type`, and `hashsize` for
-both backends and uses them for iptables enforcement. The native backend
-reserves the `kidobo` table and `blocked_sources` set in each enabled address
-family. See [switching firewall backends](operations.md#switch-firewall-backends).
+Both backends read `enable_ipv6`, `chain_action`, `maxelem`, and `timeout` from
+`[ipset]`. Kidobo validates set names, `set_type`, and `hashsize` for both
+backends and uses them for iptables enforcement. The native backend reserves the
+`kidobo` table and `blocked_sources` set in each enabled address family. See
+[switching firewall backends](operations.md#switch-firewall-backends).
 
 The configured action applies after the default `ESTABLISHED,RELATED`
 connection-tracking exemption in the reply direction. No setting is needed to
-preserve replies to server-initiated requests. Existing client-initiated sessions
-remain subject to bans. See [Operations](operations.md) for ban coverage.
+preserve replies to server-initiated requests. Existing client-initiated
+sessions remain subject to bans. See [Operations](operations.md) for ban
+coverage.
 
-With IPv6 disabled, sync attempts to remove the managed IPv6 table on
-nftables. On iptables, sync attempts to remove the managed IPv6 wiring
-before removing its ipset. If wiring cleanup fails, Kidobo retains the set.
-Cleanup failures produce warnings and can leave IPv6 blocking active even
-when sync exits successfully.
-Full `flush` attempts both families and reports incomplete cleanup as a
-failure. Iptables cleanup skips an overlong derived IPv6 set name because
-that set cannot exist. Explicit IPv6 names must satisfy the name rules
-even with IPv6 disabled.
+With IPv6 disabled, sync attempts to remove the managed IPv6 table on nftables.
+On iptables, sync attempts to remove the managed IPv6 wiring before removing its
+ipset. If wiring cleanup fails, Kidobo retains the set. Cleanup failures produce
+warnings and can leave IPv6 blocking active even when sync exits successfully.
+Full `flush` attempts both families and reports incomplete cleanup as a failure.
+Iptables cleanup skips an overlong derived IPv6 set name because that set cannot
+exist. Explicit IPv6 names must satisfy the name rules even with IPv6 disabled.
 
 Invalid names and out-of-range timeouts are configuration errors. Correct the
-value before running commands that require valid configuration; Kidobo does
-not rename sets, clamp timeouts, or rewrite these settings automatically.
+value before running commands that require valid configuration; Kidobo does not
+rename sets, clamp timeouts, or rewrite these settings automatically.
 
-IPv6 capacity includes any 6to4 prefixes generated when mapping is enabled.
-Sync checks each enabled family against `maxelem` before replacing either set.
-Atomic replacement applies per set.
+IPv6 capacity includes any 6to4 prefixes generated when mapping is enabled. Sync
+checks each enabled family against `maxelem` before replacing either set. Atomic
+replacement applies per set.
 
 ## Safelist and sources
 
-To inspect or edit `remote.urls` and `safe.ips` from the CLI, see
-[Manage feeds and exemptions](operations.md#manage-feeds-and-exemptions).
+To inspect or edit `remote.urls` and `safe.ips` from the CLI, see [Manage feeds
+and exemptions](operations.md#manage-feeds-and-exemptions).
 
 | Key | Default | Accepted value |
 | --- | --- | --- |
@@ -94,22 +95,23 @@ To inspect or edit `remote.urls` and `safe.ips` from the CLI, see
 Set `providers = ["bgpq4"]` under `[asn]` to use only IRR registrations, or
 `providers = ["ripe"]` to use only RIS observations. Change the priority with
 `providers = ["bgpq4", "ripe"]`. A change takes effect on the next online
-resolution. See [ASN resolution](operations.md#asn-resolution) for refresh and fallback.
+resolution. See [ASN resolution](operations.md#asn-resolution) for refresh and
+fallback.
 
 The local blocklist lives at `/var/lib/kidobo/blocklist.txt` by default. This
-UTF-8 file is limited to 16 MiB and stores one permanent IP or CIDR per line. Blank lines
-and full-line `#` comments are allowed. Trailing text on a data line,
-including an inline comment, is a syntax error. Sync aggregates adjacent and
-overlapping CIDRs for enforcement and preserves the original file, so
-`unban` operates on the individual saved entries. `asn.banned` stores
-permanent ASN bans. Separate [`--file` target lists](operations.md#target-files)
-have stricter syntax and a 2 MiB limit.
+UTF-8 file is limited to 16 MiB and stores one permanent IP or CIDR per line.
+Blank lines and full-line `#` comments are allowed. Trailing text on a data
+line, including an inline comment, is a syntax error. Sync aggregates adjacent
+and overlapping CIDRs for enforcement and preserves the original file, so
+`unban` operates on the individual saved entries. `asn.banned` stores permanent
+ASN bans. Separate [`--file` target lists](operations.md#target-files) have
+stricter syntax and a 2 MiB limit.
 
-Temporary entries live separately in `/var/lib/kidobo/temporary-bans.toml`.
-This versioned state file records canonical IP/CIDR or ASN entries with
-absolute Unix expiry times. `init` creates a valid empty file when absent and
-preserves an existing file. `doctor` validates it without changing it. None of
-these source edits changes live firewall enforcement until the next `sync`.
+Temporary entries live separately in `/var/lib/kidobo/temporary-bans.toml`. This
+versioned state file records canonical IP/CIDR or ASN entries with absolute Unix
+expiry times. `init` creates a valid empty file when absent and preserves an
+existing file. `doctor` validates it without changing it. None of these source
+edits changes live firewall enforcement until the next `sync`.
 
 Temporary state uses `version = 1`, `[[ips]]` records with `cidr` and
 `expires_at`, and `[[asns]]` records with `asn` and `expires_at`. Expiry values
@@ -129,18 +131,18 @@ when building the effective blocklist.
 | `safe.github_meta_url` | HTTP or HTTPS URL with a host. |
 | `safe.github_meta_categories` | Array of strings with no blank elements. An empty array is valid. |
 
-`kidobo config show` marks explicitly configured legacy settings as inactive
-and redacts URL credentials, query values, and fragment text. The settings stay
-in the file until you remove them. See [safelist exemptions](operations.md#safelist-exemptions)
-for access that relied on the old safelist.
+`kidobo config show` marks explicitly configured legacy settings as inactive and
+redacts URL credentials, query values, and fragment text. The settings stay in
+the file until you remove them. See [safelist
+exemptions](operations.md#safelist-exemptions) for access that relied on the old
+safelist.
 
 ## Private configuration and caches
 
-New configuration files and configuration writes use Unix mode `0600`,
-including source, exemption, setup, and ASN edits. `init` also secures an
-existing config without changing its contents. Group access ends when these
-operations protect a previously shared config; unchanged edits do not run a
-configuration write.
+New configuration files and configuration writes use Unix mode `0600`, including
+source, exemption, setup, and ASN edits. `init` also secures an existing config
+without changing its contents. Group access ends when these operations protect a
+previously shared config; unchanged edits do not run a configuration write.
 
 `init` and normal `sync` set the remote cache directory to `0700` before online
 source loading. This protects URL credentials in the remote cache directory,
@@ -149,8 +151,8 @@ account or suitable privilege. Read-only commands never repair permissions.
 Permission failures stop initialization or synchronization rather than
 continuing with unprotected storage.
 
-For installations awaiting upgrade, restrict the existing files directly
-(adjust paths when using `KIDOBO_ROOT`):
+For installations awaiting upgrade, restrict the existing files directly (adjust
+paths when using `KIDOBO_ROOT`):
 
 ```bash
 sudo chmod 600 /etc/kidobo/config.toml
@@ -174,7 +176,6 @@ users, rotate those credentials at the feed provider after restricting access.
 `data/blocklist.txt`, `data/temporary-bans.toml`, `cache/`, and
 `systemd/system/`. With this override, `init` writes the unit files and skips
 host timer activation. Firewall operations still act on the current network
-namespace. A separate storage root alone does not isolate `sync` or `flush`
-from the host firewall.
-See the [compatibility reference](compatibility.md) for current interfaces and
-the 1.x compatibility policy.
+namespace. A separate storage root alone does not isolate `sync` or `flush` from
+the host firewall. See the [compatibility reference](compatibility.md) for
+current interfaces and the 1.x compatibility policy.

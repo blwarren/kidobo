@@ -18,12 +18,12 @@ branch is not a supported release.
 
 ## Reporting a Vulnerability
 
-[Report suspected vulnerabilities privately through GitHub][report]. If you
-are unsure whether an issue has security impact, use the private reporting
-channel and let the maintainers assess it.
+[Report suspected vulnerabilities privately through GitHub][report]. If you are
+unsure whether an issue has security impact, use the private reporting channel
+and let the maintainers assess it.
 
-Do not disclose vulnerability details in a public GitHub issue, discussion,
-pull request, social media post, or other public channel. Report ordinary bugs
+Do not disclose vulnerability details in a public GitHub issue, discussion, pull
+request, social media post, or other public channel. Report ordinary bugs
 without security impact through [GitHub Issues][issues].
 
 Include as much of the following information as is available:
@@ -72,8 +72,8 @@ maintainers.
 
 To remain within this policy:
 
-- Test only systems you own or systems for which you have explicit permission
-  to conduct security research.
+- Test only systems you own or systems for which you have explicit permission to
+  conduct security research.
 - Prefer isolated, disposable environments and fake external commands. Do not
   perform destructive firewall testing on production systems.
 - Do not probe GitHub, remote-feed operators, or other third-party services as
@@ -84,17 +84,17 @@ To remain within this policy:
   that does not belong to you.
 - Stop testing and submit a private report if you encounter sensitive data or
   gain unintended access to a system or account.
-- Comply with applicable laws and keep vulnerability details confidential
-  until the coordinated disclosure date.
+- Comply with applicable laws and keep vulnerability details confidential until
+  the coordinated disclosure date.
 
 ## Safe Harbor
 
 When you make a good-faith effort to follow this policy, the Kidobo maintainers
-consider your research within the scope of this policy to be authorized. We
-will not initiate or support legal action against you for accidental,
-good-faith violations of this policy. If you discover that your activity may
-not comply with this policy, stop and report the concern privately so that we
-can work with you to resolve it.
+consider your research within the scope of this policy to be authorized. We will
+not initiate or support legal action against you for accidental, good-faith
+violations of this policy. If you discover that your activity may not comply
+with this policy, stop and report the concern privately so that we can work with
+you to resolve it.
 
 This safe harbor applies only to claims under the control of the Kidobo
 maintainers. It does not authorize research against third-party systems, bind

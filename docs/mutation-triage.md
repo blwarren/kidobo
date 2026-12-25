@@ -1,47 +1,55 @@
 # Mutation exclusions
 
 Use this guide when reviewing the `exclude_re` patterns in
-[`.cargo/mutants.toml`](../.cargo/mutants.toml). The
-[development workflow](development.md#mutation-results) describes how to assess user-produced
-mutation reports. Mutation execution belongs to the user; agents must not run it.
+[`.cargo/mutants.toml`](../.cargo/mutants.toml). The [development
+workflow](development.md#mutation-results) describes how to assess user-produced
+mutation reports. Mutation execution belongs to the user; agents must not run
+it.
 
-An exclusion needs a specific reason tied to the observable contract. Keep command attempts,
-failure ordering, family selection, bounded execution, and cleanup covered even when a mutation
-that changes only a warning or a redundant computation is excluded. A filtered mutation is not
-evidence that tests would catch it.
+An exclusion needs a specific reason tied to the observable contract. Keep
+command attempts, failure ordering, family selection, bounded execution, and
+cleanup covered even when a mutation that changes only a warning or a redundant
+computation is excluded. A filtered mutation is not evidence that tests would
+catch it.
 
 ## Patterns that match current code
 
 ### Best-effort temporary-set destruction
 
 The match-guard and `||` patterns for `best_effort_destroy_set` in
-[`ipset.rs`](../crates/kidobo-adapters/src/ipset.rs) change which command results emit warnings.
-They preserve the `ipset destroy` attempt and the best-effort return behavior. These filters do
-not justify excluding removal of the command itself or changes to restore/swap ordering.
-The adapter tests assert command sequencing and the final destroy attempt after restore failure.
+[`ipset.rs`](../crates/kidobo-adapters/src/ipset.rs) change which command
+results emit warnings. They preserve the `ipset destroy` attempt and the
+best-effort return behavior. These filters do not justify excluding removal of
+the command itself or changes to restore/swap ordering. The adapter tests assert
+command sequencing and the final destroy attempt after restore failure.
 
 ### Diagnostic formatting
 
-The `stderr_detail` replacement pattern changes the text used for empty or trimmed stderr.
-It matches helpers in both [`ipset.rs`](../crates/kidobo-adapters/src/ipset.rs) and
-[`doctor.rs`](../crates/kidobo-app/src/doctor.rs). Their command results and doctor check statuses
-are decided separately. Reassess this pattern if exact diagnostic text becomes a supported
-contract or another function with this name is added; the regex does not restrict its module.
+The `stderr_detail` replacement pattern changes the text used for empty or
+trimmed stderr. It matches helpers in both
+[`ipset.rs`](../crates/kidobo-adapters/src/ipset.rs) and
+[`doctor.rs`](../crates/kidobo-app/src/doctor.rs). Their command results and
+doctor check statuses are decided separately. Reassess this pattern if exact
+diagnostic text becomes a supported contract or another function with this name
+is added; the regex does not restrict its module.
 
 ### Firewall binary selection
 
-The `FirewallFamily::binary` replacement pattern excludes incorrect replacements of `iptables`
-and `ip6tables`. This is a test-execution workaround for integration-test hangs described in the
-mutation configuration, rather than equivalent behavior. The `firewall_family_selects_exact_binary`
-unit test in [`iptables.rs`](../crates/kidobo-adapters/src/iptables.rs) asserts both mappings.
-Reassess the filter when changing command fixtures or family dispatch; retain those exact assertions
-and coverage that keeps IPv4 and IPv6 operations separate.
+The `FirewallFamily::binary` replacement pattern excludes incorrect replacements
+of `iptables` and `ip6tables`. This is a test-execution workaround for
+integration-test hangs described in the mutation configuration, rather than
+equivalent behavior. The `firewall_family_selects_exact_binary` unit test in
+[`iptables.rs`](../crates/kidobo-adapters/src/iptables.rs) asserts both
+mappings. Reassess the filter when changing command fixtures or family dispatch;
+retain those exact assertions and coverage that keeps IPv4 and IPv6 operations
+separate.
 
 ## Maintaining the rationale
 
-When changing an exclusion or the code it matches, check its full match scope, identify the
-contract it could hide, and retain behavioral coverage for that contract. Record the current
-reason here. Keep run-specific commands, counts, and results with the reviewed report or change
-record rather than treating them as continuing qualification of later code.
-Remove obsolete patterns when maintaining the mutation configuration. Assess each new function
-against its own observable contract.
+When changing an exclusion or the code it matches, check its full match scope,
+identify the contract it could hide, and retain behavioral coverage for that
+contract. Record the current reason here. Keep run-specific commands, counts,
+and results with the reviewed report or change record rather than treating them
+as continuing qualification of later code. Remove obsolete patterns when
+maintaining the mutation configuration. Assess each new function against its own
+observable contract.
