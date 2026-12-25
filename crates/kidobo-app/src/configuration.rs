@@ -75,6 +75,12 @@ pub trait ConfigurationWriter {
         contents: &str,
         mode: ConfigurationWriteMode,
     ) -> Result<(), AppError>;
+
+    /// Confirms durability of the current configuration while the lock is held.
+    ///
+    /// # Errors
+    /// Returns an error if the parent directory cannot be synchronized.
+    fn confirm_durable(&self, path: &Path) -> Result<(), AppError>;
 }
 
 /// Named edits authorized by the configuration-management CLI.
@@ -171,7 +177,7 @@ pub struct ConfigurationPreview {
     after: Config,
     changed_fields: Vec<&'static str>,
     expands_exemption: bool,
-    revalidate_unchanged: bool,
+    duplicate_source: bool,
 }
 
 impl fmt::Debug for ConfigurationPreview {
@@ -426,7 +432,8 @@ pub fn read(
 ///
 /// # Errors
 ///
-/// Returns invalid edits/configuration, duplicate source additions, size/read failures, or cancellation.
+/// Returns invalid edits/configuration, size/read failures, or cancellation.
+/// Duplicate source additions are reported by [`apply`] after checking durability.
 pub fn prepare(
     request: &ConfigurationRequest,
     dependencies: &PreviewDependencies<'_>,
@@ -439,9 +446,14 @@ pub fn prepare(
     let revision = original.as_ref().map(|document| document.contents.clone());
     let document = document_or_starter(original, request.allow_missing, &paths.config_file)?;
     let before = Config::from_toml_str(&document.contents)?;
-    let candidate = dependencies
+    let (candidate, duplicate_source) = match dependencies
         .editor
-        .render(&document.contents, &request.edit)?;
+        .render(&document.contents, &request.edit)
+    {
+        Ok(candidate) => (candidate, false),
+        Err(AppError::SourceAlreadyConfigured) if revision.is_some() => (document.contents, true),
+        Err(error) => return Err(error),
+    };
     let after = Config::from_toml_str(&candidate)?;
     let changed_fields = changed_fields(&before, &after);
     // Review saved IPv6 exemptions even when IPv6 enforcement is disabled.
@@ -460,7 +472,7 @@ pub fn prepare(
         after,
         changed_fields,
         expands_exemption,
-        revalidate_unchanged: matches!(request.edit, ConfigurationEdit::SetBasic { .. }),
+        duplicate_source,
     })
 }
 
@@ -469,7 +481,8 @@ pub fn prepare(
 /// # Errors
 ///
 /// Returns unapproved exemption expansion before locking, changed revisions, invalid candidates,
-/// lock/write failures, or cancellation. No firewall or cache-promotion capability is available.
+/// duplicate source additions, lock/write failures, or cancellation. No firewall or cache-promotion
+/// capability is available.
 pub fn apply(
     preview: &ConfigurationPreview,
     decision: &ConfigurationDecision,
@@ -480,19 +493,20 @@ pub fn apply(
         return Err(AppError::ConfirmationRequired);
     }
     let changed = preview.changed();
-    let _lock = if changed || preview.revalidate_unchanged {
-        let lock = dependencies.locks.acquire(&preview.paths.lock_file)?;
-        dependencies.cancellation.check()?;
-        let current = dependencies.reader.read(&preview.paths.config_file)?;
-        if current.as_ref().map(|document| &document.contents) != preview.original.as_ref() {
-            return Err(AppError::ConfigurationChanged);
-        }
-        dependencies.cancellation.check()?;
-        Some(lock)
-    } else {
-        None
-    };
+    let _lock = dependencies.locks.acquire(&preview.paths.lock_file)?;
+    dependencies.cancellation.check()?;
+    let current = dependencies.reader.read(&preview.paths.config_file)?;
+    if current.as_ref().map(|document| &document.contents) != preview.original.as_ref() {
+        return Err(AppError::ConfigurationChanged);
+    }
+    dependencies.cancellation.check()?;
     if !changed {
+        dependencies
+            .writer
+            .confirm_durable(&preview.paths.config_file)?;
+        if preview.duplicate_source {
+            return Err(AppError::SourceAlreadyConfigured);
+        }
         return Ok(ConfigurationOutcome {
             changed: false,
             created: false,
@@ -749,7 +763,7 @@ fn legacy_safelist_settings(config: &Config) -> impl Iterator<Item = ConfigSetti
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     use super::*;
@@ -783,6 +797,7 @@ mod tests {
         contents: RefCell<Option<String>>,
         events: Events,
         fail_write: bool,
+        fail_confirm: Cell<bool>,
         writes: RefCell<Vec<ConfigurationWriteMode>>,
     }
 
@@ -792,6 +807,7 @@ mod tests {
                 contents: RefCell::new(contents.map(ToString::to_string)),
                 events: Events::default(),
                 fail_write: false,
+                fail_confirm: Cell::new(false),
                 writes: RefCell::new(Vec::new()),
             }
         }
@@ -828,6 +844,17 @@ mod tests {
             }
             self.writes.borrow_mut().push(mode);
             *self.contents.borrow_mut() = Some(contents.to_string());
+            Ok(())
+        }
+
+        fn confirm_durable(&self, path: &Path) -> Result<(), AppError> {
+            self.events.borrow_mut().push("confirm");
+            if self.fail_confirm.get() {
+                return Err(AppError::ConfigDurability {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::other("sync failure"),
+                });
+            }
             Ok(())
         }
     }
@@ -995,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_candidate_does_not_lock_or_rewrite_and_write_errors_preserve_causes() {
+    fn unchanged_candidate_locks_and_revalidates_and_write_errors_preserve_causes() {
         let original = "[ipset]\nset_name='kidobo'\n";
         let mut documents = Documents::new(Some(original));
         let unchanged = preview(&documents, original, false);
@@ -1005,7 +1032,10 @@ mod tests {
                 .expect("unchanged")
                 .changed
         );
-        assert_eq!(*documents.events.borrow(), Vec::<&str>::new());
+        assert_eq!(
+            *documents.events.borrow(),
+            ["lock", "read", "confirm", "unlock"]
+        );
         let changed = preview(
             &documents,
             "[ipset]\nset_name='kidobo'\nenable_ipv6=false\n",
@@ -1025,6 +1055,61 @@ mod tests {
             ["lock", "read", "write", "unlock"]
         );
         assert_eq!(documents.contents.borrow().as_deref(), Some(original));
+    }
+
+    #[test]
+    fn no_op_and_duplicate_retries_confirm_durability_under_lock() {
+        struct DuplicateEditor;
+        impl ConfigurationEditor for DuplicateEditor {
+            fn render(&self, _: &str, _: &ConfigurationEdit) -> Result<String, AppError> {
+                Err(AppError::SourceAlreadyConfigured)
+            }
+        }
+        let original = "[ipset]\nset_name='kidobo'\n";
+        for duplicate in [false, true] {
+            let documents = Documents::new(Some(original));
+            let unchanged = if duplicate {
+                prepare(
+                    &ConfigurationRequest {
+                        paths: input(),
+                        edit: ConfigurationEdit::AddSource("https://feed.test".to_string()),
+                        allow_missing: false,
+                    },
+                    &PreviewDependencies {
+                        cancellation: &NoCancellation,
+                        paths: &Paths,
+                        reader: &documents,
+                        editor: &DuplicateEditor,
+                    },
+                )
+                .expect("duplicate preview")
+            } else {
+                preview(&documents, original, false)
+            };
+            documents.fail_confirm.set(true);
+            documents.events.borrow_mut().clear();
+            assert!(matches!(
+                save(&documents, &unchanged, false),
+                Err(AppError::ConfigDurability { .. })
+            ));
+            assert_eq!(
+                *documents.events.borrow(),
+                ["lock", "read", "confirm", "unlock"]
+            );
+            documents.fail_confirm.set(false);
+            documents.events.borrow_mut().clear();
+            let result = save(&documents, &unchanged, false);
+            if duplicate {
+                assert!(matches!(result, Err(AppError::SourceAlreadyConfigured)));
+            } else {
+                assert!(!result.expect("confirmed no-op").changed);
+            }
+            assert_eq!(
+                *documents.events.borrow(),
+                ["lock", "read", "confirm", "unlock"]
+            );
+            assert!(documents.writes.borrow().is_empty());
+        }
     }
 
     #[test]

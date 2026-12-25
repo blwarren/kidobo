@@ -19,7 +19,8 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 use crate::config::CONFIG_READ_LIMIT;
 use crate::http_cache::inspect_cached_source;
 use crate::limited_io::{
-    create_private_string_atomic, read_to_string_with_limit, write_private_string_atomic_with_limit,
+    AtomicWriteError, create_private_string_atomic, parent_directory, read_to_string_with_limit,
+    sync_directory, write_private_string_atomic_with_limit,
 };
 
 /// Exact configuration reads, pure TOML editing, and atomic publication through narrow app ports.
@@ -115,15 +116,35 @@ impl ConfigurationWriter for FileConfigurationManager {
         Config::from_toml_str(contents)?;
         match mode {
             ConfigurationWriteMode::ReplaceExisting => {
-                write_private_string_atomic_with_limit(path, contents, CONFIG_READ_LIMIT).map_err(
-                    |source| AppError::ConfigWrite {
-                        path: path.to_path_buf(),
-                        source: source.into_io_error(),
-                    },
-                )
+                write_private_string_atomic_with_limit(path, contents, CONFIG_READ_LIMIT)
+                    .map_err(|error| config_publication_error(path, error))
             }
             ConfigurationWriteMode::CreateNew => publish_new(path, contents),
         }
+    }
+
+    fn confirm_durable(&self, path: &Path) -> Result<(), AppError> {
+        confirm_config_durability(path)
+    }
+}
+
+pub(crate) fn confirm_config_durability(path: &Path) -> Result<(), AppError> {
+    sync_directory(parent_directory(path)).map_err(|source| AppError::ConfigDurability {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+pub(crate) fn config_publication_error(path: &Path, error: AtomicWriteError) -> AppError {
+    match error {
+        AtomicWriteError::BeforePublication(source) => AppError::ConfigWrite {
+            path: path.to_path_buf(),
+            source,
+        },
+        AtomicWriteError::AfterPublication(source) => AppError::ConfigDurability {
+            path: path.to_path_buf(),
+            source,
+        },
     }
 }
 
@@ -242,9 +263,7 @@ fn edit_source(
         .iter()
         .any(|url| normalized_url(url).is_ok_and(|url| url == identity));
     if add && present {
-        return Err(edit_error(
-            "source is already configured; use kidobo sources list to inspect it",
-        ));
+        return Err(AppError::SourceAlreadyConfigured);
     }
     if !add && !present {
         return Ok(false);
@@ -502,15 +521,13 @@ fn publish_new(path: &Path, contents: &str) -> Result<(), AppError> {
         path: path.to_path_buf(),
         source,
     })?;
-    create_private_string_atomic(path, contents).map_err(|source| {
-        if source.kind() == io::ErrorKind::AlreadyExists {
+    create_private_string_atomic(path, contents).map_err(|error| match error {
+        AtomicWriteError::BeforePublication(source)
+            if source.kind() == io::ErrorKind::AlreadyExists =>
+        {
             AppError::ConfigurationChanged
-        } else {
-            AppError::ConfigWrite {
-                path: path.to_path_buf(),
-                source,
-            }
         }
+        other => config_publication_error(path, other),
     })
 }
 
@@ -524,6 +541,34 @@ mod tests {
     use tempfile::TempDir;
 
     const CONFIG: &str = "# configuration header\nipset = { set_name = 'custom', maxelem = 65536 }\nsafe = { ips = ['203.0.113.0/24'], include_github_meta = true }\nremote = { urls = ['HTTP://EXAMPLE.test:80/feed'], timeout_secs = 91 }\n# keep these ASN settings exactly\n[asn]\nbanned = [64512]\ncache_stale_after_secs = 7200\n";
+
+    #[test]
+    fn publication_failure_reports_visible_configuration_for_both_modes() {
+        for mode in [
+            ConfigurationWriteMode::CreateNew,
+            ConfigurationWriteMode::ReplaceExisting,
+        ] {
+            let root = TempDir::new().expect("root");
+            let path = root.path().join("config.toml");
+            if mode == ConfigurationWriteMode::ReplaceExisting {
+                fs::write(&path, "[ipset]\nset_name='old'\n").expect("original");
+            }
+            let error = crate::limited_io::directory_sync_test::fail_once_at(
+                root.path(),
+                io::Error::other("sync failed"),
+                || FileConfigurationManager.write(&path, CONFIG, mode),
+            )
+            .expect_err("directory sync failure");
+            assert!(
+                matches!(error, AppError::ConfigDurability { .. }),
+                "{error:?}"
+            );
+            assert_eq!(
+                read_to_string_with_limit(&path, CONFIG_READ_LIMIT).expect("visible"),
+                CONFIG
+            );
+        }
+    }
 
     #[test]
     fn source_addition_and_removal_preserve_inline_tables_comments_and_stored_url_spelling() {
@@ -663,7 +708,7 @@ mod tests {
                 &ConfigurationEdit::AddSource("http://example.test/feed".to_string()),
             )
             .expect_err("semantic duplicate");
-        assert!(matches!(duplicate, AppError::ConfigurationEdit { .. }));
+        assert!(matches!(duplicate, AppError::SourceAlreadyConfigured));
         for input in [
             "file:///etc/passwd",
             "ftp://feed.test/list",

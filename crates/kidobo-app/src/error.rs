@@ -119,8 +119,10 @@ pub enum AppError {
         source: std::io::Error,
     },
 
-    /// The visible ASN configuration update could not be confirmed durable.
-    #[error("could not confirm durability of config file {path}: {source}. Retry before applying.")]
+    /// The visible configuration update could not be confirmed durable.
+    #[error(
+        "could not confirm durability of config file {path}: {source}. The saved configuration is visible and a scheduled sync may apply it. Retry the edit before applying."
+    )]
     ConfigDurability {
         /// Configuration path.
         path: PathBuf,
@@ -139,6 +141,12 @@ pub enum AppError {
         /// Operator-facing explanation, without embedding sensitive source URLs.
         reason: String,
     },
+
+    /// A normalized source URL already exists in the saved configuration.
+    #[error(
+        "configuration edit failed: source is already configured; use kidobo sources list to inspect it"
+    )]
+    SourceAlreadyConfigured,
 
     /// A proposed exemption expansion was not explicitly approved.
     #[error("this change expands the safelist exemption; confirm it interactively or use --yes")]

@@ -175,9 +175,11 @@ pub(crate) fn create_string_atomic(path: &Path, contents: &str) -> io::Result<()
 }
 
 /// Publishes a config without exposing its staging file to other users.
-pub(crate) fn create_private_string_atomic(path: &Path, contents: &str) -> io::Result<()> {
+pub(crate) fn create_private_string_atomic(
+    path: &Path,
+    contents: &str,
+) -> Result<(), AtomicWriteError> {
     write_bytes_atomic_mode(path, contents.as_bytes(), PublicationMode::CreateNew, true)
-        .map_err(AtomicWriteError::into_io_error)
 }
 
 /// Replaces a bounded config with owner-only access, independently of its old permissions.
@@ -568,7 +570,6 @@ mod tests {
                         super::create_private_string_atomic(&path, "secret")
                     } else {
                         super::write_private_string_atomic_with_limit(&path, "secret", 1024)
-                            .map_err(super::AtomicWriteError::into_io_error)
                     }
                 },
             )

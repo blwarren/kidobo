@@ -6,11 +6,10 @@ use std::path::Path;
 use toml_edit::{Array, DocumentMut, Item, Table, Value, value};
 
 use crate::config::CONFIG_READ_LIMIT;
-use crate::config_management::{append_value, retain_array_values};
-use crate::limited_io::{
-    AtomicWriteError, parent_directory, read_to_string_with_limit, sync_directory,
-    write_private_string_atomic_with_limit,
+use crate::config_management::{
+    append_value, config_publication_error, confirm_config_durability, retain_array_values,
 };
+use crate::limited_io::{read_to_string_with_limit, write_private_string_atomic_with_limit};
 use kidobo_app::AppError;
 use kidobo_core::config::{ConfigError, DEFAULT_ASN_CACHE_STALE_AFTER_SECS};
 
@@ -62,12 +61,8 @@ pub fn update_asn_bans(
 
     let added = after.difference(&before).copied().collect::<Vec<_>>();
     let removed = before.difference(&after).copied().collect::<Vec<_>>();
-    let durability_error = |source| AppError::ConfigDurability {
-        path: config_path.to_path_buf(),
-        source,
-    };
     if added.is_empty() && removed.is_empty() {
-        sync_directory(parent_directory(config_path)).map_err(durability_error)?;
+        confirm_config_durability(config_path)?;
         return Ok(AsnBanUpdateResult::default());
     }
     let values = asn_table.entry("banned").or_insert(value(Array::new()));
@@ -90,15 +85,8 @@ pub fn update_asn_bans(
     }
 
     let rendered = doc.to_string();
-    write_private_string_atomic_with_limit(config_path, &rendered, CONFIG_READ_LIMIT).map_err(
-        |error| match error {
-            AtomicWriteError::BeforePublication(source) => AppError::ConfigWrite {
-                path: config_path.to_path_buf(),
-                source,
-            },
-            AtomicWriteError::AfterPublication(source) => durability_error(source),
-        },
-    )?;
+    write_private_string_atomic_with_limit(config_path, &rendered, CONFIG_READ_LIMIT)
+        .map_err(|error| config_publication_error(config_path, error))?;
     Ok(AsnBanUpdateResult { added, removed })
 }
 

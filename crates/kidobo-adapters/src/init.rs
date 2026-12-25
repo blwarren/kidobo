@@ -13,7 +13,8 @@ use crate::command_common::is_executable_file;
 use crate::command_runner::{
     CommandExecutor, CommandResult, CommandRunnerError, SudoCommandRunner, SystemCommandExecutor,
 };
-use crate::limited_io::{create_private_string_atomic, create_string_atomic};
+use crate::config_management::{config_publication_error, confirm_config_durability};
+use crate::limited_io::{AtomicWriteError, create_private_string_atomic, create_string_atomic};
 
 /// Command boundary used for systemd initialization.
 pub trait InitCommandRunner {
@@ -123,12 +124,17 @@ impl<R: InitCommandRunner> InitProvisioner for FileInitProvisioner<R> {
         if let Some(parent) = path.parent() {
             self.ensure_dir(parent, ArtifactAccess::Default)?;
         }
-        let create = if access == ArtifactAccess::OwnerOnly {
-            create_private_string_atomic
+        let publication = if access == ArtifactAccess::OwnerOnly {
+            match create_private_string_atomic(path, contents) {
+                Err(error @ AtomicWriteError::AfterPublication(_)) => {
+                    return Err(config_publication_error(path, error));
+                }
+                other => other.map_err(AtomicWriteError::into_io_error),
+            }
         } else {
-            create_string_atomic
+            create_string_atomic(path, contents)
         };
-        match create(path, contents) {
+        match publication {
             Ok(()) => Ok(ProvisionState::Created),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let metadata = fs::metadata(path).map_err(|source| AppError::InitIo {
@@ -167,12 +173,15 @@ impl<R: InitCommandRunner> InitProvisioner for FileInitProvisioner<R> {
 }
 
 fn existing_file_state(path: &Path, access: ArtifactAccess) -> Result<ProvisionState, AppError> {
-    if access == ArtifactAccess::OwnerOnly
-        && crate::private_fs::secure_file(path).map_err(|source| AppError::InitIo {
-            path: path.to_path_buf(),
-            source,
-        })?
-    {
+    if access == ArtifactAccess::Default {
+        return Ok(ProvisionState::Preserved);
+    }
+    let secured = crate::private_fs::secure_file(path).map_err(|source| AppError::InitIo {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    confirm_config_durability(path)?;
+    if secured {
         Ok(ProvisionState::Secured)
     } else {
         Ok(ProvisionState::Preserved)
@@ -299,6 +308,38 @@ mod tests {
             provisioner.resolve_installed_executable(&candidates),
             Err(kidobo_app::AppError::InitBinaryPathUnavailable { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_creation_retry_confirms_the_visible_file_before_proceeding() {
+        let temp = TempDir::new().expect("tempdir");
+        let path = temp.path().join("config.toml");
+        let provisioner = FileInitProvisioner::new(Runner {
+            calls: RefCell::new(Vec::new()),
+            failure: None,
+        });
+        let attempt =
+            |contents| provisioner.ensure_file(&path, contents, ArtifactAccess::OwnerOnly);
+        for contents in ["original", "replacement"] {
+            let result = crate::limited_io::directory_sync_test::fail_once_at(
+                temp.path(),
+                std::io::Error::other("directory sync failed"),
+                || attempt(contents),
+            );
+            assert!(
+                matches!(result, Err(kidobo_app::AppError::ConfigDurability { .. })),
+                "{result:?}"
+            );
+        }
+        assert_eq!(
+            attempt("replacement").expect("retry"),
+            ProvisionState::Preserved
+        );
+        assert_eq!(
+            crate::limited_io::read_to_string_with_limit(&path, 1024).expect("config"),
+            "original"
+        );
     }
 
     #[cfg(unix)]
