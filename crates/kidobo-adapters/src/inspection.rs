@@ -21,6 +21,7 @@ use crate::command_runner::{
     CommandExecutor, CommandRequest, CommandResult, CommandRunnerError, DEFAULT_COMMAND_TIMEOUT,
     SystemCommandExecutor,
 };
+use crate::firewall_migration::LegacyBackend;
 use crate::ipset::{IpsetFamily, is_unsupported_terse_option_result, parse_ipset_header_family};
 use crate::iptables::{
     ChainAction, FirewallFamily, KIDOBO_CHAIN_NAME, KIDOBO_STAGING_CHAIN_NAME,
@@ -374,10 +375,7 @@ impl<E: CommandExecutor> SystemLiveProbe<E> {
             }
             Ok(false) => {}
         }
-        if backend != FirewallBackend::Nftables {
-            return None;
-        }
-        match self.previous_iptables_present(input, family) {
+        match self.previous_iptables_present(input, backend, family) {
             Ok(true) => Some(
                 "Previous iptables wiring is still present. Run kidobo sync to finish switching"
                     .to_string(),
@@ -392,47 +390,45 @@ impl<E: CommandExecutor> SystemLiveProbe<E> {
     fn previous_iptables_present(
         &self,
         input: &PathResolutionInput,
+        backend: FirewallBackend,
         family: AddressFamily,
     ) -> Result<bool, String> {
-        if crate::nftables::legacy_compat_present(|args| self.probe_nft(args), family)
-            .map_err(|error| error.to_string())?
-        {
-            return Ok(true);
-        }
         let ipv6 = family == AddressFamily::Ipv6;
-        if !crate::firewall_migration::legacy_filter_present(input, ipv6)? {
-            return Ok(false);
-        }
-        let program = if ipv6 {
-            "ip6tables-legacy"
-        } else {
-            "iptables-legacy"
+        let selected = match backend {
+            FirewallBackend::Iptables => {
+                let binary = family_binary(family);
+                let version = self.run(binary, &["-V"])?;
+                if !version.status.success() {
+                    return Err(probe_failure(binary, &version));
+                }
+                LegacyBackend::from_version(binary, &version.stdout)?
+            }
+            FirewallBackend::Nftables => {
+                if crate::nftables::legacy_compat_present(|args| self.probe_nft(args), family)
+                    .map_err(|error| error.to_string())?
+                {
+                    return Ok(true);
+                }
+                LegacyBackend::Nft
+            }
         };
+        let Some(other) = selected.alternate(input, ipv6)? else {
+            return Ok(false);
+        };
+        let firewall_family = if ipv6 {
+            FirewallFamily::Ipv6
+        } else {
+            FirewallFamily::Ipv4
+        };
+        let program = other.program(firewall_family);
         let result = self.run(program, &["-S"])?;
         if !result.status.success() {
             return Err(probe_failure(program, &result));
         }
-        if !result
-            .stdout
-            .lines()
-            .any(|line| line.starts_with("-P INPUT "))
-        {
-            return Err(format!(
-                "{program} returned a filter listing without an INPUT policy"
-            ));
-        }
-        for line in result.stdout.lines() {
-            if matches!(line, "-N kidobo-input" | "-N kidobo-input-stage") {
-                return Ok(true);
-            }
-            if line.starts_with("-A ")
-                && refers_to_managed_chain(line)
-                    .ok_or_else(|| format!("{program} returned an unparseable filter rule"))?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(
+            crate::firewall_migration::legacy_sets(firewall_family, program, &result.stdout)?
+                .is_some(),
+        )
     }
 }
 

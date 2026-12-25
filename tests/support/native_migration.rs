@@ -383,6 +383,163 @@ fn completed_native_receipt_does_not_hide_restored_rules_from_sync_or_flush() {
 }
 
 #[test]
+fn ordinary_alias_changes_reconcile_both_variants_without_native_receipts() {
+    for (start_legacy, rename, flush) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        let fixture = Fixture::new("iptables", true);
+        let variants = if start_legacy {
+            fixture.use_legacy_aliases();
+            ["legacy", "nft"]
+        } else {
+            ["nft", "legacy"]
+        };
+        for variant in variants {
+            for family in ["iptables", "ip6tables"] {
+                let tool = format!("{family}-{variant}");
+                seed_unrelated_legacy_chain(&fixture, &tool);
+                fs::write(fixture.iptables_path(&tool, "INPUT"), "").expect("empty INPUT");
+            }
+        }
+        let initial = fixture.sync(None);
+        assert!(initial.status.success(), "{initial:?}");
+        if start_legacy {
+            fixture.use_nft_aliases();
+        } else {
+            fixture.use_legacy_aliases();
+        }
+        let name = if rename { "updated" } else { "kidobo" };
+        fixture.configure_set("iptables", true, name);
+        let result = if flush {
+            fixture.run(&["flush", "--yes"], None)
+        } else {
+            fixture.sync(None)
+        };
+        assert!(result.status.success(), "{result:?}");
+        for (tool, suffix) in [("iptables", ""), ("ip6tables", "-v6")] {
+            assert_legacy_wiring_for_set(&fixture, &format!("{tool}-{}", variants[0]), None);
+            let set = format!("{name}{suffix}");
+            assert_legacy_wiring_for_set(
+                &fixture,
+                &format!("{tool}-{}", variants[1]),
+                (!flush).then_some(&set),
+            );
+        }
+        assert_named_iptables_sets(&fixture, "kidobo", !rename && !flush);
+        if rename {
+            assert_named_iptables_sets(&fixture, name, !flush);
+        }
+        if !flush {
+            let cleanup = fixture.run(&["flush", "--yes"], None);
+            assert!(cleanup.status.success(), "{cleanup:?}");
+            assert_named_iptables_sets(&fixture, name, false);
+        }
+        fixture.assert_saved_bans();
+    }
+}
+
+#[test]
+fn ordinary_flush_preserves_configured_type_checks_after_an_alias_change() {
+    let fixture = Fixture::new("iptables", false);
+    assert!(fixture.sync(None).status.success());
+    fixture.use_legacy_aliases();
+    fs::write(
+        fixture.root.path().join("config/config.toml"),
+        "[ipset]\nset_name='kidobo'\nset_type='hash:ip'\nenable_ipv6=false\n",
+    )
+    .expect("incompatible configured set type");
+    let result = fixture.run(&["flush", "--yes"], None);
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("hash:ip"),
+        "{result:?}"
+    );
+    let set = fixture.root.path().join("firewall/set-kidobo");
+    assert!(set.exists());
+    fixture.configure("iptables", false);
+    let retry = fixture.run(&["flush", "--yes"], None);
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(!set.exists());
+}
+
+#[test]
+fn ordinary_alias_changes_retire_disabled_ipv6_with_retryable_warnings() {
+    let fixture = Fixture::new("iptables", true);
+    seed_unrelated_legacy_chain(&fixture, "ip6tables-nft");
+    assert!(fixture.sync(None).status.success());
+    fixture.use_legacy_aliases();
+    fixture.configure_set("iptables", false, "updated");
+    for fault in [
+        "missing-ip6tables-nft",
+        "destroy-set-kidobo-v6",
+        "destroy-set-kidobo-v6",
+    ] {
+        let failed = fixture.sync(Some(fault));
+        assert!(failed.status.success(), "{failed:?}");
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains("disabled IPv6"),
+            "{failed:?}"
+        );
+        assert!(fixture.root.path().join("firewall/set-kidobo-v6").is_file());
+    }
+    let retry = fixture.sync(None);
+    assert!(retry.status.success(), "{retry:?}");
+    assert_legacy_wiring_for_set(&fixture, "ip6tables-nft", None);
+    assert_iptables_sets(&fixture, false);
+    assert!(fixture.root.path().join("firewall/set-updated").is_file());
+    assert!(
+        !fixture
+            .root
+            .path()
+            .join("kidobo-firewall-backend.json")
+            .exists()
+    );
+}
+
+#[test]
+fn ordinary_alias_cleanup_retries_preserve_old_sets_and_verify_both_families() {
+    let fixture = Fixture::new("iptables", true);
+    seed_unrelated_legacy_chain(&fixture, "iptables-nft");
+    seed_unrelated_legacy_chain(&fixture, "ip6tables-nft");
+    assert!(fixture.sync(None).status.success());
+    fixture.use_legacy_aliases();
+    fs::write(fixture.root.path().join("firewall/alias-ip6"), "nft\n").expect("keep IPv6");
+    fixture.configure_set("iptables", true, "updated");
+    for args in [
+        &["sync"][..],
+        &["flush", "--preflight"],
+        &["flush", "--yes"],
+    ] {
+        let missing = fixture.run(args, Some("missing-iptables-nft"));
+        assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("iptables-nft"));
+        assert_legacy_wiring(&fixture, "iptables-nft", true);
+        assert_named_iptables_sets(&fixture, "updated", false);
+    }
+    let failed = fixture.sync(Some("verify-renamed-ip6"));
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr)
+            .contains("could not verify new Kidobo input wiring"),
+        "{failed:?}"
+    );
+    assert_legacy_wiring(&fixture, "iptables-nft", true);
+    assert_iptables_sets(&fixture, true);
+    let busy = fixture.sync(Some("destroy-set-kidobo"));
+    assert_eq!(busy.status.code(), Some(1), "{busy:?}");
+    assert_legacy_wiring(&fixture, "iptables-nft", false);
+    assert_eq!(native_receipt(&fixture)["pending"], true);
+    let retry = fixture.sync(None);
+    assert!(retry.status.success(), "{retry:?}");
+    assert_iptables_sets(&fixture, false);
+    assert_named_iptables_sets(&fixture, "updated", true);
+    assert_legacy_wiring_for_set(&fixture, "ip6tables-nft", Some("updated-v6"));
+}
+
+#[test]
 fn reversing_with_changed_iptables_aliases_and_set_names_cleans_saved_residue() {
     for flush in [false, true] {
         let fixture = Fixture::new("iptables", true);

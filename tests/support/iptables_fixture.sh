@@ -76,6 +76,10 @@ case "${cmd}" in
     input_state="${state_dir}/INPUT"
     mkdir -p "${state_dir}"
     case "${1:-}" in
+      -V)
+        printf '%s v1.8.10 (nf_tables)\n' "$cmd"
+        exit 0
+        ;;
       -S)
         if [[ $# == 1 ]]; then
           printf '%s\n' '-P INPUT ACCEPT'
@@ -129,6 +133,10 @@ case "${cmd}" in
         sed -i "${position}c\-A ${chain} $*" "${state_dir}/${chain}"
         ;;
       -F)
+        if [[ "${KIDOBO_TEST_FAIL_FLUSH:-0}" == "1" ]]; then
+          echo "injected chain flush failure" >&2
+          exit 9
+        fi
         chain_state="${state_dir}/${2}"
         if [[ -f "${chain_state}" ]]; then
           : > "${chain_state}"

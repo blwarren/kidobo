@@ -17,28 +17,50 @@ use crate::command_runner::{CommandResult, CommandRunnerError};
 use crate::ipset::{IpsetCommandRunner, destroy_managed_ipset};
 use crate::iptables::{
     FirewallCommandRunner, FirewallFamily, KIDOBO_CHAIN_NAME, KIDOBO_STAGING_CHAIN_NAME,
-    check_managed_references, cleanup_firewall_wiring, managed_block_rule, matches_reply_exemption,
-    rule_body,
+    check_managed_references, cleanup_firewall_wiring, is_supported_managed_reference,
+    managed_block_rule, matches_reply_exemption, rule_body,
 };
 use crate::{limited_io, lock, nftables, path};
 
 const RECEIPT_LIMIT: usize = 64 * 1024;
 const RECEIPT_VERSION: u8 = 2;
 const TRACKED_SETS_VERSION: u8 = 3;
+// Only iptables variants are involved. Versions 1–3 require native cleanup
+// for every pending transition, so old readers must reject this state.
+const IPTABLES_TRANSITION_VERSION: u8 = 4;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-enum LegacyBackend {
+pub(crate) enum LegacyBackend {
     Xtables,
     Nft,
 }
 
 impl LegacyBackend {
-    fn program(self, family: FirewallFamily) -> &'static str {
+    pub(crate) fn program(self, family: FirewallFamily) -> &'static str {
         match (self, family) {
             (Self::Xtables, FirewallFamily::Ipv4) => "iptables-legacy",
             (Self::Xtables, FirewallFamily::Ipv6) => "ip6tables-legacy",
             (Self::Nft, FirewallFamily::Ipv4) => "iptables-nft",
             (Self::Nft, FirewallFamily::Ipv6) => "ip6tables-nft",
+        }
+    }
+
+    pub(crate) fn from_version(binary: &str, version: &str) -> Result<Self, String> {
+        match version.split_whitespace().last() {
+            Some("(nf_tables)") => Ok(Self::Nft),
+            Some("(legacy)") => Ok(Self::Xtables),
+            _ => Err(format!("cannot identify the selected {binary} variant")),
+        }
+    }
+
+    pub(crate) fn alternate(
+        self,
+        input: &PathResolutionInput,
+        ipv6: bool,
+    ) -> Result<Option<Self>, String> {
+        match self {
+            Self::Nft => Ok(legacy_filter_present(input, ipv6)?.then_some(Self::Xtables)),
+            Self::Xtables => Ok(Some(Self::Nft)),
         }
     }
 }
@@ -58,6 +80,18 @@ struct LegacyWiring {
 impl LegacyWiring {
     fn family(&self) -> FirewallFamily {
         family(self.ipv6)
+    }
+
+    fn cleanup_binary(
+        &self,
+        runner: &dyn FirewallCommandRunner,
+        native: bool,
+    ) -> Result<&'static str, String> {
+        let family = self.family();
+        if !native && selected_variant(runner, family)? == self.backend {
+            return Ok(family.binary());
+        }
+        Ok(self.backend.program(family))
     }
 
     fn verify_references(&self, current: &BTreeSet<String>) -> Result<(), String> {
@@ -99,6 +133,50 @@ impl Default for Receipt {
             legacy: Vec::new(),
             created_sets: Vec::new(),
         }
+    }
+}
+
+impl Receipt {
+    fn has_family(&self, ipv6: bool) -> bool {
+        self.legacy.iter().any(|w| w.ipv6 == ipv6)
+            || self.created_sets.iter().any(|set| set.ipv6 == ipv6)
+    }
+
+    fn merge(&mut self, discovered: Vec<LegacyWiring>) -> Result<(), String> {
+        // Keep the identities of busy sets even after their chains have been removed.
+        for found in discovered {
+            if let Some(saved) = self
+                .legacy
+                .iter_mut()
+                .find(|saved| saved.backend == found.backend && saved.ipv6 == found.ipv6)
+            {
+                if let Some(replacement) = &saved.replacement
+                    && found.sets.contains(replacement)
+                {
+                    saved.sets.insert(replacement.clone());
+                }
+                saved.verify_references(&found.sets)?;
+            } else {
+                self.legacy.push(found);
+            }
+        }
+        Ok(())
+    }
+
+    fn tracks_sets(&self) -> bool {
+        !self.created_sets.is_empty() || self.legacy.iter().any(|w| w.replacement.is_some())
+    }
+
+    fn mark_pending(&mut self, native: bool) {
+        self.pending = true;
+        self.native = native;
+        self.version = if !native {
+            IPTABLES_TRANSITION_VERSION
+        } else if self.tracks_sets() {
+            TRACKED_SETS_VERSION
+        } else {
+            RECEIPT_VERSION
+        };
     }
 }
 
@@ -147,14 +225,14 @@ fn read_receipt(path: &Path) -> Result<Receipt, String> {
     }
     let mut bindings = BTreeSet::new();
     let mut created = BTreeSet::new();
-    let tracks_switch = !receipt.created_sets.is_empty()
-        || receipt
-            .legacy
-            .iter()
-            .any(|wiring| wiring.replacement.is_some());
     let valid_version = match receipt.version {
-        RECEIPT_VERSION => !tracks_switch,
-        TRACKED_SETS_VERSION => receipt.pending && tracks_switch,
+        RECEIPT_VERSION => !receipt.tracks_sets() && (!receipt.pending || receipt.native),
+        TRACKED_SETS_VERSION => receipt.native && receipt.pending && receipt.tracks_sets(),
+        IPTABLES_TRANSITION_VERSION => {
+            !receipt.native
+                && receipt.pending
+                && (!receipt.legacy.is_empty() || !receipt.created_sets.is_empty())
+        }
         _ => false,
     };
     if !valid_version
@@ -166,7 +244,6 @@ fn read_receipt(path: &Path) -> Result<Receipt, String> {
                 })
                 || !created.insert(&set.name)
         })
-        || (receipt.pending && !receipt.native)
         || (!receipt.pending && !receipt.legacy.is_empty())
         || receipt.legacy.len() > 4
         || receipt
@@ -310,26 +387,62 @@ fn discover_legacy<R: FirewallCommandRunner + IpsetCommandRunner>(
             if !present {
                 continue;
             }
-            let family = family(ipv6);
-            let binary = backend.program(family);
-            let listing = checked(
-                FirewallCommandRunner::run(runner, binary, &["-w", "5", "-S"]),
-                binary,
-            )?;
-            if let Some(sets) = legacy_sets(family, &listing.stdout)? {
-                discovered.push(LegacyWiring {
-                    backend,
-                    ipv6,
-                    sets,
-                    replacement: None,
-                });
-            }
+            let binary = backend.program(family(ipv6));
+            discovered.extend(read_wiring(runner, ipv6, backend, binary)?);
         }
     }
     Ok(discovered)
 }
 
-fn legacy_sets(family: FirewallFamily, listing: &str) -> Result<Option<BTreeSet<String>>, String> {
+fn read_wiring(
+    runner: &dyn FirewallCommandRunner,
+    ipv6: bool,
+    backend: LegacyBackend,
+    binary: &str,
+) -> Result<Option<LegacyWiring>, String> {
+    let listing = checked(runner.run(binary, &["-w", "5", "-S"]), binary)?;
+    Ok(
+        legacy_sets(family(ipv6), binary, &listing.stdout)?.map(|sets| LegacyWiring {
+            backend,
+            ipv6,
+            sets,
+            replacement: None,
+        }),
+    )
+}
+
+// The selected alias is sufficient for its own variant. Inspect the other
+// variant independently, even on an upgrade with no prior receipt.
+fn discover_iptables_family(
+    runner: &dyn FirewallCommandRunner,
+    input: &PathResolutionInput,
+    ipv6: bool,
+    active_set: Option<&str>,
+) -> Result<Vec<LegacyWiring>, String> {
+    let family = family(ipv6);
+    let selected = selected_variant(runner, family)?;
+    let mut wiring = Vec::new();
+    if let Some(other) = selected.alternate(input, ipv6)? {
+        wiring.extend(read_wiring(runner, ipv6, other, other.program(family))?);
+    }
+    if let Some(current) = read_wiring(runner, ipv6, selected, family.binary())?
+        && active_set.is_none_or(|name| current.sets.iter().any(|set| set != name))
+    {
+        wiring.push(current);
+    }
+    Ok(wiring)
+}
+
+pub(crate) fn legacy_sets(
+    family: FirewallFamily,
+    binary: &str,
+    listing: &str,
+) -> Result<Option<BTreeSet<String>>, String> {
+    if !listing.lines().any(|line| line.starts_with("-P INPUT ")) {
+        return Err(format!(
+            "{binary} returned a filter listing without an INPUT policy"
+        ));
+    }
     check_managed_references(family, listing).map_err(|err| err.to_string())?;
     let mut owned = false;
     let mut sets = BTreeSet::new();
@@ -361,6 +474,11 @@ fn legacy_sets(family: FirewallFamily, listing: &str) -> Result<Option<BTreeSet<
             return Err(format!("unrecognized legacy Kidobo staging rule: {line}"));
         }
     }
+    if !owned && (!sets.is_empty() || listing.lines().any(is_supported_managed_reference)) {
+        return Err(format!(
+            "{binary} returned Kidobo rules without a chain declaration"
+        ));
+    }
     Ok(owned.then_some(sets))
 }
 
@@ -368,25 +486,25 @@ fn observe<R: FirewallCommandRunner + IpsetCommandRunner>(
     runner: &R,
     input: &PathResolutionInput,
     desired: FirewallBackend,
+    sync: Option<&EnforcementPlan>,
 ) -> Result<Receipt, String> {
     let mut receipt = read_receipt(&receipt_path(input)?)?;
     if desired == FirewallBackend::Nftables || receipt.native {
-        // Preserve the identities of busy sets even after their chains have been removed.
-        for found in discover_legacy(runner, input)? {
-            if let Some(saved) = receipt
-                .legacy
-                .iter_mut()
-                .find(|saved| saved.backend == found.backend && saved.ipv6 == found.ipv6)
-            {
-                if let Some(replacement) = &saved.replacement
-                    && found.sets.contains(replacement)
-                {
-                    saved.sets.insert(replacement.clone());
-                }
-                saved.verify_references(&found.sets)?;
-            } else {
-                receipt.legacy.push(found);
+        receipt.merge(discover_legacy(runner, input)?)?;
+    } else {
+        for ipv6 in [false, true] {
+            if ipv6 && sync.is_some_and(|plan| !plan.enable_ipv6) {
+                // Routine disabled-family cleanup is best effort after activation.
+                continue;
             }
+            let active = sync.filter(|_| !receipt.has_family(ipv6)).map(|plan| {
+                if ipv6 {
+                    plan.ipv6.set_name.as_str()
+                } else {
+                    plan.ipv4.set_name.as_str()
+                }
+            });
+            receipt.merge(discover_iptables_family(runner, input, ipv6, active)?)?;
         }
     }
     Ok(receipt)
@@ -396,6 +514,7 @@ fn verify_cleanup_tools<R: FirewallCommandRunner + IpsetCommandRunner>(
     runner: &R,
     receipt: &Receipt,
     desired: FirewallBackend,
+    defer_ipv6: bool,
 ) -> Result<(), String> {
     if desired == FirewallBackend::Iptables && receipt.native {
         checked(
@@ -404,7 +523,13 @@ fn verify_cleanup_tools<R: FirewallCommandRunner + IpsetCommandRunner>(
         )?;
     }
     for wiring in &receipt.legacy {
-        let binary = wiring.backend.program(wiring.family());
+        if wiring.ipv6 && defer_ipv6 {
+            continue;
+        }
+        let binary = wiring.cleanup_binary(
+            runner,
+            receipt.native || desired == FirewallBackend::Nftables,
+        )?;
         checked(FirewallCommandRunner::run(runner, binary, &["-V"]), binary)?;
     }
     if !receipt.created_sets.is_empty()
@@ -424,11 +549,10 @@ pub(crate) fn prepare_flush<R: FirewallCommandRunner + IpsetCommandRunner>(
     desired: FirewallBackend,
     mode: CleanupMode,
 ) -> Result<(), String> {
-    let mut receipt = observe(runner, input, desired)?;
-    verify_cleanup_tools(runner, &receipt, desired)?;
+    let mut receipt = observe(runner, input, desired, None)?;
+    verify_cleanup_tools(runner, &receipt, desired, false)?;
     if mode == CleanupMode::Execute && !receipt.legacy.is_empty() {
-        receipt.pending = true;
-        receipt.native = true;
+        receipt.mark_pending(receipt.native || desired == FirewallBackend::Nftables);
         store_receipt(&receipt_path(input)?, &receipt)?;
     }
     Ok(())
@@ -440,10 +564,15 @@ pub(crate) fn prepare<R: FirewallCommandRunner + IpsetCommandRunner>(
     plan: &EnforcementPlan,
 ) -> Result<bool, String> {
     let desired = plan.backend;
-    let mut receipt = observe(runner, input, desired)?;
-    verify_cleanup_tools(runner, &receipt, desired)?;
+    let mut receipt = observe(runner, input, desired, Some(plan))?;
+    let defer_ipv6 = desired == FirewallBackend::Iptables && !receipt.native && !plan.enable_ipv6;
+    verify_cleanup_tools(runner, &receipt, desired, defer_ipv6)?;
     let switching = match desired {
-        FirewallBackend::Iptables => receipt.native,
+        FirewallBackend::Iptables => {
+            receipt.native
+                || receipt.has_family(false)
+                || (plan.enable_ipv6 && receipt.has_family(true))
+        }
         FirewallBackend::Nftables => receipt.pending || !receipt.legacy.is_empty(),
     };
     if switching && desired == FirewallBackend::Iptables {
@@ -459,14 +588,16 @@ pub(crate) fn prepare<R: FirewallCommandRunner + IpsetCommandRunner>(
                 && !wiring.sets.contains(&spec.set_name)
             {
                 wiring.replacement = Some(spec.set_name.clone());
-                receipt.version = TRACKED_SETS_VERSION;
             }
         }
     }
     let native = receipt.native || desired == FirewallBackend::Nftables;
     if receipt.native != native || switching {
-        receipt.pending = switching;
-        receipt.native = native;
+        if switching {
+            receipt.mark_pending(native);
+        } else {
+            receipt.native = native;
+        }
         store_receipt(&receipt_path(input)?, &receipt)?;
     }
     Ok(switching)
@@ -498,12 +629,12 @@ pub(crate) fn record_created_set(
             }
             return Ok(());
         }
-        receipt.version = TRACKED_SETS_VERSION;
         receipt.created_sets.push(CreatedSet {
             name: spec.set_name.clone(),
             set_type: spec.set_type.clone(),
             ipv6,
         });
+        receipt.mark_pending(receipt.native);
         store_receipt(&path, &receipt)
     };
     save().map_err(|error| {
@@ -523,11 +654,7 @@ fn selected_variant(
 ) -> Result<LegacyBackend, String> {
     let binary = family.binary();
     let version = checked(runner.run(binary, &["-V"]), binary)?;
-    match version.stdout.split_whitespace().last() {
-        Some("(nf_tables)") => Ok(LegacyBackend::Nft),
-        Some("(legacy)") => Ok(LegacyBackend::Xtables),
-        _ => Err(format!("cannot identify the selected {binary} variant")),
-    }
+    LegacyBackend::from_version(binary, &version.stdout)
 }
 
 fn remove_recorded_wiring<R: FirewallCommandRunner>(
@@ -535,6 +662,7 @@ fn remove_recorded_wiring<R: FirewallCommandRunner>(
     receipt: &Receipt,
     ipv6: bool,
     keep: Option<LegacyBackend>,
+    configured: Option<&ManagedSetSpec>,
 ) -> Result<Vec<CleanupSet>, String> {
     let mut sets = receipt
         .created_sets
@@ -545,11 +673,24 @@ fn remove_recorded_wiring<R: FirewallCommandRunner>(
     let mut failures = Vec::new();
     for wiring in receipt.legacy.iter().filter(|wiring| wiring.ipv6 == ipv6) {
         for name in &wiring.sets {
-            sets.entry(name.clone())
-                .or_insert_with(|| DEFAULT_IPSET_TYPE.to_owned());
+            // Exclusive creation records take precedence. For a still-configured
+            // set retain the same type check as ordinary iptables cleanup.
+            sets.entry(name.clone()).or_insert_with(|| {
+                configured
+                    .filter(|spec| spec.set_name == *name)
+                    .map_or_else(
+                        || DEFAULT_IPSET_TYPE.to_owned(),
+                        |spec| spec.set_type.clone(),
+                    )
+            });
         }
         if Some(wiring.backend) != keep {
-            let binary = wiring.backend.program(wiring.family());
+            let binary = if keep.is_some() {
+                // The alias is the verified destination and must never be torn down.
+                wiring.backend.program(wiring.family())
+            } else {
+                wiring.cleanup_binary(runner, receipt.native)?
+            };
             if let Err(error) = remove_legacy_wiring(&LegacyRunner { runner, binary }, wiring) {
                 failures.push(error);
             }
@@ -575,10 +716,12 @@ fn remove_legacy_wiring<R: FirewallCommandRunner>(
 ) -> Result<(), String> {
     let family = wiring.family();
     let binary = runner.binary;
-    let listing = checked(runner.run(binary, &["-w", "5", "-S"]), binary)?;
-    if let Some(current) = legacy_sets(family, &listing.stdout)? {
-        wiring.verify_references(&current)?;
+    if let Some(current) = read_wiring(runner, wiring.ipv6, wiring.backend, binary)? {
+        wiring.verify_references(&current.sets)?;
         cleanup_firewall_wiring(runner, family).map_err(|err| err.to_string())?;
+        if read_wiring(runner, wiring.ipv6, wiring.backend, binary)?.is_some() {
+            return Err(format!("Kidobo wiring remains in {binary} after cleanup"));
+        }
     }
     Ok(())
 }
@@ -590,7 +733,7 @@ pub(crate) fn finish_switch<R: FirewallCommandRunner + IpsetCommandRunner>(
     plan: &EnforcementPlan,
 ) -> Result<(), String> {
     let path = receipt_path(input)?;
-    let receipt = read_receipt(&path)?;
+    let mut receipt = read_receipt(&path)?;
     if !receipt.pending {
         return Err("missing pending firewall backend state".to_owned());
     }
@@ -607,10 +750,15 @@ pub(crate) fn finish_switch<R: FirewallCommandRunner + IpsetCommandRunner>(
     };
     // Identify both destinations before tearing down either family's previous wiring.
     let variants = [(false, selected(false)?), (true, selected(true)?)];
+    let defer_ipv6 = iptables && !receipt.native && !plan.enable_ipv6;
     let mut failures = Vec::new();
     for (ipv6, keep) in variants {
+        if ipv6 && defer_ipv6 {
+            continue;
+        }
         let family = address_family(ipv6);
         if iptables
+            && receipt.native
             && let Err(error) = nftables::remove(
                 |args| IpsetCommandRunner::run_os(runner, "nft", args),
                 family,
@@ -618,7 +766,7 @@ pub(crate) fn finish_switch<R: FirewallCommandRunner + IpsetCommandRunner>(
         {
             failures.push(error.to_string());
         }
-        match remove_recorded_wiring(runner, &receipt, ipv6, keep) {
+        match remove_recorded_wiring(runner, &receipt, ipv6, keep, None) {
             Ok(sets) => {
                 for set in sets {
                     if iptables
@@ -640,6 +788,11 @@ pub(crate) fn finish_switch<R: FirewallCommandRunner + IpsetCommandRunner>(
     if !failures.is_empty() {
         return Err(failures.join("; "));
     }
+    if defer_ipv6 && receipt.has_family(true) {
+        receipt.legacy.retain(|w| w.ipv6);
+        receipt.created_sets.retain(|set| set.ipv6);
+        return store_receipt(&path, &receipt);
+    }
     store_receipt(
         &path,
         &Receipt {
@@ -647,6 +800,34 @@ pub(crate) fn finish_switch<R: FirewallCommandRunner + IpsetCommandRunner>(
             ..Receipt::default()
         },
     )
+}
+
+/// Runs after enabled-family activation. A failed cleanup must retain old names
+/// for retry, but must not prevent a later IPv4-only sync from refreshing IPv4.
+pub(crate) fn cleanup_disabled_variants<R: FirewallCommandRunner + IpsetCommandRunner>(
+    runner: &R,
+    input: &PathResolutionInput,
+    plan: &EnforcementPlan,
+) -> Result<bool, String> {
+    let path = receipt_path(input)?;
+    let mut receipt = read_receipt(&path)?;
+    if receipt.native || receipt.has_family(false) {
+        return Err("enabled firewall migration is still pending".to_owned());
+    }
+    receipt.merge(discover_iptables_family(runner, input, true, None)?)?;
+    if !receipt.has_family(true) {
+        return Ok(false);
+    }
+    receipt.mark_pending(false);
+    store_receipt(&path, &receipt)?;
+    for set in remove_recorded_wiring(runner, &receipt, true, None, Some(&plan.ipv6))? {
+        if set.set_name == plan.ipv4.set_name {
+            return Err("disabled IPv6 set name matches the IPv4 set".to_owned());
+        }
+        destroy_managed_ipset(runner, &set.set_name, &set.set_type, set.family)?;
+    }
+    clear_after_flush(input)?;
+    Ok(true)
 }
 
 /// Remove all verified wiring for a full flush, retaining set identities on failure.
@@ -662,6 +843,9 @@ pub(crate) fn flush_family<R: FirewallCommandRunner + IpsetCommandRunner>(
         None => Receipt::default(),
     };
     if desired == FirewallBackend::Iptables && !receipt.native {
+        if receipt.has_family(ipv6) {
+            return remove_recorded_wiring(runner, &receipt, ipv6, None, configured_set);
+        }
         cleanup_firewall_wiring(runner, family(ipv6))
             .map_err(|error| format!("firewall cleanup failed for {:?}: {error}", family(ipv6)))?;
         return Ok(configured_set.into_iter().map(CleanupSet::from).collect());
@@ -679,7 +863,7 @@ pub(crate) fn flush_family<R: FirewallCommandRunner + IpsetCommandRunner>(
             address_family(ipv6)
         )
     });
-    let recorded = remove_recorded_wiring(runner, &receipt, ipv6, None);
+    let recorded = remove_recorded_wiring(runner, &receipt, ipv6, None, None);
     match (native, recorded) {
         (Ok(()), result) => result,
         (Err(error), Ok(_)) => Err(error),

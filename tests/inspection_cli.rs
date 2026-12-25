@@ -156,8 +156,13 @@ printf '%s\n' '-P INPUT ACCEPT' '-N kidobo-input' '-A INPUT -j kidobo-input' '-A
 
     fn write_tool(&self, name: &str, body: &str) {
         let path = self.bin.join(name);
+        let version = if matches!(name, "iptables" | "ip6tables") {
+            r#"if [ "$*" = "-V" ]; then echo "iptables v1.8.10 (${KIDOBO_TEST_ALIAS:-nf_tables})"; exit 0; fi"#
+        } else {
+            ""
+        };
         let contents = format!(
-            "#!/bin/sh\nprintf '%s %s\\n' '{name}' \"$*\" >> \"$KIDOBO_TEST_TOOL_LOG\"\n{body}"
+            "#!/bin/sh\nprintf '%s %s\\n' '{name}' \"$*\" >> \"$KIDOBO_TEST_TOOL_LOG\"\n{version}\n{body}"
         );
         fs::write(&path, contents).expect("write fake command");
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fake command");
@@ -365,6 +370,40 @@ fn native_check_uses_nft_and_reports_an_overlap_as_unknown() {
     let log = fixture.tool_log();
     assert!(log.contains("nft get element ip kidobo blocked_sources { 203.0.113.7 }"));
     assert!(log.lines().all(|line| line.starts_with("nft ")), "{log}");
+}
+
+#[test]
+fn ordinary_alias_changes_make_unverified_iptables_verdicts_unknown() {
+    for (alias, alternate) in [("nf_tables", "iptables-legacy"), ("legacy", "iptables-nft")] {
+        let fixture = Fixture::new(Some(&config(false)), None, None);
+        fixture.write_tool("iptables", "echo '-P INPUT ACCEPT'");
+        fs::write(fixture.temp.path().join("ip_tables_names"), "filter\n").expect("legacy table");
+        let env = [("KIDOBO_TEST_ALIAS", alias)];
+        let check = || fixture.run(&["check", "203.0.113.5", "--format", "json"], &env);
+        for body in [
+            "exit 1",
+            "printf '%s\\n' '-P INPUT ACCEPT' 'malformed listing'",
+            "printf '%s\\n' '-P INPUT ACCEPT' '-A INPUT -j kidobo-input'",
+            "printf '%s\\n' '-P INPUT ACCEPT' '-N kidobo-input' '-A INPUT -j kidobo-input'",
+        ] {
+            fixture.write_tool(alternate, body);
+            let result = check();
+            assert_eq!(result.status.code(), Some(1), "{result:?}");
+            assert_eq!(json_output(&result)["verdict"], "unknown");
+            let status = fixture.run(&["status", "--format", "json"], &env);
+            assert_eq!(json_output(&status)["ipv4"]["enforcement"], "unknown");
+        }
+        fixture.write_tool(alternate, "echo '-P INPUT ACCEPT'");
+        assert_eq!(json_output(&check())["verdict"], "not_blocked");
+        assert!(
+            !fixture
+                .temp
+                .path()
+                .join("kidobo-firewall-backend.json")
+                .exists()
+        );
+        assert!(!fixture.tool_log().contains("sudo "));
+    }
 }
 
 #[test]

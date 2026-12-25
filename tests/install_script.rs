@@ -168,6 +168,8 @@ elif [[ "$name" == ipset && "$1" == destroy && ${#2} -gt 31 ]]; then
   exit 2
 elif [[ "${name}" == "iptables" || "${name}" == "ip6tables" ]]; then
   args=" $* "
+  if [[ "$1" == -V ]]; then printf '%s v1.8.10 (nf_tables)\n' "$name"; fi
+  if [[ "${args}" == *" -S " ]]; then printf '%s\n' '-P INPUT ACCEPT'; fi
   if [[ "${args}" == *" -D INPUT "* ]]; then
     echo "Bad rule (does a matching rule exist in that chain?)." >&2
     exit 1

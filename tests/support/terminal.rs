@@ -39,7 +39,7 @@ impl Fixture {
             "[ \"$*\" = 'list -name' ] || exit 92\nprintf 'kidobo\\nkidobo-v6\\n'\n",
         );
         for binary in ["iptables", "ip6tables"] {
-            fixture.write_tool(binary, "[ \"$*\" = '-S' ] || exit 93\nexit 0\n");
+            fixture.write_tool(binary, "if [ \"$*\" = '-V' ]; then echo 'iptables v1.8.10 (nf_tables)'; exit 0; fi\n[ \"$*\" = '-S' ] || exit 93\necho '-P INPUT ACCEPT'\n");
         }
         for binary in ["bgpq4", "systemctl"] {
             fixture.write_tool(binary, "exit 94\n");

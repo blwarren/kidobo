@@ -520,11 +520,12 @@ fn flush_command_failure_maps_to_one_after_attempting_cache_cleanup() {
             path_with_bin_prefix(fake_sudo.parent().expect("sudo parent")),
         )
         .env("KIDOBO_TEST_SUDO_TOUCHED", &sudo_marker)
-        .env("KIDOBO_TEST_FAIL_SUDO", "1");
+        .env("KIDOBO_TEST_FAIL_FLUSH", "1");
     let output = command.output().expect("run flush");
 
     assert_eq!(output.status.code(), Some(1));
     assert!(sudo_marker.exists());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("injected chain flush failure"));
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("flush cleanup incomplete"),
         "unexpected stderr: {}",

@@ -200,7 +200,8 @@ legacy() {
             printf '%s v1.8.10 (%s)\n' "$tool" "$listing_version" ;;
         '-S'|'-w 5 -S')
             event list-legacy "$family" "$tool"
-            if [[ "$fault" == "verify-legacy-$family" && "$tool" == "$cmd" ]]; then
+            if [[ "$tool" == "$cmd" && ( "$fault" == "verify-legacy-$family" ||
+                  ( "$fault" == "verify-renamed-$family" && -f "$state/set-updated-v6" ) ) ]]; then
                 # The kernel listing still has canonical INPUT wiring. Omitting the managed
                 # block rule triggers destination verification, which checks more than the jump.
                 KIDOBO_ROOT="$fixture_root" "$fixture_tool" -n "$cmd" "$@" |

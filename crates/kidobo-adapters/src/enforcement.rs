@@ -218,7 +218,17 @@ where
                 .collect();
         }
         let mut notices = Vec::new();
-        if let Err(error) = cleanup_firewall_wiring(&self.runner, FirewallFamily::Ipv6) {
+        if let Some(input) = &self.input {
+            match firewall_migration::cleanup_disabled_variants(&self.runner, input, plan) {
+                Ok(true) => return notices,
+                Ok(false) => {}
+                Err(error) => {
+                    return vec![Notice::warning(format!(
+                        "disabled IPv6 firewall cleanup failed softly: {error}"
+                    ))];
+                }
+            }
+        } else if let Err(error) = cleanup_firewall_wiring(&self.runner, FirewallFamily::Ipv6) {
             notices.push(Notice::warning(format!(
                 "disabled IPv6 firewall cleanup failed softly; retained the configured IPv6 set: {error}"
             )));
