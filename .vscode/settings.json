@@ -1,0 +1,8 @@
+{
+    "[markdown]": {
+        "editor.rulers": [80],
+        "rewrap.wrappingColumn": 80,
+        "rewrap.autoWrap.enabled": true,
+        "rewrap.onSave": false
+    }
+}
