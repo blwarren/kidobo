@@ -251,6 +251,13 @@ fn acquire_existing_shared(path: &Path) -> Result<FileLock, LockError> {
         path: path.to_path_buf(),
         source,
     })?;
+    verify_storage_lock(&file, path)?;
+    file.try_lock_shared()
+        .map_err(|error| lock_error(path, error))?;
+    Ok(FileLock { file })
+}
+
+fn verify_storage_lock(file: &File, path: &Path) -> Result<(), LockError> {
     let metadata = file.metadata().map_err(|source| LockError::OpenFile {
         path: path.to_path_buf(),
         source,
@@ -264,9 +271,7 @@ fn acquire_existing_shared(path: &Path) -> Result<FileLock, LockError> {
             ),
         });
     }
-    file.try_lock_shared()
-        .map_err(|error| lock_error(path, error))?;
-    Ok(FileLock { file })
+    Ok(())
 }
 
 impl LockManager for FileLockManager {
@@ -311,7 +316,7 @@ pub fn acquire_non_blocking(path: &Path) -> Result<FileLock, LockError> {
 
         options
             .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK);
     }
 
     let file = options.open(path).map_err(|err| LockError::OpenFile {
@@ -319,6 +324,7 @@ pub fn acquire_non_blocking(path: &Path) -> Result<FileLock, LockError> {
         source: err,
     })?;
 
+    verify_storage_lock(&file, path)?;
     enforce_mode_0600(&file, path)?;
 
     try_lock_file(file, path)
@@ -370,6 +376,25 @@ mod tests {
     use crate::limited_io::read_bytes_with_limit;
 
     use super::{LockError, acquire_non_blocking, unprivileged_status};
+
+    #[cfg(unix)]
+    #[test]
+    fn storage_lock_rejects_fifo_without_changing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().expect("tempdir");
+        let path = temp.path().join("sync.lock");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR).expect("FIFO");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("mode");
+        assert!(matches!(
+            acquire_non_blocking(&path),
+            Err(LockError::OpenFile { .. })
+        ));
+        assert_eq!(
+            fs::metadata(&path).expect("metadata").permissions().mode() & 0o777,
+            0o644
+        );
+    }
 
     #[test]
     fn fixture_lock_rejects_root_capable_and_unreadable_credentials() {

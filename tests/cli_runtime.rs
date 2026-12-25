@@ -997,6 +997,26 @@ fn lookup_file_mode_uses_local_sources_and_exits_zero() {
 
 #[cfg(unix)]
 #[test]
+fn nonregular_storage_lock_stops_a_ban_before_saving() {
+    let original = "192.0.2.0/28\n";
+    let root = create_lookup_root(original);
+    create_fifo(&root.path().join("cache/sync.lock"));
+    let child = kidobo_with_root_command(root.path(), &["ban", "--no-apply", "203.0.113.7"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run ban");
+    let output = wait_child_with_deadline(child, Duration::from_secs(2)).expect("prompt failure");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("must be a regular file"));
+    assert_eq!(
+        read_to_string_with_limit(&root.path().join("data/blocklist.txt"), 1024)
+            .expect("original blocklist"),
+        original
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn lookup_and_ban_file_inputs_reject_fifos_without_blocking() {
     for idle_writer in [false, true] {
         for command_name in ["lookup", "ban"] {
