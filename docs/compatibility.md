@@ -55,8 +55,8 @@ currently always `null`. Unavailable observations appear as `null` or `unknown`.
 unknown. Automation should inspect the reported fields.
 Both backends report enforcement as `unknown` when a migration receipt cannot
 be validated or a native receipt awaits the [upgrade check](operations.md#switch-firewall-backends).
-Native inspection also reports `unknown` when previous iptables wiring is
-present or cannot be ruled out, even after a completed switch.
+Both backends report `unknown` when previous iptables wiring in another
+variant is present or cannot be ruled out, even after a completed switch.
 
 `check IP` accepts one IPv4 or IPv6 address, not a CIDR. Its verdict is
 `blocked`, `not_blocked`, or `unknown` for Kidobo's managed rules on the incoming
@@ -99,7 +99,9 @@ question remains independent.
 
 `sources` and `allow` inspect or edit saved configuration only. They do not
 fetch remote feeds, refresh caches, or update firewall enforcement. Exact
-canonical allow duplicates are no-ops. A distinct allow target already
+canonical allow duplicates are no-ops. Unchanged edits still take the process
+lock, revalidate the configuration and confirm directory synchronization
+without rewriting the file. Duplicate feed additions still fail. A distinct allow target already
 covered by a broader exemption can be saved without expanding coverage or
 confirmation. Adding an allow range that expands exemption coverage requires
 an interactive default-no confirmation or `--yes`; exact canonical removal
@@ -149,9 +151,9 @@ provided. `flush --cache-only` remains confirmation-free and preserves live
 enforcement. Both forms clear [source caches](operations.md#remove-managed-enforcement),
 including ASN prefixes, while preserving ASN usage history and saved bans.
 Full flush and host uninstall check the selected backend's tools
-and any tools needed to clean up an interrupted switch. On iptables this includes
-`ip6tables` even for IPv4-only configurations. Native cleanup requires `nft`
-and can require [legacy discovery tools](operations.md#switch-firewall-backends).
+and any [variant discovery tools](operations.md#switch-firewall-backends)
+needed for either family. On iptables this includes `ip6tables` even for
+IPv4-only configurations. Native cleanup requires `nft`.
 If cleanup fails, uninstall stops before removing installed artifacts. Live
 rules or source caches may already have been removed. See
 [Uninstall safely](operations.md#uninstall-safely).
@@ -207,10 +209,10 @@ to test firewall enforcement, systemd, upgrades, and uninstall.
 
 The installer requires Bash and its documented command-line tools. The default
 firewall backend requires `ipset` and `iptables`/`ip6tables`. The native
-nftables backend requires `nft` and may require
+nftables backend requires `nft`. Either backend may require additional
 [iptables tools](operations.md#switch-firewall-backends) on each sync or inspection.
 Finish a pending switch before downgrading because older binaries cannot read
-version 3 runtime receipts. The supplied timer requires systemd. Guided setup and
+version 3 or 4 runtime receipts. The supplied timer requires systemd. Guided setup and
 `doctor` require `bgpq4` only when it is the sole configured ASN provider.
 The `binary_bgpq4` check reports `SKIP` when disabled or missing with RIPE enabled.
 Resolver usage appears in the existing `checks` array. See

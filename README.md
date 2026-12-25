@@ -17,8 +17,9 @@ with the systemd timer.
 - Kidobo runs firewall updates through `sudo -n`. The default backend uses
   `iptables` and `ipset`. It also needs `ip6tables` for IPv6 (enabled by
   default) and for full cleanup or uninstall, even on IPv4-only configurations.
-  The opt-in native backend uses `nft` for both families. Checking for existing
-  rules can also require iptables tools, even on a first native sync. See
+  The opt-in native backend uses `nft` for both families. Both backends may
+  need explicit `iptables-legacy` or `iptables-nft` tools and their IPv6
+  equivalents to detect previous rules. See
   [Switch firewall backends](docs/operations.md#switch-firewall-backends).
 - ASN bans use RIPE RIS over HTTPS by default. Install `bgpq4` for the
   default backup or [choose a single provider](docs/operations.md#asn-resolution).

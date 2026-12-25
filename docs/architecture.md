@@ -76,6 +76,13 @@ removals confirms the temporary file's parent directory first, so retrying
 after a rename cannot bypass a failed directory sync. Workflow-specific interfaces preserve these ordering and
 cancellation boundaries; they do not introduce a shared transaction or global runtime abstraction.
 
+Configuration edits revalidate the reviewed revision under the storage lock.
+Even unchanged edits confirm the parent directory sync before reporting success
+or a duplicate feed. Creation and replacement distinguish a failure before
+publication from an already visible file with unconfirmed durability. Setup
+stops before provisioning on either failure. Storage locks must be regular files.
+Both readers and writers check the opened descriptor before locking or changing permissions.
+
 ## ASN resolution
 
 The core configuration preserves provider order. The application selects
@@ -113,6 +120,9 @@ including mapped 6to4 matches when enabled. File lookup indexes the entries for 
 Each target's matches are sorted by label, source line and CIDR, then deduplicated. Providers return
 notices for unavailable ASN caches through the lookup summary.
 The CLI sends them to lookup diagnostics or the offline section of `check`.
+Remote cache admission and offline matching share the same first-column tokenizer.
+Admission still counts each data line before parsing. Lookup retains the original
+address or CIDR token for display.
 
 Lookup emits borrowed matches one target at a time through a fallible callback.
 The application returns counts and diagnostics; the CLI writes rows incrementally
@@ -193,8 +203,10 @@ per-family replacements remain separate transactions; a later failure can
 leave one family updated. Pruning expired records is best effort and occurs
 only after all enforcement work succeeds.
 
-The iptables enforcement adapter retains the 31-character ipset name constraint, the existing temporary-set
-suffix, restore-and-swap replacement, per-set atomicity, and best-effort temporary-set destruction.
+The iptables adapter creates a temporary ipset exclusively before loading entries
+and swapping sets in a single restore script. Names keep the eight-digit hex suffix
+and 31-character limit. A creation failure leaves the existing set untouched.
+After successful creation, a guard attempts cleanup even if the restore fails.
 IPv4 and IPv6 stay separate; their replacements are not one transaction. Establish new enforcement
 before deleting old copies, even if a partial failure leaves duplicates. A successful sync leaves one
 `kidobo-input` chain with exactly two ordered rules: a conntrack `RELATED,ESTABLISHED` match in the
@@ -240,6 +252,12 @@ records the name, type and family of each set created exclusively by the
 switch. It also tracks planned changes to a recorded variant's set name.
 A planned name becomes a cleanup candidate only after discovery observes
 the reference. Unexpected new references stop cleanup.
+Version 4 records pending iptables-only cleanup without requiring native table
+removal. Under the namespace lock, ordinary iptables operations identify the
+selected variant per family and discover previous wiring even without a receipt.
+Routine disabled-IPv6 cleanup runs after IPv4 activation and retains failed
+cleanup identities for retry. Read-only inspection checks for alternative
+wiring before and after observing the selected variant.
 Sync verifies all enabled destination families before retiring old wiring.
 When switching back to iptables, the selected variant and active sets survive.
 Full flush removes all recorded variants before destroying their sets. A

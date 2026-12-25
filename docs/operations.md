@@ -161,6 +161,20 @@ that rejects it.
 
 ### Switch firewall backends
 
+Changing which variant the system's `iptables` or `ip6tables` command runs can
+leave the previous rules active. Run `sudo kidobo sync` after an alias change.
+Kidobo checks each family independently, even on the first run after an upgrade.
+
+- If the alias uses `nf_tables` and a legacy `filter` table exists, keep
+  `iptables-legacy` or `ip6tables-legacy` available for that family.
+- If the alias uses `legacy`, keep `iptables-nft` or `ip6tables-nft` available
+  to check the other variant.
+
+If Kidobo cannot verify the other variant, `check` and `status` report unknown
+enforcement. Sync stops for an affected enabled family. Disabled IPv6 cleanup
+warns and retries on the next sync. Full flush and uninstall require successful
+inspection of both families. Restore any missing tools and retry the operation.
+
 Set `backend = "nftables"` under `[firewall]`, install the distro's `nft`
 command, and run `sudo kidobo sync`. The timer also applies this choice on
 its next scheduled sync. Kidobo verifies the new enforcement for every
@@ -193,7 +207,7 @@ counters when the action and set timeout match. Leave the empty
 stale transactions.
 
 Finish any interrupted switch with the current binary before downgrading.
-Pending switches can use a version 3 runtime receipt that older binaries
+Pending switches can use a version 3 or 4 runtime receipt that older binaries
 cannot read. Rerun sync and verify each enabled family with `sudo kidobo status`.
 
 Before downgrading a native installation to v0.17.0 or earlier, use the
@@ -289,6 +303,10 @@ command output goes to stdout. `KIDOBO_LOG_FORMAT=auto|human|journal` controls
 log formatting; `auto` uses human logs on an interactive terminal and journal
 fields for redirected or systemd output. `KIDOBO_LOG_COLOR=auto|always|never`
 controls log colors, and `NO_COLOR` disables automatic color.
+
+In noninteractive sync logs, the final ipset or nftables counts describe the
+entries submitted to the backend. The `sync completed` line counts normalized
+networks. A `/0` counts as one network and two submitted entries.
 
 For ASN bans, `sync --timer` also reports `ASN resolution` within the
 `load_sources` stage. Use `wall_ms` to see how much of that stage went to
@@ -569,6 +587,12 @@ values and redacts URL credentials and query or fragment values.
 The report omits the firewall backend. Read `firewall.backend` in the
 selected file to check that choice. It defaults to `iptables`.
 
+If Kidobo cannot confirm configuration durability, the file is already visible.
+A scheduled sync may apply it. Correct the filesystem error and repeat the
+command before applying changes manually. Even unchanged edits take the lock
+and confirm the saved directory entry without rewriting the file. Repeating
+`sources add` for an existing URL still reports a duplicate after this check.
+
 ### Remote feeds
 
 Run `sudo kidobo sources list` (or `sudo kidobo sources`) to see configured
@@ -640,7 +664,7 @@ suggestions, including shell names after `kidobo completions`.
 `sudo kidobo flush` removes managed firewall rules, address sets, and source caches.
 Full cleanup checks the configured backend's tools before removing rules or clearing
 caches. The iptables backend requires `ipset`, `iptables`, and `ip6tables`
-even when IPv6 is disabled. Native cleanup requires `nft` and may also need
+even when IPv6 is disabled. Native cleanup requires `nft`. Both backends may need
 [iptables discovery and cleanup tools](#switch-firewall-backends).
 An interrupted switch can require both tool sets. Full flush also checks
 recorded iptables variants and set names, even if the system aliases or
