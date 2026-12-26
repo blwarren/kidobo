@@ -13,7 +13,7 @@ aws-lc-rs v1.20.0 — ISC AND (Apache-2.0 OR ISC) (using Apache-2.0 where offere
 aws-lc-sys v0.48.0 — ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) (using Apache-2.0 where offered as an alternative)
 base64 v0.23.1 — MIT OR Apache-2.0 (using MIT)
 bitflags v2.13.2 — MIT OR Apache-2.0 (using MIT)
-block-buffer v0.12.2 — MIT OR Apache-2.0 (using MIT)
+block-buffer v0.12.3 — MIT OR Apache-2.0 (using MIT)
 bytes v1.12.2 — MIT
 cfg-if v1.0.5 — MIT OR Apache-2.0 (using MIT)
 clap v4.6.10 — MIT OR Apache-2.0 (using MIT)
@@ -1065,7 +1065,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-block-buffer v0.12.2/LICENSE-MIT
+block-buffer v0.12.3/LICENSE-MIT
 
 Copyright (c) 2018-2025 The RustCrypto Project Developers
 
